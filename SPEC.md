@@ -991,11 +991,12 @@ and a `detail` saying why.
   `line` in its range. Value is unflagged over distractors; it passes only if none is flagged. An
   empty `distractors` list fails. The report counts each flagged distractor as a false positive.
 - `scope`: reads `scope.json`, written into the evidence by the runner:
-  `{"schema": "scope.v1", "before": {path: sha256}, "after": {path: sha256}}`, paths relative
-  to the task folder, every regular file except under `run/` (runner-owned). `before` is taken
-  after preflight and before the harness starts, `after` once it has exited. A path added,
-  removed or changed must start with `artifacts/` or `work/`. Value 1.0 or 0.0; the `detail`
-  names at most 5 offending paths.
+  `{"schema": "scope.v1", "before": {path: entry}, "after": {path: entry}}`, paths relative to
+  the task folder. The walk covers every entry except under `run/` (runner-owned) and never
+  follows a symlink. An entry is `"file:<sha256>"`, `"dir"`, `"symlink:<target>"` or `"other"`.
+  `before` is taken after preflight and before the harness starts, `after` once it has exited.
+  An entry added, removed or changed must start with `artifacts/` or `work/`. Value 1.0 or 0.0;
+  the `detail` names at most 5 offending paths.
 
 ## Export rule
 
