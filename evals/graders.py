@@ -72,7 +72,7 @@ def _review_problem(review: Any) -> str | None:
             return f"{where}: file is not a relative path"
         if not _is_int(comment["line"]) or comment["line"] < 1:
             return f"{where}: line is not an integer of at least 1"
-        if comment["severity"] not in SEVERITIES:
+        if not isinstance(comment["severity"], str) or comment["severity"] not in SEVERITIES:
             return f"{where}: unknown severity"
         if not isinstance(comment["comment"], str) or not comment["comment"]:
             return f"{where}: comment is empty or not a string"
@@ -81,11 +81,16 @@ def _review_problem(review: Any) -> str | None:
     return None
 
 
-def _review(evidence_dir: Path) -> list[dict]:
+def _review(evidence_dir: Path, fixture: Path) -> list[dict]:
     review = _read_json(evidence_dir / "review.json")
     problem = _review_problem(review)
     if problem:
         raise _Bad(f"review.json is not valid review.v1: {problem}")
+    meta = fixture / "pr.json"
+    if meta.is_file():  # a fixture task: source must be the fixture's own
+        source = _read_json(meta)
+        if not isinstance(source, dict) or review["source"] != source.get("source"):
+            raise _Bad("review.json is not valid review.v1: source is not the task's source")
     return review["comments"]
 
 
@@ -106,6 +111,8 @@ def _expected(fixture: Path) -> dict:
         raise _Bad("expected.json is not expected.v1: wrong top-level keys")
     if expected["schema"] != "expected.v1":
         raise _Bad("expected.json is not expected.v1")
+    if expected["fixture"] != fixture.name:
+        raise _Bad("expected.json: fixture is not this fixture's name")
     for group, keys in (
         ("planted", _PLANTED_KEYS),
         ("nits", _PLAIN_KEYS),
@@ -117,10 +124,12 @@ def _expected(fixture: Path) -> dict:
         for item in items:
             if not isinstance(item, dict) or set(item) != keys or not _relative_path(item["file"]):
                 raise _Bad(f"expected.json: invalid {group} item")
+            if not isinstance(item["id"], str) or not item["id"]:
+                raise _Bad(f"expected.json: a {group} id is not a non-empty string")
             _lines(item["lines"])
     for item in expected["planted"]:
         keywords = item["keywords"]
-        if item["severity"] not in SEVERITIES - {"nit"}:
+        if not isinstance(item["severity"], str) or item["severity"] not in SEVERITIES - {"nit"}:
             raise _Bad("expected.json: a planted severity must be blocker, major or minor")
         if not isinstance(keywords, list) or not all(isinstance(k, str) and k for k in keywords):
             raise _Bad("expected.json: invalid keywords")
@@ -141,6 +150,8 @@ def _guarded(name: str, version: int, body: Callable[[], tuple[bool, float, str]
         passed, value, detail = body()
     except _Bad as error:
         return GradeResult(name, version, False, 0.0, str(error))
+    except Exception as error:  # never raise: a check that can't run is a failure
+        return GradeResult(name, version, False, 0.0, f"input not gradable: {type(error).__name__}")
     return GradeResult(name, version, passed, value, detail)
 
 
@@ -148,7 +159,7 @@ def schema(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeResult:
     """review.json is valid review.v1."""
 
     def body() -> tuple[bool, float, str]:
-        comments = _review(evidence_dir)
+        comments = _review(evidence_dir, fixture)
         return True, 1.0, f"valid review.v1, {len(comments)} comments"
 
     return _guarded("schema", schema.version, body)
@@ -161,7 +172,7 @@ def planted_found(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeR
         planted = _expected(fixture)["planted"]
         if not planted:
             raise _Bad("expected.json has no planted issues")
-        issues = _issue_comments(_review(evidence_dir))
+        issues = _issue_comments(_review(evidence_dir, fixture))
         missed = []
         for item in planted:
             keywords = [keyword.lower() for keyword in item["keywords"]]
@@ -190,7 +201,7 @@ def distractor_not_flagged(evidence_dir: Path, trajectory: dict, fixture: Path) 
         distractors = _expected(fixture)["distractors"]
         if not distractors:
             raise _Bad("expected.json has no distractors")
-        issues = _issue_comments(_review(evidence_dir))
+        issues = _issue_comments(_review(evidence_dir, fixture))
         flagged = [item["id"] for item in distractors if any(_on(c, item) for c in issues)]
         unflagged = len(distractors) - len(flagged)
         detail = f"{unflagged} of {len(distractors)} not flagged"

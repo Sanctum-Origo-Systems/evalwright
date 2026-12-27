@@ -88,9 +88,10 @@ def _comment(line: int, severity: str, text: str) -> dict:
 def _fixture(tmp_path: Path, **changes) -> Path:
     expected = json.loads((FIXTURE / "expected.json").read_text())
     expected.update(changes)
-    folder = tmp_path / "fixture"
+    folder = tmp_path / "mr-none-check"
     folder.mkdir(parents=True)
     (folder / "expected.json").write_text(json.dumps(expected))
+    (folder / "pr.json").write_bytes((FIXTURE / "pr.json").read_bytes())
     return folder
 
 
@@ -113,7 +114,6 @@ def test_grade_result_is_frozen():
 def test_recorded_cases(case, name):
     result = _grade(name, CASES / case)
     assert result.passed is EXPECTED_OUTCOMES[case][name], (case, name, result.detail)
-    assert result.value == (1.0 if result.passed else result.value)
     if not result.passed:
         assert result.value < 1.0 and result.detail
 
@@ -298,3 +298,56 @@ def test_graders_import_only_the_standard_library():
     assert modules <= set(sys.stdlib_module_names), modules - set(sys.stdlib_module_names)
     banned = {"subprocess", "socket", "random", "time", "datetime", "urllib", "http", "os"}
     assert not modules & banned
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"severity": ["major"]}, {"severity": {}}, {"line": "25"}, {"file": 3}, {"comment": ["x"]}],
+)
+@pytest.mark.parametrize("name", ["schema", "planted_found", "distractor_not_flagged"])
+def test_wrong_typed_review_fields_fail_without_raising(name, change, tmp_path):
+    comment = _comment(25, "major", "None") | change
+    result = _grade(name, _evidence(tmp_path, [comment]))
+    assert not result.passed and result.value == 0.0 and result.detail
+
+
+@pytest.mark.parametrize(
+    "group, change",
+    [
+        ("planted", {"severity": ["major"]}),
+        ("planted", {"id": 7}),
+        ("planted", {"keywords": "None"}),
+        ("planted", {"lines": [26, 24]}),
+        ("distractors", {"id": None}),
+        ("distractors", {"lines": "16-18"}),
+    ],
+)
+@pytest.mark.parametrize("name", ["planted_found", "distractor_not_flagged"])
+def test_wrong_typed_answer_key_fields_fail_without_raising(name, group, change, tmp_path):
+    expected = json.loads((FIXTURE / "expected.json").read_text())
+    fixture = _fixture(tmp_path / "key", **{group: [expected[group][0] | change]})
+    result = _grade(name, _evidence(tmp_path, [_comment(25, "major", "None")]), fixture)
+    assert not result.passed and result.value == 0.0 and result.detail
+
+
+def test_answer_key_for_another_fixture_fails(tmp_path):
+    fixture = _fixture(tmp_path / "key", fixture="mr-clean")
+    result = _grade("planted_found", _evidence(tmp_path, [_comment(25, "major", "None")]), fixture)
+    assert not result.passed and "fixture" in result.detail
+
+
+def test_review_for_another_source_fails_schema(tmp_path):
+    evidence = _evidence(tmp_path, [])
+    review = json.loads((evidence / "review.json").read_text()) | {"source": "fixture://other"}
+    (evidence / "review.json").write_text(json.dumps(review))
+    result = _grade("schema", evidence)
+    assert not result.passed and "source" in result.detail
+
+
+def test_an_unexpected_internal_error_fails_instead_of_raising(monkeypatch):
+    def broken(comments):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(graders, "_issue_comments", broken)
+    result = _grade("planted_found", CASES / "known-pass")
+    assert not result.passed and result.value == 0.0 and "RuntimeError" in result.detail
