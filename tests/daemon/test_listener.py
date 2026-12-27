@@ -1,12 +1,14 @@
 """Binding the daemon's socket (SPEC.md#config, SPEC.md#versions-and-the-cli)."""
 
 import errno
+import multiprocessing
 import os
 import socket
 import stat
 import sys
 
 import pytest
+from bind_race import RUNNING, WAIT_SECONDS, WON, contend
 
 from evalwright.daemon.listener import DaemonRunningError, DaemonStartError, bind_listener
 
@@ -161,6 +163,73 @@ def test_a_missing_folder_is_a_start_error(short_tmp):
     with pytest.raises(DaemonStartError) as caught:
         bind_listener(path)
     assert str(path) in str(caught.value)
+
+
+def test_daemons_that_start_together_get_one_listener(short_tmp):
+    workers, rounds = 4, 40
+    paths = [short_tmp / f"{n}.sock" for n in range(rounds)]
+    for path in paths:
+        _leave_stale_socket(path)
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(workers)
+    checked = context.Event()
+    processes, receivers = [], []
+    try:
+        for _ in range(workers):
+            receiver, sender = context.Pipe(duplex=False)
+            receivers.append(receiver)
+            process = context.Process(target=contend, args=(paths, barrier, sender, checked))
+            process.start()
+            processes.append(process)
+            sender.close()  # so that a worker that dies ends the wait below
+        outcomes = []
+        for receiver in receivers:
+            assert receiver.poll(WAIT_SECONDS), "a worker did not finish"
+            outcomes.append(receiver.recv())
+        for path, *results in zip(paths, *outcomes, strict=True):
+            assert sorted(results) == sorted([WON] + [RUNNING] * (workers - 1)), path.name
+            # The winner still holds the only listener, so a connection can only reach that one.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(5)
+                client.connect(str(path))
+    finally:
+        checked.set()
+        for process in processes:
+            process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+        for receiver in receivers:
+            receiver.close()
+
+
+def test_the_lock_file_is_private_and_stays(path, short_tmp):
+    lock = short_tmp / "evalwright.sock.lock"
+    with bind_listener(path):
+        assert stat.S_ISREG(lock.lstat().st_mode)
+        assert _mode(lock) == 0o600
+
+
+@pytest.mark.parametrize("target_exists", [True, False], ids=["file", "dangling"])
+def test_a_symlink_as_the_lock_file_is_refused(path, short_tmp, target_exists):
+    target = short_tmp / "target"
+    if target_exists:
+        target.write_text("keep me")
+        target.chmod(0o644)
+    lock = short_tmp / "evalwright.sock.lock"
+    lock.symlink_to(target)
+    with pytest.raises(DaemonStartError) as caught:
+        bind_listener(path)
+    assert not isinstance(caught.value, DaemonRunningError)
+    assert str(lock) in str(caught.value)
+    assert len(str(caught.value).splitlines()) == 1
+    assert lock.is_symlink()
+    if target_exists:
+        assert target.read_text() == "keep me"
+        assert _mode(target) == 0o644
+    else:
+        assert not target.exists()
+    assert not os.path.lexists(path)
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale"])

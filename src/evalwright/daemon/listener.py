@@ -4,6 +4,7 @@ Accepting connections, checking peers and removing the socket file at shutdown a
 job.
 """
 
+import fcntl
 import os
 import socket
 import stat
@@ -13,6 +14,7 @@ from pathlib import Path
 from evalwright.config.load import socket_path_ok
 
 SOCKET_MODE = 0o600
+LOCK_MODE = 0o600
 
 # Without a timeout, connecting to a listener whose backlog is full would block on Linux.
 _PROBE_TIMEOUT_SECONDS = 1.0
@@ -32,10 +34,15 @@ def bind_listener(path: Path) -> socket.socket:
     A socket file that nothing listens on is replaced. Raises ``DaemonRunningError`` if something
     does listen on it, and ``DaemonStartError`` if the path is too long for the platform, holds
     anything else or can't be bound. Neither changes what is at ``path``.
+
+    Daemons that start together take turns through a lock file next to the socket, which stays.
     """
     check = socket_path_ok(path, sys.platform)
     if not check.ok:
         raise DaemonStartError(f"config: {check.hint}")
+    # Held from the probe until the socket listens: before that, another daemon would take the
+    # socket for a stale one and replace it.
+    lock = _lock(path)
     try:
         if _is_stale(path):
             path.unlink()
@@ -44,6 +51,28 @@ def bind_listener(path: Path) -> socket.socket:
         raise DaemonStartError(
             f"cannot bind the socket {path}: {_reason(error)}: check its folder and permissions"
         ) from error
+    finally:
+        os.close(lock)
+
+
+def _lock(path: Path) -> int:
+    """Wait for the lock on the socket ``path``. Closing the returned descriptor releases it."""
+    lock_path = f"{path}.lock"
+    try:
+        # Never delete the lock file: a daemon could then lock a new file while another still
+        # holds the deleted one, and both would replace the socket.
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, LOCK_MODE)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as error:
+        raise DaemonStartError(
+            f"cannot lock {lock_path}: {_reason(error)}: "
+            "check its folder and permissions, and that it is not a symlink"
+        ) from error
+    return fd
 
 
 def _is_stale(path: Path) -> bool:
