@@ -4,6 +4,10 @@ Tests use fakes and recorded runs. Spawning a guarded program or opening an inte
 fails the test, unless the test is marked ``live`` (run by hand, never in CI). Unix sockets
 stay allowed: the daemon's API is one. ``conftest.py`` installs ``no_live_calls`` for every
 test.
+
+The guard sees what this interpreter starts: the program, a ``sh -c`` or ``python -c`` line,
+and what follows a wrapper such as ``env``. It can't see inside a script file that a child
+process runs, so tests never hand a child a script that does what the guard forbids.
 """
 
 import os
@@ -34,6 +38,7 @@ _WRAPPERS = frozenset(
     }
 )
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_PYTHON = re.compile(r"python[0-9.]*")
 _SHELL_SPLIT = re.compile(r"[\s;&|()<>`$'\"\\{}]+")
 
 
@@ -64,7 +69,7 @@ def _argv_programs(args: list[str]) -> list[str]:
         name = _name(args[0])
         names.append(name)
         rest = args[1:]
-        if name in _SHELLS:
+        if name in _SHELLS or _PYTHON.fullmatch(name):
             for i, arg in enumerate(rest):
                 if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
                     if i + 1 < len(rest):
@@ -73,9 +78,10 @@ def _argv_programs(args: list[str]) -> list[str]:
             return names
         if name not in _WRAPPERS:
             return names
-        # A wrapper's options may take values (`timeout 5s`, `sudo -u someone`), so after a
-        # wrapper every word counts, as in a shell line.
-        names.extend(_name(word) for word in rest)
+        # A wrapper's options may take values (`timeout 5s`, `sudo -u someone`), so the program
+        # may start at any later word: look at each, shells included.
+        for i in range(len(rest)):
+            names.extend(_argv_programs(rest[i:]))
         return names
     return names
 
@@ -149,9 +155,11 @@ def no_live_calls(request: pytest.FixtureRequest) -> Iterator[None]:
     real_sendmsg = socket.socket.sendmsg
 
     def popen_init(self, args, *rest, **kwargs):
-        # Popen(args, bufsize, executable, ...): executable may come by position too.
+        # Popen(args, bufsize, executable, stdin, stdout, stderr, preexec_fn, close_fds, shell,
+        # ...): executable and shell may come by position too.
         executable = kwargs.get("executable", rest[1] if len(rest) > 1 else None)
-        name = guarded_program(args, shell=kwargs.get("shell", False), executable=executable)
+        shell = kwargs.get("shell", rest[7] if len(rest) > 7 else False)
+        name = guarded_program(args, shell=shell, executable=executable)
         if name:
             _refuse_program(name)
         return real_popen_init(self, args, *rest, **kwargs)

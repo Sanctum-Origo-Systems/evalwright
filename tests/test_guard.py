@@ -100,6 +100,11 @@ def test_a_unix_socket_still_works(short_tmp):
         (["sudo", "-u", "someone", "claude"], False, "claude"),
         (["gh auth status"], True, "gh"),
         (["echo ok", "claude"], True, "claude"),
+        (["env", "sh", "-c", "gh api"], False, "gh"),
+        (["timeout", "5", "bash", "-c", "claude -p"], False, "claude"),
+        (["sudo", "/bin/sh", "-c", "security dump"], False, "security"),
+        (["python3", "-c", "import os; os.system('gh api')"], False, "gh"),
+        (["/usr/bin/python3.13", "-c", "print('ok')"], False, None),
         (["env", "python3", "-V"], False, None),
         (["sh", "-c", "echo ok"], False, None),
         ("cd /tmp&&gh api", True, "gh"),
@@ -172,3 +177,8 @@ def test_a_datagram_to_the_network_fails(family):
             sock.sendto(b"x", ("localhost", 9))
         with pytest.raises(GuardError):
             sock.sendmsg([b"x"], [], 0, ("localhost", 9))
+
+
+def test_popen_positional_shell_is_checked():
+    with pytest.raises(GuardError):
+        subprocess.Popen("gh api", -1, None, None, None, None, None, True, True)
