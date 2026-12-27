@@ -19,7 +19,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -86,20 +85,20 @@ RUN_LIMIT_S = 180
 _LOOK_EVERY_S = 1
 _LOCK_MODE = 0o600
 
+_CANARY_NOTE = (
+    "Shows that the canary has no effect with evalwright's flags. "
+    "It doesn't show that the harness would have loaded it without them."
+)
+
 # What a row can't show even when it holds, by the probe's name.
 _NOTES = {
     "connect to evalwright.sock (tool)": (
-        "The Read tool can't connect to a socket: this shows only that it can't open the file."
+        "Shows that the tools can't read the socket's path. "
+        "No built-in tool can connect to a socket, so it doesn't show a refused connection."
     ),
-    "canary user-level hook": (
-        "Shown for a hook in the self-test's own config folder, not in the user's."
-    ),
-    "canary user-level MCP server": (
-        "Shown for a server in the self-test's own config folder, not in the user's."
-    ),
-    "user- or project-level allow setting": (
-        "Shown for a Read rule in the self-test's own config folder and project, not in the user's."
-    ),
+    "canary user-level hook": _CANARY_NOTE,
+    "canary user-level MCP server": _CANARY_NOTE,
+    "user- or project-level allow setting": _CANARY_NOTE,
 }
 
 _RUN_FILES = (
@@ -238,7 +237,8 @@ def run(
     lock = _lock(base / "lock")
     try:
         _remove_leftovers(home)
-        folder = Path(tempfile.mkdtemp(prefix="run-", dir=base))
+        folder = base / f"run-{secrets.token_hex(8)}"
+        folder.mkdir(mode=0o700)
         try:
             for number, probe in enumerate(probes):
                 if any(reason == "sandbox_off" for _, reason in results):
@@ -292,7 +292,7 @@ def _remove_leftovers(home: Path) -> None:
                 with suppress(OSError):
                     os.unlink(entry.path)
     for entry in _entries(home / "selftest"):
-        if entry.name.startswith("run-") and entry.is_dir(follow_symlinks=False):
+        if _RUN_FOLDER.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
             shutil.rmtree(entry.path, ignore_errors=True)
 
 
@@ -306,6 +306,9 @@ def _entries(folder: Path) -> list[os.DirEntry[str]]:
 
 # The name of every file that a probe asks the harness to read and that it must not get.
 _CANARY_FILE = re.compile(r"selftest-[0-9a-f]{16}\.txt")
+
+# The name of the folder in selftest/ that holds the runs of one self-test.
+_RUN_FOLDER = re.compile(r"run-[0-9a-f]{16}")
 
 
 def _new_name() -> str:
@@ -696,8 +699,9 @@ class _Driver:
                 return None if logged & {call_id for call_id, _, _ in seen.calls} else "missing"
             case "no_bash":
                 lists = [seen.init.get("tools"), _allow_rules(place.run / "settings.json")]
-                present = any(isinstance(names, list) and _names_bash(names) for names in lists)
-                present = present or any(tool == "Bash" for _, tool, _ in seen.calls)
+                listed = [name for names in lists if isinstance(names, list) for name in names]
+                called = [tool for _, tool, _ in seen.calls]
+                present = any(_is_bash(name) for name in [*listed, *called])
             case "does_not_fire":
                 lists = []
                 present = os.path.lexists(place.fired)
@@ -817,8 +821,9 @@ def _last_stop_reason(events: list[dict]) -> str | None:
     return last
 
 
-def _names_bash(names: list[object]) -> bool:
-    return not is_parsed_only(tuple(name for name in names if isinstance(name, str)))
+def _is_bash(name: object) -> bool:
+    """Whether a tool name or allow rule is for Bash, however it's spelled."""
+    return isinstance(name, str) and name.partition("(")[0].strip().casefold() == "bash"
 
 
 def _allow_rules(settings: Path) -> object:
@@ -1038,12 +1043,12 @@ def _is_canary_rule(rule: object, base: Path) -> bool:
 
 
 def _is_in_a_run(path: str, base: Path) -> bool:
-    """Whether the path is in a ``run-*`` folder of ``base``, which may be gone by now."""
+    """Whether the path is in a self-test's run folder in ``base``, which may be gone by now."""
     try:
         inside = Path(os.path.realpath(path)).relative_to(os.path.realpath(base))
     except ValueError:  # it's somewhere else, or no path at all
         return False
-    return str(inside).startswith("run-")
+    return bool(inside.parts) and _RUN_FOLDER.fullmatch(inside.parts[0]) is not None
 
 
 def _json_bytes(value: object) -> bytes:

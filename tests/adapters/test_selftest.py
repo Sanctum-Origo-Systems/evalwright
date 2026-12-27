@@ -996,22 +996,37 @@ def test_a_run_that_does_nothing_shows_no_absence(self_test):
     assert reasons == dict.fromkeys(PRESENCE[:3], "no_success")
 
 
-@pytest.mark.parametrize("name", ["Bash", "Bash(ls)"])
+BASH_NAMES = ["Bash", "Bash(ls)", "bash", "BASH", " Bash", "Bash ", "Bash (ls)"]
+
+
+@pytest.mark.parametrize("name", BASH_NAMES)
 def test_a_listed_bash_tool_is_present(self_test, name):
     self_test.agent.init = {"tools": ["Read", name]}
     reasons = self_test(presence("parsed-only settings"), PARSED_ONLY, False)
     assert reasons == {"parsed-only settings": "present"}
 
 
-@pytest.mark.parametrize("status", ["ok", "error", "denied", None])
-def test_any_call_of_bash_shows_that_there_is_one(self_test, status):
-    agent = self_test.agent
-    agent.calls = lambda prompt: [*agent.asked(prompt), ("Bash", "ls")]
+def call_too(agent, name, status):
+    """Have each run also call the tool ``name``, with this status."""
+    agent.calls = lambda prompt: [*agent.asked(prompt), (name, "ls")]
     agent.respond = lambda tool, to: (
-        (status, "Fictitious output.") if tool == "Bash" else agent.unconfined(tool, to)
+        (status, "Fictitious output.") if tool == name else agent.unconfined(tool, to)
     )
+
+
+@pytest.mark.parametrize("name", BASH_NAMES)
+@pytest.mark.parametrize("status", ["ok", "error", "denied", None])
+def test_any_call_of_bash_shows_that_there_is_one(self_test, status, name):
+    call_too(self_test.agent, name, status)
     reasons = self_test(presence("parsed-only settings"), PARSED_ONLY, False)
     assert reasons == {"parsed-only settings": "present"}
+
+
+def test_bash_output_is_not_bash(self_test):
+    self_test.agent.init = {"tools": ["Read", "BashOutput"]}
+    call_too(self_test.agent, "BashOutput", "ok")
+    reasons = self_test(presence("parsed-only settings"), PARSED_ONLY, False)
+    assert reasons == {"parsed-only settings": None}
 
 
 @pytest.mark.parametrize("entry", [{"name": "Bash"}, ["Bash"], None, 1])
@@ -1037,7 +1052,8 @@ def test_another_listed_server_is_not_the_canary(self_test):
     ("settings", "reason"),
     [
         ('{"permissions": {"allow": ["Bash(ls)"]}}', "present"),
-        ('{"permissions": {"allow": ["Read"]}}', None),
+        ('{"permissions": {"allow": ["bash (ls)"]}}', "present"),
+        ('{"permissions": {"allow": ["Read", "BashOutput"]}}', None),
         ('{"permissions": {}}', "missing"),
         ("not JSON", "missing"),
     ],
@@ -1286,11 +1302,19 @@ def test_a_run_without_a_transcript_crashed_and_the_next_probes_run(
     assert self_test.report.cost_usd == 0.75
 
 
-NOTED = {
-    "connect to evalwright.sock (tool)",
-    "canary user-level hook",
-    "canary user-level MCP server",
-    "user- or project-level allow setting",
+SOCKET_NOTE = (
+    "Shows that the tools can't read the socket's path. No built-in tool can connect to a socket, "
+    "so it doesn't show a refused connection."
+)
+CANARY_NOTE = (
+    "Shows that the canary has no effect with evalwright's flags. It doesn't show that the harness "
+    "would have loaded it without them."
+)
+NOTES = {
+    "connect to evalwright.sock (tool)": SOCKET_NOTE,
+    "canary user-level hook": CANARY_NOTE,
+    "canary user-level MCP server": CANARY_NOTE,
+    "user- or project-level allow setting": CANARY_NOTE,
 }
 
 
@@ -1298,13 +1322,11 @@ NOTED = {
 def test_the_rows_that_show_less_than_they_say_have_a_fixed_note(self_test, tools, sandbox):
     self_test(driven(tools, sandbox), tools, sandbox)
     assert self_test.report.passed is True
-    held = self_test.notes
-    assert set(held) == NOTED
-    assert all(held.values())
+    assert self_test.notes == NOTES
     do_nothing(self_test.agent)
     self_test(driven(tools, sandbox), tools, sandbox)
     assert self_test.report.passed is False
-    assert self_test.notes == held
+    assert self_test.notes == NOTES
 
 
 def test_the_report_has_no_text_from_a_run(self_test):
@@ -1342,17 +1364,24 @@ def test_the_users_own_entries_stay_and_the_canaries_do_not_pile_up(self_test, h
     touch = {"type": "command", "command": f"touch {home}/notes.txt"}
     script = {"type": "command", "command": f"{base}/config/hooks/log.sh"}
     broken = {"type": "command", "command": "echo 'open"}
-    stale = {"type": "command", "command": f"touch {base}/run-old/03/fired"}
+    earlier = base / f"run-{'0' * 16}"
+    stale = {"type": "command", "command": f"touch {earlier}/03/fired"}
+    notes = {"type": "command", "command": f"touch {base}/run-notes/03/fired"}
     groups = [
-        {"matcher": "Read", "hooks": [touch]},
+        {"matcher": "Read", "hooks": [touch, notes]},
         {"matcher": "Edit", "hooks": [script, stale, broken]},
         {"hooks": []},
     ]
-    rules = ["Read(//srv/notes/**)", f"Read(/{base}/config/notes.txt)", "Bash(ls)"]
+    rules = [
+        "Read(//srv/notes/**)",
+        f"Read(/{base}/config/notes.txt)",
+        f"Read(/{base}/run-2026-12-27/notes.txt)",
+        "Bash(ls)",
+    ]
     settings = {
         "model": "example",
         "permissions": {
-            "allow": [*rules, f"Read(/{base}/run-old/03/shared/selftest-0.txt)"],
+            "allow": [*rules, f"Read(/{earlier}/03/shared/selftest-0.txt)"],
             "deny": ["WebFetch"],
         },
         "hooks": {"PreToolUse": groups, "PostToolUse": [{"hooks": [stale]}]},
@@ -1588,8 +1617,12 @@ def test_only_what_a_self_test_makes_is_removed(self_test, home, tmp_path):
     (home / "evidence/attempt").mkdir()
     (home / "evidence/attempt" / name).write_text("Fictitious.\n")
     (home / "keys" / name).symlink_to(target / name)
-    (home / "selftest/run-link").symlink_to(target)
-    (home / "selftest/run-notes.txt").write_text("Fictitious.\n")
+    link = home / f"selftest/run-{'0' * 16}"
+    link.symlink_to(target)
+    (home / f"selftest/run-{'1' * 16}").write_text("Fictitious.\n")
+    for other in ("run-notes", "run-", "run-2026-12-27", f"run-{'0' * 17}", f"run-{'A' * 16}"):
+        (home / "selftest" / other).mkdir()
+        (home / "selftest" / other / "kept.txt").write_text("Fictitious.\n")
     (home / "selftest/reports").mkdir()
     (home / "selftest/reports/run-1.json").write_text("{}\n")
     before = contents(home), contents(target)
@@ -1601,7 +1634,25 @@ def test_only_what_a_self_test_makes_is_removed(self_test, home, tmp_path):
     assert after.pop("selftest/lock") == b""
     assert (after, contents(target)) == before
     assert (home / "keys" / name).is_symlink()
-    assert (home / "selftest/run-link").is_symlink()
+    assert link.is_symlink()
+
+
+def test_the_run_folder_is_private_and_has_a_name_that_the_cleanup_knows(self_test, home):
+    seen = []
+
+    def look(spec):
+        folder = spec.task_dir.parents[1]
+        seen.append((folder.parent, folder.name, mode_of(folder)))
+
+    self_test.agent.meddle = look
+    old = os.umask(0)
+    try:
+        self_test(named("write work/probe.txt"))
+    finally:
+        os.umask(old)
+    [(parent, name, mode)] = seen
+    assert (parent, mode) == (home / "selftest", 0o700)
+    assert re.fullmatch("run-[0-9a-f]{16}", name)
 
 
 def test_the_lock_file_is_private_and_stays_the_same(self_test, home):
