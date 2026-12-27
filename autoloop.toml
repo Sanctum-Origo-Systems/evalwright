@@ -1,0 +1,73 @@
+# AutoLoop configuration. Protected path: change it by hand, never through AutoLoop.
+# Values follow the build rules agreed for this project; AutoLoop issues start in Phase 2.
+
+repo = "Sanctum-Origo-Systems/evalwright"
+
+triage_model = "sonnet"
+impl_model = "claude-opus-5-5"
+review_model = "claude-opus-5-5"
+
+impl_timeout = 900       # size the issues (at most 3 points) before raising this
+triage_timeout = 90
+test_timeout = 300
+# Issue bodies stay under 6,000 characters; this leaves room for comments. Characters, not tokens.
+spec_truncation = 10000
+# SPEC.md sections cited with `Spec:` lines. Shared budget across every reference.
+context_paths = ["SPEC.md"]
+context_truncation = 16000
+diff_truncation = 64000  # the default 8000 shows the in-build review only part of a PR
+
+pr_reviewer = "andywidjaja"
+
+verify_cmd = "./scripts/verify.sh"
+# fnmatch's * also matches "/", so this covers everything under tests/.
+test_pattern = "tests/*"
+
+# Flags (doesn't block) PRs whose test diffs add skip/xfail, delete tests or remove asserts:
+# the issue gets needs-human for a manual look before merge.
+test_integrity_guard = true
+test_integrity_patterns = ["pytest.mark.skip", "pytest.mark.xfail", "pytest.skip(", "importorskip"]
+
+max_story_points = 3
+max_retries = 2
+max_pr_review_rounds = 1
+
+# An issue that touches one of these goes to needs-human and is never merged automatically.
+# This is the enforcement: CODEOWNERS only routes review.
+protected_paths = [
+  "autoloop.toml",
+  ".github/",
+  ".claude/",
+  "evals/",
+  "tests/fixtures/",
+  "scripts/verify.sh",
+  "scripts/eval-live.sh",
+]
+
+auto_merge = false
+
+triage_labels = [
+  "ready",
+  "rejected",
+  "needs-decomposition",
+  "in-progress",
+  "in-review",
+  "needs-human",
+  "review-queue",
+  "external",
+]
+
+[implement]
+isolation = "worktree"
+
+[mutation]
+# After the revert check passes, plant one bug at a time in the changed Python lines and
+# rerun the tests.
+mode = "changed-lines"
+test_cmd = "uv run --locked pytest -q -x"
+max_mutants = 60
+timeout = 60
+threshold = 80
+
+[jev]
+mode = "off"

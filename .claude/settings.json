@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Read", "Edit", "Write",
+      "Bash(git status)", "Bash(git add *)", "Bash(git commit *)", "Bash(git checkout *)",
+      "Bash(git branch *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git rm *)",
+      "Bash(./scripts/verify.sh*)",
+      "Bash(uv run pytest*)", "Bash(uv run ruff*)", "Bash(uv lock*)", "Bash(uv add*)", "Bash(uv sync*)"
+    ],
+    "deny": [
+      "Bash(git push*)", "Bash(git reset*)", "Bash(rm -rf*)", "Bash(gh *)",
+      "Bash(docker *)", "Bash(aws *)", "Bash(make *)", "Bash(curl *)", "Bash(wget *)",
+      "Bash(scripts/eval-live.sh*)", "Bash(./scripts/eval-live.sh*)"
+    ]
+  }
+}

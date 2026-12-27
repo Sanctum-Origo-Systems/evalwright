@@ -1,0 +1,37 @@
+# Design documents stay local until the owner decides to publish them.
+/docs/design/
+
+# Local, per-machine config and state: never in the repo.
+config.local.yaml
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[codz]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# AutoLoop local state
+autoloop/run_history.jsonl
+.autoloop.lock
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
