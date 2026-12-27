@@ -37,7 +37,7 @@ RECORDING = [
         "type": "assistant",
         "session_id": SESSION,
         "message": {
-            "id": "msg_01AbCdEfGhIjKlMn",
+            "id": "msg_01AbCdEfGhIjKlMnOpQrStUv",
             "content": [
                 {
                     "type": "tool_use",
@@ -193,7 +193,7 @@ def test_a_uuid_in_free_text_is_replaced_like_the_session_id():
 
 
 def test_an_id_key_that_is_not_a_uuid_is_mapped_too():
-    line = json.dumps({"type": "x", "request_id": "req_011CExample"})
+    line = json.dumps({"type": "x", "request_id": "req_011CAbCdEfGhIjKlMnOpQrSt"})
     out, _ = san.sanitize_lines([line], HOME, USER)
     assert json.loads(out[0])["request_id"] == "00000000-0000-4000-8000-000000000001"
 
@@ -231,7 +231,10 @@ def test_tools_given_as_objects_are_filtered_by_name():
     out, sanitizer = san.sanitize_lines([json.dumps(init)], HOME, USER)
     assert json.loads(out[0])["tools"] == [{"name": "Read"}]
     assert sanitizer.dropped == 2
-    assert list(san.leftovers([json.dumps(init)], HOME, USER)) == ["line 1: tool list"]
+    assert list(san.leftovers([json.dumps(init)], HOME, USER)) == [
+        "line 1: another MCP server's tool",
+        "line 1: tool list",
+    ]
 
 
 def test_the_user_name_after_a_hyphen_is_replaced():
@@ -275,14 +278,14 @@ def test_a_part_of_the_user_name_is_flagged_but_not_guessed_at():
 
 def test_a_request_id_in_free_text_is_replaced():
     lines = [
-        json.dumps({"type": "x", "request_id": "req_011CExample"}),
-        json.dumps({"type": "y", "error": "failed, request ID req_011CExample"}),
-        json.dumps({"type": "z", "error": "another: req_022DOther99"}),
+        json.dumps({"type": "x", "request_id": "req_011CAbCdEfGhIjKlMnOpQrSt"}),
+        json.dumps({"type": "y", "error": "failed, request ID req_011CAbCdEfGhIjKlMnOpQrSt"}),
+        json.dumps({"type": "z", "error": "another: req_022DAbCdEfGhIjKlMnOpQrSt"}),
     ]
     out, _ = san.sanitize_lines(lines, HOME, USER)
     fake = json.loads(out[0])["request_id"]
     assert json.loads(out[1])["error"] == f"failed, request ID {fake}"
-    assert "req_022DOther99" not in out[2]
+    assert "req_022DAbCdEfGhIjKlMnOpQrSt" not in out[2]
     assert list(san.leftovers(lines, HOME, USER))
     assert list(san.leftovers(out, HOME, USER)) == []
 
@@ -293,4 +296,75 @@ def test_cli_rejects_a_user_that_is_part_of_the_fakes(tmp_path, user):
     recording.write_text("{}\n")
     with pytest.raises(SystemExit) as exc:
         san.main([str(recording), str(tmp_path / "o"), "--home", "/srv/x1", "--user", user])
+    assert exc.value.code == 2
+
+
+def test_a_part_is_flagged_even_when_the_other_part_is_short():
+    line = "Reviewed by Blake"
+    assert list(san.leftovers([line], "/home/jo.blake", "jo.blake")) == [
+        "line 1: part of the user name"
+    ]
+
+
+def test_another_mcp_servers_tool_is_replaced_in_tool_calls_and_flagged_raw():
+    call = {
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "tool_use", "id": "toolu_2", "name": "mcp__notes__search"}]
+        },
+    }
+    raw = [json.dumps(call)]
+    assert "line 1: another MCP server's tool" in list(san.leftovers(raw, HOME, USER))
+    out, _ = san.sanitize_lines(raw, HOME, USER)
+    assert json.loads(out[0])["message"]["content"][0]["name"] == "mcp__other__tool"
+    assert list(san.leftovers(out, HOME, USER)) == []
+
+
+def test_a_local_agent_or_skill_call_is_flagged():
+    def call(name, **inp):
+        block = {"type": "tool_use", "id": "t", "name": name, "input": inp}
+        return json.dumps({"type": "assistant", "message": {"content": [block]}})
+
+    assert list(san.leftovers([call("Task", subagent_type="general-purpose")], HOME, USER)) == []
+    assert list(san.leftovers([call("Task", subagent_type="my-helper")], HOME, USER)) == [
+        "line 1: local agent name"
+    ]
+    assert list(san.leftovers([call("Skill", skill="x")], HOME, USER)) == [
+        "line 1: local skill call"
+    ]
+
+
+@pytest.mark.parametrize("word", ["msg_received", "req_payload1", "msg_0short"])
+def test_ordinary_identifiers_are_not_taken_for_message_ids(word):
+    out, _ = san.sanitize_lines([f"handler {word}"], HOME, USER)
+    assert out == [f"handler {word}"]
+
+
+def test_a_raw_id_inside_a_longer_token_is_left_alone():
+    lines = [json.dumps({"type": "x", "session_id": "abcdef1234"}), "file abcdef1234_backup"]
+    out, _ = san.sanitize_lines(lines, HOME, USER)
+    assert out[1] == "file abcdef1234_backup"
+
+
+def test_sanitizing_twice_changes_nothing():
+    once, _ = _sanitize()
+    twice, _ = san.sanitize_lines(once, HOME, USER)
+    assert twice == once
+
+
+@pytest.mark.parametrize("user", ["user1", "User12", "com", "msg", "req", "other", "tool"])
+def test_cli_rejects_a_user_the_script_writes_itself(tmp_path, user):
+    recording = tmp_path / "raw.jsonl"
+    recording.write_text("{}\n")
+    with pytest.raises(SystemExit) as exc:
+        san.main([str(recording), str(tmp_path / "o"), "--home", "/srv/x1", "--user", user])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("home", ["/home/example", "/home/example/", "/home/example/sub"])
+def test_cli_rejects_the_fake_home(tmp_path, home):
+    recording = tmp_path / "raw.jsonl"
+    recording.write_text("{}\n")
+    with pytest.raises(SystemExit) as exc:
+        san.main([str(recording), str(tmp_path / "o"), "--home", home, "--user", "zed1x"])
     assert exc.value.code == 2

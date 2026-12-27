@@ -62,9 +62,20 @@ ID_KEYS = frozenset({"session_id", "uuid", "parent_uuid", "request_id"})
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _FAKE_UUID = re.compile(r"\b00000000-0000-4000-8000-[0-9]{12}\b")
 # Provider message and request IDs, in any field or in free text.
-_MESSAGE_ID = re.compile(r"\b(?:msg|req)_[0-9A-Za-z]{8,}\b")
+# Real ones look like `msg_01` or `req_011C` plus about 20 base62 characters; an ordinary
+# identifier such as `msg_received` doesn't match.
+_MESSAGE_ID = re.compile(r"\b(?:msg|req)_0[0-9A-Za-z]{20,}\b")
 _FAKE_MESSAGE_ID = re.compile(r"\b(?:msg|req)_example[0-9]{6}\b")
 _FAKE_EMAIL = re.compile(r"\buser[0-9]+@example\.com\b")
+# A tool of another MCP server, wherever it appears (init list, tool calls, text).
+_FOREIGN_MCP = re.compile(
+    rf"\bmcp__(?!{OWN_MCP_SERVER}__|other__tool\b)[A-Za-z0-9_-]+?__[A-Za-z0-9_-]+"
+)
+FAKE_MCP_TOOL = "mcp__other__tool"
+# Sub-agent types that come with the harness; any other names a locally installed agent.
+BUILTIN_AGENTS = frozenset({"general-purpose", "Explore", "Plan"})
+# Words the script itself writes. A --user equal to one of them could never pass the check.
+_FAKE_WORDS = re.compile(r"example|home|com|msg|req|other|tool|user[0-9]*", re.I)
 # A domain must end in a letters-only top-level label, so `pkg@1.2.3` pins don't count.
 _EMAIL = re.compile(r"\b[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
 
@@ -87,8 +98,10 @@ def _user_pattern(user: str) -> re.Pattern[str]:
 
 def _user_parts_pattern(user: str) -> re.Pattern[str] | None:
     """Each part of a user name with separators (`jordan`, `blake`), for the check only."""
+    if not re.search(r"[^A-Za-z0-9]", user):
+        return None
     parts = [part for part in re.split(r"[^A-Za-z0-9]", user) if len(part) >= 3]
-    return _word(*parts) if len(parts) > 1 else None
+    return _word(*parts) if parts else None
 
 
 def _home_pattern(home: str) -> re.Pattern[str]:
@@ -141,7 +154,7 @@ class Sanitizer:
         return self.ids[value]
 
     def fake_message_id(self, match: re.Match[str]) -> str:
-        value = match.group(0)
+        value = match.group(0)  # a fake (`msg_example000001`) never matches _MESSAGE_ID
         if value not in self.message_ids:
             prefix = value.split("_", 1)[0]
             self.message_ids[value] = f"{prefix}_example{len(self.message_ids) + 1:06d}"
@@ -156,8 +169,14 @@ class Sanitizer:
         return self.emails[value]
 
     def text(self, value: str) -> str:
-        for raw in sorted(self.raw_ids, key=len, reverse=True):
-            value = value.replace(raw, self.raw_ids[raw])
+        if self.raw_ids:
+            known = "|".join(re.escape(r) for r in sorted(self.raw_ids, key=len, reverse=True))
+            value = re.sub(
+                rf"(?<![A-Za-z0-9_-])(?:{known})(?![A-Za-z0-9_-])",
+                lambda m: self.raw_ids[m.group(0)],
+                value,
+            )
+        value = _FOREIGN_MCP.sub(FAKE_MCP_TOOL, value)
         value = _EMAIL.sub(self.fake_email, value)
         value = _home_pattern(self.home).sub(
             lambda m: FAKE_HOME if m.group(0).startswith("/") else FAKE_HOME.replace("/", "-"),
@@ -223,6 +242,20 @@ def sanitize_lines(lines: list[str], home: str, user: str) -> tuple[list[str], S
     return out, sanitizer
 
 
+def _tool_uses(event: object) -> Iterator[dict]:
+    """The tool_use blocks of an assistant event."""
+    if not isinstance(event, dict):
+        return
+    content = (
+        (event.get("message") or {}).get("content")
+        if isinstance(event.get("message"), dict)
+        else None
+    )
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            yield block
+
+
 def leftovers(lines: list[str], home: str, user: str) -> Iterator[str]:
     """What still identifies the machine, one line per finding, or nothing."""
     user_word = _user_pattern(user)
@@ -241,10 +274,18 @@ def leftovers(lines: list[str], home: str, user: str) -> Iterator[str]:
             yield f"line {n}: message ID"
         if any(not _FAKE_EMAIL.fullmatch(m.group(0).lower()) for m in _EMAIL.finditer(line)):
             yield f"line {n}: e-mail address"
+        if _FOREIGN_MCP.search(line):
+            yield f"line {n}: another MCP server's tool"
         try:
             event = json.loads(line) if line else None
         except json.JSONDecodeError:
             continue
+        for block in _tool_uses(event):
+            agent = (block.get("input") or {}).get("subagent_type")
+            if isinstance(agent, str) and agent not in BUILTIN_AGENTS:
+                yield f"line {n}: local agent name"
+            if block.get("name") == "Skill":
+                yield f"line {n}: local skill call"
         if isinstance(event, dict) and event.get("type") == "system":
             tools = event.get("tools") or []
             if not all(_kept_tool(t) for t in tools):
@@ -265,8 +306,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if len(args.user) < 3 or args.home.rstrip("/") in ("", "/"):
         parser.error("--home must be a folder and --user at least 3 characters")
-    if args.user.lower() in re.split(r"[^a-z0-9]", FAKE_HOME + "/" + FAKE_USER):
-        parser.error(f"--user {args.user!r} is part of the fake home or user it would write")
+    if _FAKE_WORDS.fullmatch(args.user):
+        parser.error(f"--user {args.user!r} is a word this script writes itself")
+    if (args.home.rstrip("/") + "/").startswith(FAKE_HOME + "/"):
+        parser.error(f"--home {args.home!r} is the fake home this script writes")
     lines = args.recording.read_text(encoding="utf-8").splitlines()
     out, sanitizer = sanitize_lines(lines, args.home, args.user)
     found = list(leftovers(out, args.home, args.user))
