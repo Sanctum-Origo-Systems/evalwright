@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import signal
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -367,37 +368,155 @@ def test_only_the_hashes_of_the_two_tokens_are_stored(daemon):
 # A dispatch that fails
 
 
-def _assert_undone(daemon, task_id):
-    """No attempt is left, and the task waits for ``preflight_reset`` at the next start."""
-    assert not daemon.conn.in_transaction
-    daemon.assert_nothing_started()
-    assert daemon.states(task_id) == ["preflight"]
-    assert daemon.audit(task_id) == [("preflight_started", {})]
+def _assert_lost(daemon, task_id, error):
+    """The first attempt ended now as ``worker_lost``, and its task waits for the second one."""
+    now = daemon.clock.now()
+    [attempt] = daemon.attempts()
+    assert (attempt.n, attempt.state) == (1, "worker_lost")
+    assert (attempt.terminal_reason, attempt.ended_at) == ("worker_lost", now)
+    assert daemon.conn.execute("SELECT revoked_at FROM identities").fetchall() == [(now,), (now,)]
+    assert daemon.rows("leases") == []
+    task = daemon.store.get_task(task_id)
+    assert (task.state, task.not_before) == (TaskState.QUEUED, now + 60)
+    assert daemon.audit(task_id) == [
+        ("preflight_started", {}),
+        ("attempt_started", {"attempt": 1}),
+        ("attempt_ended", {"attempt": 1, "terminal_reason": "worker_lost", "error": error}),
+        ("requeued", {"attempt": 1, "reason": "worker_lost"}),
+    ]
 
 
-def test_a_failed_spawn_leaves_no_attempt_and_no_tokens(daemon, monkeypatch):
+def _refuse(daemon, monkeypatch, refused):
+    """Make the spawner raise for every task that ``refused(task)`` is true of."""
+    spawn = daemon.spawner.spawn
+
+    def spawn_or_raise(task, *args):
+        if refused(task):
+            raise OSError(MARKER)
+        return spawn(task, *args)
+
+    monkeypatch.setattr(daemon.spawner, "spawn", spawn_or_raise)
+
+
+def test_a_failed_spawn_ends_the_attempt_as_a_lost_worker(daemon, monkeypatch, capfd, caplog):
     task_id = daemon.add_task()
     seen = []
 
     def spawn(*args):
         seen.append([len(daemon.rows(table)) for table in ("attempts", "identities")])
-        raise OSError("no runner")
+        daemon.clock.advance(5)  # so the end and the delay count from the failure
+        raise OSError(MARKER)
 
     monkeypatch.setattr(daemon.spawner, "spawn", spawn)
-    with pytest.raises(OSError, match="no runner"):
-        daemon.scheduler.tick()
+    daemon.tick()
 
     assert seen == [[1, 2]]  # so the failure came after the tokens were issued
-    _assert_undone(daemon, task_id)
+    _assert_lost(daemon, task_id, "OSError")
     assert daemon.spawner.signals == []
+    assert MARKER not in "\n".join(daemon.conn.iterdump())
+    assert MARKER not in "".join(capfd.readouterr()) + caplog.text
 
 
-def test_a_runner_without_a_start_time_gets_no_lease_and_is_stopped(daemon, monkeypatch):
+@pytest.mark.parametrize(
+    ("raised", "error"),
+    [
+        pytest.param(None, "RuntimeError", id="is-none"),
+        pytest.param(OSError(MARKER), "OSError", id="raises"),
+    ],
+)
+def test_a_runner_without_a_start_time_gets_no_lease_and_is_stopped(
+    daemon, monkeypatch, capfd, caplog, raised, error
+):
     task_id = daemon.add_task()
-    monkeypatch.setattr(daemon.spawner, "process_started_at", lambda pid: None)
-    with pytest.raises(RuntimeError, match="start time"):
-        daemon.scheduler.tick()
 
-    _assert_undone(daemon, task_id)
+    def process_started_at(pid):
+        if raised is not None:
+            raise raised
+
+    monkeypatch.setattr(daemon.spawner, "process_started_at", process_started_at)
+    daemon.tick()
+
+    _assert_lost(daemon, task_id, error)
     [pid] = daemon.spawner.processes
     assert daemon.spawner.signals == [(pid, signal.SIGTERM, False)]
+    assert MARKER not in "\n".join(daemon.conn.iterdump())
+    assert MARKER not in "".join(capfd.readouterr()) + caplog.text
+
+
+def test_a_failed_spawn_does_not_block_the_next_task(daemon, monkeypatch):
+    first, second = daemon.add_task(), daemon.add_task()
+    _refuse(daemon, monkeypatch, lambda task: task.id == first)
+    daemon.tick()
+    assert daemon.states(first, second) == ["queued", "queued"]
+    daemon.tick()
+    assert daemon.states(first, second) == ["queued", "running"]
+
+
+def test_a_task_whose_runner_never_starts_fails_after_attempt_4(daemon, monkeypatch):
+    task_id = daemon.add_task()
+    _refuse(daemon, monkeypatch, lambda task: True)
+    for n, delay in enumerate((60, 300, 1500), start=1):
+        daemon.tick()
+        assert len(daemon.attempts()) == n
+        task = daemon.store.get_task(task_id)
+        assert (task.state, task.not_before) == (TaskState.QUEUED, daemon.clock.now() + delay)
+        daemon.clock.advance(delay)
+    daemon.tick()
+
+    assert daemon.states(task_id) == ["failed"]
+    assert [attempt.n for attempt in daemon.attempts()] == [1, 2, 3, 4]
+    assert daemon.audit(task_id)[-1] == ("failed", {"attempt": 4, "reason": "worker_lost"})
+    revoked = daemon.conn.execute("SELECT revoked_at IS NOT NULL FROM identities").fetchall()
+    assert revoked == [(1,)] * 8
+    assert daemon.rows("leases") == []
+
+
+def _assert_undone(daemon, task_id):
+    """No attempt is left, the task waits for the next start, and the runner got one SIGTERM."""
+    assert not daemon.conn.in_transaction
+    daemon.assert_nothing_started()
+    assert daemon.states(task_id) == ["preflight"]
+    assert daemon.audit(task_id) == [("preflight_started", {})]
+    [pid] = daemon.spawner.processes  # so the failure came after the spawn
+    assert daemon.spawner.signals == [(pid, signal.SIGTERM, False)]
+
+
+def test_a_lease_that_cannot_be_added_undoes_the_dispatch(daemon):
+    task_id = daemon.add_task()
+    daemon.write(
+        "CREATE TRIGGER broken BEFORE INSERT ON leases BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="broken"):
+        daemon.scheduler.tick()
+    _assert_undone(daemon, task_id)
+
+
+def test_a_failed_commit_undoes_the_dispatch(daemon):
+    task_id = daemon.add_task()
+    # The key is deferred, so the lease goes in and only the COMMIT fails.
+    daemon.write("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+    daemon.write("CREATE TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED)")
+    daemon.write(
+        "CREATE TRIGGER broken AFTER INSERT ON leases BEGIN INSERT INTO child VALUES (1); END"
+    )
+    statements = []
+    daemon.conn.set_trace_callback(statements.append)
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        daemon.scheduler.tick()
+    daemon.conn.set_trace_callback(None)
+
+    assert statements[-2:] == ["COMMIT", "ROLLBACK"]
+    _assert_undone(daemon, task_id)
+
+
+def test_a_database_error_while_a_lost_attempt_is_ended_undoes_it(daemon, monkeypatch):
+    task_id = daemon.add_task()
+    monkeypatch.setattr(daemon.spawner, "process_started_at", lambda pid: None)
+    daemon.write(
+        "CREATE TRIGGER broken BEFORE UPDATE ON attempts BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="broken") as raised:
+        daemon.scheduler.tick()
+
+    assert raised.value.__context__ is None  # it doesn't carry the spawner's error into a log
+    _assert_undone(daemon, task_id)

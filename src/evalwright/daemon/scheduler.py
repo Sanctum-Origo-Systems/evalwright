@@ -14,11 +14,24 @@ from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.ids import new_ulid
-from evalwright.core.types import Attempt, AttemptState, Task, TaskState
+from evalwright.core.types import (
+    TERMINAL_TO_ATTEMPT_STATE,
+    Attempt,
+    AttemptState,
+    Task,
+    TaskState,
+    TerminalReason,
+)
 from evalwright.daemon.identities import issue_tokens_in
-from evalwright.daemon.leases import Leases, Spawner
+from evalwright.daemon.leases import FailReason, Leases, Spawner
 from evalwright.daemon.preflight import Preflight
-from evalwright.store.repo import SqliteStore, apply_transition, transaction
+from evalwright.store.repo import (
+    SqliteStore,
+    append_audit,
+    apply_transition,
+    revoke_identity_rows,
+    transaction,
+)
 
 _ATTEMPT_COLUMNS = ", ".join(field.name for field in fields(Attempt))
 
@@ -64,14 +77,16 @@ class Scheduler:
         self._harness_version = harness_version
         self._rng = rng
         self._store = SqliteStore(conn, clock)
-        self._leases = Leases(conn, clock, config)  # for lease expiry (#123)
+        self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry (#123)
 
     def tick(self) -> None:
         """Pick the first runnable task, if a slot is free, and start its attempt or fail it.
 
         Call it outside a transaction. What a check raises fails the task and is not raised here.
-        An error while the attempt is being started is: it leaves no attempt, and the task stays
-        in ``preflight`` until the next daemon start.
+        Nor is what the spawner raises: a runner that can't be started is a lost worker, so its
+        attempt has ended and the retry rule applies. An error from the database is raised. If it
+        comes while the attempt is being started, it leaves no attempt, and the task stays in
+        ``preflight`` until the next daemon start.
         """
         task = self._pick()
         if task is None:
@@ -143,9 +158,15 @@ class Scheduler:
     def _start_attempt(self, task_id: int) -> None:
         """Add the attempt with its tokens and lease, and spawn its runner.
 
-        This is one transaction, so a daemon that dies in it leaves a task in ``preflight``
-        without an attempt, which is what the next start expects. The runner's tokens are unknown
-        until the commit. If there is none, the runner is told to stop.
+        This is one transaction. If the runner can't be started, or its start time can't be read,
+        the same transaction ends the attempt as ``worker_lost``, without a lease. After any other
+        error, a failed commit included, nothing of the attempt is left, the runner is told to
+        stop and the error is raised.
+
+        A daemon that is killed in the transaction also leaves a task in ``preflight`` without an
+        attempt, which is what the next start expects. But if that happens between the spawn and
+        the commit, the runner is still alive, and nobody sends it SIGTERM. Its tokens were never
+        stored, so the daemon refuses its every call.
         """
         pid = None
         try:
@@ -168,13 +189,52 @@ class Scheduler:
                     meta={"attempt": attempt.n},
                 )
                 task = self._store.get_task(task_id)
-                pid = self._spawner.spawn(task, attempt, runner_token, bridge_token)
-                self._add_lease(task, attempt, pid, now)
+                lost = None
+                try:
+                    pid = self._spawner.spawn(task, attempt, runner_token, bridge_token)
+                    started_at = self._spawner.process_started_at(pid)
+                    if started_at is None:
+                        raise RuntimeError("the runner exited before its start time could be read")
+                except Exception as error:
+                    lost = type(error).__name__  # its message is dropped, as it may hold a path
+                # Not in the handler: an error raised there would carry the dropped one with it.
+                if lost is None:
+                    self._add_lease(task, attempt, pid, started_at, now)
+                else:
+                    if pid is not None:
+                        self._terminate(pid)
+                        pid = None  # so a failure from here on doesn't signal it again
+                    self._end_lost_attempt(task, attempt, lost)
         except BaseException:
             if pid is not None:
-                with contextlib.suppress(ProcessLookupError):  # it has already exited
-                    self._spawner.signal(pid, signal.SIGTERM, False)
+                self._terminate(pid)
             raise
+
+    def _terminate(self, pid: int) -> None:
+        with contextlib.suppress(ProcessLookupError):  # it has already exited
+            self._spawner.signal(pid, signal.SIGTERM, False)
+
+    def _end_lost_attempt(self, task: Task, attempt: Attempt, error: str) -> None:
+        """End an attempt whose runner didn't start, and requeue or fail its task.
+
+        ``error`` is the name of an exception's type. Committing is up to the caller.
+        """
+        now = self._clock.now()  # a spawn may take a while to fail
+        reason = TerminalReason.WORKER_LOST
+        revoke_identity_rows(self._conn, attempt.id, at=now)
+        self._conn.execute(
+            "UPDATE attempts SET terminal_reason = ?, state = ?, ended_at = ? WHERE id = ?",
+            (reason, TERMINAL_TO_ATTEMPT_STATE[reason], now, attempt.id),
+        )
+        append_audit(
+            self._conn,
+            at=now,
+            task_id=task.id,
+            actor="core",
+            action="attempt_ended",
+            meta={"attempt": attempt.n, "terminal_reason": reason, "error": error},
+        )
+        self._leases.retry_or_fail(task, FailReason.WORKER_LOST)
 
     def _cancelled(self, task_id: int) -> bool:
         """Whether the user cancelled the task while its checks ran."""
@@ -202,10 +262,7 @@ class Scheduler:
         attempt = Attempt(*row)
         return replace(attempt, state=AttemptState(attempt.state))
 
-    def _add_lease(self, task: Task, attempt: Attempt, pid: int, now: int) -> None:
-        started_at = self._spawner.process_started_at(pid)
-        if started_at is None:
-            raise RuntimeError("the runner exited before its start time could be read")
+    def _add_lease(self, task: Task, attempt: Attempt, pid: int, started_at: int, now: int) -> None:
         self._conn.execute(
             "INSERT INTO leases (attempt_id, task_id, source_key, holder_pid, holder_started_at, "
             "expires_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
