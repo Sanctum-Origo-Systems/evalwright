@@ -159,11 +159,7 @@ def test_auth_paths_agree():
     named = re.search(r"An endpoint's `auth` is (.*?);", config, re.S)
     assert named, "the Config section no longer names the auth values"
     names = set(re.findall(r"`(\w+)` \(", named.group(1)))
-    selftests = re.search(r"CREATE TABLE selftests \((.*?)\) STRICT;", _schema_sql(), re.S)
-    assert selftests, "no selftests table in the schema"
-    auth_path = re.search(r"auth_path TEXT NOT NULL,\s*--(.*)", selftests.group(1))
-    assert auth_path, "selftests.auth_path no longer lists its values"
-    assert names == set(re.findall(r"'(\w+)'", auth_path.group(1)))
+    assert names == set(_check_values("auth_path", "selftests"))
     assert set(re.findall(r"auth: (\w+)", config)) <= names
 
 

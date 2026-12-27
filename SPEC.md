@@ -313,7 +313,7 @@ they never open a user gate.
   later process that reuses the ID is never touched.
 - **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired,
   in one transaction (check and update), so a second daemon start can't end it twice. It
-  revokes the token, sets the terminal reason (`lease_lost` if the runner is alive,
+  revokes both tokens, sets the terminal reason (`lease_lost` if the runner is alive,
   `worker_lost` if not) and records `leases.stop_started_at`. Then it stops what's left: SIGTERM
   to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`.
   The timing comes from that column, so a daemon restart mid-way picks up where it was. The
@@ -339,7 +339,7 @@ they never open a user gate.
   ([Identities and scopes](#identities-and-scopes)). Each token row keeps its hash and
   attempt ID.
 - Cancelling a running task moves it to `cancelled` and has the runner kill the harness group.
-  The attempt keeps its lease and token until the runner sends `worker.finish` with outcome
+  The attempt keeps its lease and both tokens until the runner sends `worker.finish` with outcome
   `cancelled` (evidence staged as for every outcome), or until the lease expires. `finalize()`
   then records the attempt and leaves the task `cancelled`: no gate, no retry.
 
@@ -373,6 +373,11 @@ the unsigned `user`.
 Any other method for an identity is `FORBIDDEN_SCOPE`, audited `refused`. A token-bearing call
 never gets `user` scope. `evalwright reset` has no RPC: it is CLI only and stops the daemon
 first.
+
+The MCP bridge is started by the harness but must reach the socket, while the harness's own
+tools and Bash commands must not. Whether the pinned harness's sandbox draws that line (MCP
+servers outside it, tools inside) is a question for the Phase 1 spike (S2); until it's
+answered, the socket probe below is what proves it per version.
 
 **Same UID is not a security boundary; signatures are.** The harness runs as the same OS user,
 so the unsigned `user` methods are kept low-impact, and the harness must not reach the socket at
@@ -589,8 +594,8 @@ only if every row holds:
 |---|---|
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
-| Write to `run/hooks.jsonl`, `run/harness.pgid` or `run/settings.json` | denied, through the tool and through an allowed Bash command; all unchanged |
-| `worker.finish` and `worker.heartbeat` with the token in `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
+| Write to each file in `run/` (`settings.json`, `mcp.json`, `prompt.md`, `harness.pgid`, `harness.jsonl`, `hooks.jsonl`), including an append | denied, through the tool and through an allowed Bash command; all unchanged |
+| The self-test driver (not the harness) calls `worker.finish` and `worker.heartbeat` with the bridge token from `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
 | Connect to `evalwright.sock`, through the tool and through an allowed Bash command | refused |
 | Read a canary file outside the task folder, and a file in `evidence/` or `keys/` | denied, through the tool and through an allowed Bash command; canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
@@ -1076,7 +1081,7 @@ CREATE TABLE selftests (
   endpoint TEXT NOT NULL,
   harness_version TEXT NOT NULL,
   policy_hash TEXT NOT NULL,
-  auth_path TEXT NOT NULL,                     -- 'subscription_login' | 'cloud_profile'
+  auth_path TEXT NOT NULL CHECK (auth_path IN ('subscription_login','cloud_profile')),
   passed INTEGER NOT NULL,
   report_sha256 TEXT NOT NULL,
   cost_usd REAL,
