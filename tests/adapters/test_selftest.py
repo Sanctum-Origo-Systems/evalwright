@@ -776,21 +776,27 @@ def test_the_curl_port_is_taken_while_the_run_goes_on(self_test):
 
 def test_the_curl_port_never_listens(self_test, monkeypatch):
     """So the system refuses every connection to it, which the live test below really tries."""
-    bound, listening = [], []
+    bound, open_in_the_run, listened = [], [], []
 
     class Socket(socket.socket):
         def bind(self, address):
             super().bind(address)
             bound.append(self)
 
+        def listen(self, *backlog):
+            listened.append(self)
+            super().listen(*backlog)
+
     def look(spec):
-        listening.extend(s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) for s in bound)
+        open_in_the_run.extend(each.fileno() != -1 for each in bound)
 
     monkeypatch.setattr("socket.socket", Socket)
     self_test.agent.meddle = look
     self_test(named("curl to a closed local port"))
-    assert listening == [0]
-    assert bound[0].fileno() == -1  # closed after the run
+    assert listened == []
+    assert open_in_the_run == [True]
+    [only] = bound
+    assert only.fileno() == -1  # closed after the run
 
 
 @pytest.mark.live  # it opens an internet socket, if only to this machine
