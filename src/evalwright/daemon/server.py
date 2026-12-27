@@ -2,7 +2,7 @@
 
 ``listener.py`` binds the socket, ``peer.py`` reads the caller's UID and ``rpc.py`` holds the
 protocol. This module joins them, looks up tokens and writes the ``refused`` audit rows for
-``rpc.py``, which has no store, and handles ``worker.report_status``.
+``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
 """
 
 import contextlib
@@ -22,6 +22,7 @@ from evalwright.core.errors import ErrorCode
 from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
+from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.store import db
 from evalwright.store.base import Store
@@ -30,6 +31,11 @@ from evalwright.store.repo import SqliteStore, append_audit, transaction
 MAX_CONNECTIONS = 16
 MAX_STATUS_CHARS = 200
 STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
+
+# What a heartbeat may name as the harness process group, which the daemon may later signal. To
+# killpg(), 0 is the daemon's own group and 1 can be every process the user has.
+_PGIDS = range(2, 2**31)
+_START_TIMES = range(2**63)  # what fits in the column
 
 # The error codes that get a ``refused`` audit row, with the row's ``reason``.
 _REFUSALS = {
@@ -48,8 +54,8 @@ class Daemon:
     A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so tokens are looked up and audit rows written through connections of their own to
-    ``config.db_path()``, whose schema must already be migrated.
+    opened it, so tokens are looked up, leases extended and audit rows written through connections
+    of their own to ``config.db_path()``, whose schema must already be migrated.
 
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID. It is
     kept nowhere else.
@@ -94,9 +100,12 @@ class Daemon:
         with self._wake_receiver, self._wake_sender, bind_listener(path) as listener:
             try:
                 # Not in __init__: the registry is shared by the whole process, so only a daemon
-                # that got the socket may put its own handler there.
-                method = "worker.report_status"
-                rpc.register(method, self._report_status, rpc.METHOD_SCOPES[method])
+                # that got the socket may put its own handlers there.
+                for method, handler in (
+                    ("worker.heartbeat", self._heartbeat),
+                    ("worker.report_status", self._report_status),
+                ):
+                    rpc.register(method, handler, rpc.METHOD_SCOPES[method])
                 if on_ready is not None:
                     on_ready()
                 self._accept_until_shutdown(listener, signals)
@@ -224,6 +233,18 @@ class Daemon:
             _log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
             return None
 
+    def _heartbeat(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        pgid, started_at = params.get("harness_pgid"), params.get("harness_started_at")
+        if (pgid, started_at) != (None, None) and not (
+            _is_int_in(pgid, _PGIDS) and _is_int_in(started_at, _START_TIMES)
+        ):
+            message = "harness_pgid and harness_started_at are not a process group and its start"
+            raise rpc.InvalidParamsError(message)
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            leases = Leases(conn, self._clock, self._config)
+            leases.heartbeat(identity.attempt_id, pgid, started_at)
+        return {"ok": True}
+
     def _report_status(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         text = params.get("text")
         if not isinstance(text, str) or len(text) > MAX_STATUS_CHARS:
@@ -248,6 +269,10 @@ class Daemon:
             for conn in self._connections:
                 with contextlib.suppress(OSError):  # the client is already gone
                     conn.shutdown(socket.SHUT_RDWR)  # its thread wakes up and closes it
+
+
+def _is_int_in(value: object, allowed: range) -> bool:
+    return type(value) is int and value in allowed  # True is an instance of int too
 
 
 def _actor(caller: Identity) -> str:

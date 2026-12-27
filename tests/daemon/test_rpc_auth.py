@@ -25,6 +25,7 @@ OTHER_ATTEMPT = 42
 
 FORBIDDEN_SCOPE = 1001
 BAD_TOKEN = 1002
+LEASE_LOST = 1008
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 REASONS = {FORBIDDEN_SCOPE: "forbidden_scope", BAD_TOKEN: "bad_token"}
@@ -204,9 +205,8 @@ def test_a_live_runner_token_reaches_the_handler_of_its_own_attempt(client, conn
     assert _audit(conn) == []
 
 
-@pytest.mark.parametrize("method", RUNNER_METHODS)
-def test_a_live_runner_token_is_not_refused_without_a_handler_either(client, conn, tokens, method):
-    response = client.call(method, tokens[ATTEMPT].runner, attempt_id=ATTEMPT)
+def test_a_live_runner_token_is_not_refused_without_a_handler_either(client, conn, tokens):
+    response = client.call("worker.finish", tokens[ATTEMPT].runner, attempt_id=ATTEMPT)
     assert _code(response) == METHOD_NOT_FOUND
     assert _audit(conn) == []
 
@@ -253,6 +253,82 @@ def test_any_other_token_is_refused_and_changes_nothing(
     assert _work(conn) == before
     assert handler.calls == []
     client.assert_usable()
+
+
+# worker.heartbeat with the daemon's own handler
+
+
+def _lease(conn, attempt_id):
+    return conn.execute(
+        "SELECT heartbeat_at, expires_at, harness_pgid, harness_started_at FROM leases "
+        "WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+
+
+def test_a_heartbeat_extends_the_lease_of_its_own_attempt_only(client, conn, clock, tokens):
+    token, other = tokens[ATTEMPT].runner, _lease(conn, OTHER_ATTEMPT)
+    for harness in [{"harness_pgid": 500, "harness_started_at": 77}, {}]:
+        clock.advance(600)
+        response = client.call("worker.heartbeat", token, attempt_id=ATTEMPT, **harness)
+        assert response["result"] == {"ok": True}
+        assert _lease(conn, ATTEMPT) == (clock.now(), clock.now() + 1500, 500, 77)
+    assert _lease(conn, OTHER_ATTEMPT) == other
+    assert _audit(conn) == []
+
+
+def test_a_heartbeat_on_an_expired_lease_is_lease_lost(client, conn, clock, tokens):
+    clock.advance(1000)
+    before = _work(conn)
+    response = client.call("worker.heartbeat", tokens[ATTEMPT].runner, attempt_id=ATTEMPT)
+    assert _code(response) == LEASE_LOST
+    assert _work(conn) == before
+    assert _audit(conn) == []
+    client.assert_usable()
+
+
+@pytest.mark.parametrize(
+    ("pgid", "started_at"),
+    [
+        (500, None),
+        (None, 77),
+        # To killpg(), 0 is the caller's own group and 1 can be every process.
+        *((pgid, 77) for pgid in (-1, 0, 1, True, "500", 500.0, 2**31)),
+        *((500, started_at) for started_at in (-1, True, "77", 77.0, 2**63)),
+    ],
+)
+def test_a_heartbeat_with_an_unusable_process_group_is_invalid(
+    client, conn, tokens, pgid, started_at
+):
+    before = _work(conn)
+    response = client.call(
+        "worker.heartbeat",
+        tokens[ATTEMPT].runner,
+        attempt_id=ATTEMPT,
+        harness_pgid=pgid,
+        harness_started_at=started_at,
+    )
+    assert _code(response) == INVALID_PARAMS
+    assert _work(conn) == before
+
+
+@pytest.mark.parametrize(("owner", "which", "revoked", "_on_finish", "code"), REFUSED)
+def test_a_refused_heartbeat_leaves_the_lease_unchanged(
+    client, conn, store, clock, tokens, owner, which, revoked, _on_finish, code
+):
+    if revoked:
+        revoke_attempt(store, owner, clock)
+    token = getattr(tokens[owner], which) if owner else which
+    before = _work(conn)
+
+    response = client.call(
+        "worker.heartbeat", token, attempt_id=ATTEMPT, harness_pgid=500, harness_started_at=77
+    )
+
+    assert _code(response) == code
+    actor = f"worker:{owner}" if owner else "user"
+    assert _audit(conn) == [_refused(code, actor, method="worker.heartbeat", attempt_id=ATTEMPT)]
+    assert _work(conn) == before
 
 
 # All other calls
