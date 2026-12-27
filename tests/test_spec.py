@@ -216,6 +216,11 @@ def test_every_section_fits_the_context_budget():
         assert len(part) <= 4_500, part.splitlines()[0]
 
 
+def _words(text: str) -> list[str]:
+    # SPEC.md's keyword match: runs of letters, digits and underscores, ignoring case.
+    return re.findall(r"\w+", text.casefold())
+
+
 def _fixture_examples() -> dict[str, dict]:
     section = _sections(SPEC.read_text())["Fixtures and graders"]
     blocks = [json.loads(block) for block in re.findall(r"```json\n(.*?)```", section, re.S)]
@@ -258,8 +263,12 @@ def test_fixture_and_grader_examples_parse_and_agree():
     planted, comment = expected["planted"][0], review["comments"][0]
     assert comment["file"] == planted["file"]
     assert planted["lines"][0] <= comment["line"] <= planted["lines"][1]
-    text = comment["comment"].lower()
-    named = any(keyword.lower() in text for keyword in planted["keywords"])
-    assert named or comment["severity"] == planted["severity"]
-    assert named, "the example should show the keyword rule, not only the severity rule"
+    said = _words(comment["comment"])
+    phrases = [_words(keyword) for keyword in planted["keywords"]]
+    assert phrases and all(phrases), "every keyword has at least one word"
+    assert any(
+        said[start : start + len(phrase)] == phrase
+        for phrase in phrases
+        for start in range(len(said))
+    ), "the example comment must contain a keyword; severity never counts"
     assert examples["meta.v1"]["source"] == review["source"]
