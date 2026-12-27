@@ -18,8 +18,8 @@ from collections.abc import Callable
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode
-from evalwright.core.types import Identity, IdentityKind
 from evalwright.daemon import peer, rpc
+from evalwright.daemon.identities import UNSIGNED_USER
 from evalwright.daemon.listener import bind_listener
 from evalwright.store import db
 from evalwright.store.base import Store
@@ -32,25 +32,11 @@ STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
 _SHORTAGES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 RETRY_SECONDS = 1.0  # the wait before the next accept() during a shortage
 
-# The caller without a token. It has no row in ``identities``.
-_UNSIGNED_USER = Identity(
-    id=0,
-    kind=IdentityKind.USER,
-    owner="user",
-    task_id=None,
-    attempt_id=None,
-    token_hash=None,
-    public_key=None,
-    key_id=None,
-    created_at=0,
-    revoked_at=None,
-)
-
 
 class Daemon:
     """Serves the API on ``config.socket_path()``. An instance serves once.
 
-    Every call is made as the unsigned ``user``: looking up a worker's token isn't built yet.
+    Every call is made as the unsigned ``user``: it doesn't look up a worker's token yet.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
     opened it, so the audit rows written here go through connections of their own to
@@ -202,7 +188,7 @@ class Daemon:
     def _answer(self, line: bytes) -> bytes | None:
         """The response line, or None if handling the request hit a bug, which is logged."""
         try:
-            response = rpc.handle_line(line, _UNSIGNED_USER)
+            response = rpc.handle_line(line, UNSIGNED_USER)
             error = response.get("error")
             if error and error["code"] == ErrorCode.FORBIDDEN_SCOPE:
                 method = _method_name(line)

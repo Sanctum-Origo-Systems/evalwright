@@ -1,16 +1,18 @@
 """The store protocol of SPEC.md#core-types-and-protocols and its in-memory fake."""
 
 import json
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Protocol
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.states import check
-from evalwright.core.types import AuditEvent, TaskState
+from evalwright.core.types import AuditEvent, Identity, IdentityKind, TaskState
 
 
 class Store(Protocol):
-    """Where tasks and the audit log live."""
+    """Where tasks, identities and the audit log live."""
 
     def transition(
         self,
@@ -29,6 +31,26 @@ class Store(Protocol):
         """
         ...
 
+    def add_worker_identities(
+        self,
+        *,
+        owner: str,
+        task_id: int,
+        attempt_id: int,
+        token_hashes: Mapping[IdentityKind, str],
+        at: int,
+    ) -> None:
+        """Add one identity per kind in ``token_hashes``, created ``at``, all or none."""
+        ...
+
+    def identity_by_token_hash(self, token_hash: str) -> Identity | None:
+        """The identity with this token hash, revoked or not, or None if there is none."""
+        ...
+
+    def revoke_identities(self, attempt_id: int, *, at: int) -> None:
+        """Set ``revoked_at`` on those of the attempt's identities that aren't revoked yet."""
+        ...
+
 
 class FakeStore:
     """A store for tests, in memory. ``seed``, ``state`` and ``events`` aren't in the protocol.
@@ -40,6 +62,7 @@ class FakeStore:
         self._clock = clock
         self._states: dict[int, TaskState] = {}
         self._events: list[AuditEvent] = []
+        self._identities: list[Identity] = []
 
     def transition(
         self,
@@ -67,6 +90,39 @@ class FakeStore:
         )
         self._states[task_id] = new
         self._events.append(event)
+
+    def add_worker_identities(
+        self,
+        *,
+        owner: str,
+        task_id: int,
+        attempt_id: int,
+        token_hashes: Mapping[IdentityKind, str],
+        at: int,
+    ) -> None:
+        for kind, token_hash in token_hashes.items():
+            identity = Identity(
+                id=len(self._identities) + 1,
+                kind=kind,
+                owner=owner,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                token_hash=token_hash,
+                public_key=None,
+                key_id=None,
+                created_at=at,
+                revoked_at=None,
+            )
+            self._identities.append(identity)
+
+    def identity_by_token_hash(self, token_hash: str) -> Identity | None:
+        return next((i for i in self._identities if i.token_hash == token_hash), None)
+
+    def revoke_identities(self, attempt_id: int, *, at: int) -> None:
+        self._identities = [
+            replace(i, revoked_at=at) if i.attempt_id == attempt_id and i.revoked_at is None else i
+            for i in self._identities
+        ]
 
     def seed(self, task_id: int, state: TaskState) -> None:
         """Put a task in ``state`` without a transition or an audit event."""
