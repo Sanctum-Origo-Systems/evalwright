@@ -14,6 +14,8 @@ writes it. Issues cite it with `Spec:` lines instead of pasting spec text.
   (replay) and fakes.
 - Never add skip, xfail or importorskip to get a check to pass.
 - Inject time and randomness (clock and rng parameters). No time.sleep in tests.
+- A test that binds a Unix socket uses the `short_tmp` fixture, never `tmp_path`: macOS caps
+  socket paths at 104 bytes and its `tmp_path` is longer.
 - Recorded runs are sanitized before they're committed: no home paths, usernames, session IDs
   or tool and MCP server lists.
 
