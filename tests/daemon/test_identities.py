@@ -13,9 +13,9 @@ import pytest
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Identity, IdentityKind, TaskLabel
-from evalwright.daemon.identities import issue_tokens, resolve, revoke_attempt
+from evalwright.daemon.identities import issue_tokens, issue_tokens_in, resolve, revoke_attempt
 from evalwright.store import db
-from evalwright.store.repo import SqliteStore, append_audit, transaction
+from evalwright.store.repo import SqliteStore, append_audit, revoke_identity_rows, transaction
 
 ATTEMPT = 41
 OTHER_ATTEMPT = 42
@@ -119,6 +119,44 @@ def test_the_rng_determines_the_tokens(store, tasks, clock):
     assert sizes == [32, 32]
     assert all(re.fullmatch(r"[A-Za-z0-9_-]+", token) for token in tokens)
     assert [base64.urlsafe_b64decode(token + "=") for token in tokens] == values
+
+
+def test_issue_tokens_in_stores_what_issue_tokens_does(conn, store, tasks, clock):
+    def rng_from(first: int):
+        values = iter([bytes([first]) * 32, bytes([first + 1]) * 32])
+        return lambda size: next(values)
+
+    expected = issue_tokens(store, tasks[ATTEMPT], ATTEMPT, clock, rng=rng_from(1))
+    issued = [resolve(store, token) for token in expected]
+    conn.execute("DELETE FROM identities")
+    conn.commit()
+
+    with transaction(conn):
+        tokens = issue_tokens_in(conn, tasks[ATTEMPT], ATTEMPT, at=1000, rng=rng_from(1))
+
+    assert tokens == expected
+    assert [resolve(store, token) for token in tokens] == issued
+
+
+def test_tokens_issued_and_revoked_in_a_transaction_are_undone_with_it(conn, store, tasks, clock):
+    old = issue_tokens(store, tasks[ATTEMPT], ATTEMPT, clock)
+    before = _rows(conn, "identities")
+
+    with pytest.raises(LookupError, match="at the end"), transaction(conn):
+        new = issue_tokens_in(conn, tasks[OTHER_ATTEMPT], OTHER_ATTEMPT, at=1060)
+        revoke_identity_rows(conn, ATTEMPT, at=1060)
+        assert [resolve(store, token).created_at for token in new] == [1060, 1060]
+        assert [resolve(store, token).revoked_at for token in old] == [1060, 1060]
+        raise LookupError("at the end")
+
+    assert _rows(conn, "identities") == before
+
+
+def test_issue_tokens_in_needs_an_open_transaction(conn, tasks):
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        issue_tokens_in(conn, tasks[ATTEMPT], ATTEMPT, at=1000)
+    assert not conn.in_transaction
+    assert _rows(conn, "identities") == []
 
 
 def test_no_plain_token_reaches_the_disk(path, store, tasks, clock):

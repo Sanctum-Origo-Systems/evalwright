@@ -1,18 +1,42 @@
-"""Leases: starting and watching runners, the heartbeat and the retry rule.
+"""Leases: starting and watching runners, the heartbeat, lease expiry and the retry rule.
 
-SPEC.md#leases-retries-and-caps. Ending an attempt whose lease has expired isn't here yet.
+SPEC.md#leases-retries-and-caps.
 """
 
+import contextlib
 import itertools
+import os
+import signal
 import sqlite3
+from dataclasses import fields
 from enum import StrEnum
+from pathlib import Path
 from typing import NamedTuple, Protocol
 
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import Attempt, Task, TaskState
-from evalwright.store.repo import SqliteStore, apply_transition, transaction
+from evalwright.core.types import (
+    TERMINAL_TO_ATTEMPT_STATE,
+    Attempt,
+    Lease,
+    Task,
+    TaskState,
+    TerminalReason,
+)
+from evalwright.store.repo import (
+    SqliteStore,
+    append_audit,
+    apply_transition,
+    revoke_identity_rows,
+    transaction,
+)
+
+# Both count from ``stop_started_at``.
+_KILL_AFTER_S = 30
+_STUCK_AFTER_S = 90
+
+_LEASE_COLUMNS = ", ".join(field.name for field in fields(Lease))
 
 
 class Spawner(Protocol):
@@ -138,6 +162,7 @@ class Leases:
         scheduler = config.data["scheduler"]
         self._conn = conn
         self._clock = clock
+        self._home = config.home
         self._ttl_s = 60 * scheduler["lease_ttl_minutes"]
         # The delay after attempt 1, after attempt 2 and so on. The config may list spare ones.
         delays = scheduler["backoff_minutes"][: scheduler["retries"]]
@@ -179,6 +204,146 @@ class Leases:
                 message = f"attempt {attempt_id} no longer holds its lease"
                 raise EvalwrightError(ErrorCode.LEASE_LOST, message)
 
+    def expire(self, now: int, spawner: Spawner) -> None:
+        """End every attempt whose lease has expired, and take each stop as far as it can go.
+
+        Call it on every tick and at daemon start, outside a transaction. It never waits: what is
+        still alive gets a signal, and a later call looks again. How far a stop has come is only
+        in the store, so a restarted daemon goes on with it.
+        """
+        for lease in self._select("expires_at <= ? AND stop_started_at IS NULL", now):
+            self._end_attempt(lease, now, spawner)
+        for lease in self._select("stop_started_at IS NOT NULL"):
+            self._stop(lease, now, spawner)
+
+    def _select(self, where: str, *values: int) -> list[Lease]:
+        rows = self._conn.execute(f"SELECT {_LEASE_COLUMNS} FROM leases WHERE {where}", values)
+        return [Lease(*row) for row in rows.fetchall()]
+
+    def _end_attempt(self, lease: Lease, now: int, spawner: Spawner) -> None:
+        """End the attempt and start its stop, unless it was ended or extended in the meantime."""
+        alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
+        reason = TerminalReason.LEASE_LOST if alive else TerminalReason.WORKER_LOST
+        with transaction(self._conn):
+            updated = self._conn.execute(
+                "UPDATE leases SET stop_started_at = :now WHERE attempt_id = :attempt_id "
+                "AND expires_at <= :now AND stop_started_at IS NULL",
+                {"now": now, "attempt_id": lease.attempt_id},
+            ).rowcount
+            if not updated:
+                return
+            revoke_identity_rows(self._conn, lease.attempt_id, at=now)
+            self._conn.execute(
+                "UPDATE attempts SET terminal_reason = ?, state = ?, ended_at = ? WHERE id = ?",
+                (reason, TERMINAL_TO_ATTEMPT_STATE[reason], now, lease.attempt_id),
+            )
+            attempt, _ = self._attempt(lease)
+            append_audit(
+                self._conn,
+                at=now,
+                task_id=lease.task_id,
+                actor="core",
+                action="attempt_ended",
+                meta={"attempt": attempt, "terminal_reason": reason},
+            )
+
+    def _attempt(self, lease: Lease) -> tuple[int, str]:
+        """The number and the terminal reason of the lease's attempt."""
+        return self._conn.execute(
+            "SELECT n, terminal_reason FROM attempts WHERE id = ?", (lease.attempt_id,)
+        ).fetchone()
+
+    def _stop(self, lease: Lease, now: int, spawner: Spawner) -> None:
+        """Signal what is left of an ended attempt, or release its lease if nothing is."""
+        # The runner is checked first, so a harness it started just before it died is still seen.
+        alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
+        pid = lease.holder_pid if alive else None
+        pgid = self._live_group(lease, now, spawner)
+        if pid is None and pgid is None:
+            self._release(lease)
+            return
+        stopping_s = now - lease.stop_started_at
+        # SIGTERM is sent on every call until then: the store doesn't say whether one was sent
+        # before the daemon restarted.
+        sig = signal.SIGTERM if stopping_s < _KILL_AFTER_S else signal.SIGKILL
+        for target, group in ((pid, False), (pgid, True)):
+            if target is not None:
+                with contextlib.suppress(ProcessLookupError):  # it has just exited
+                    spawner.signal(target, sig, group)
+        if stopping_s >= _STUCK_AFTER_S:
+            self._mark_stuck(lease, now, pid, pgid)
+
+    def _live_group(self, lease: Lease, now: int, spawner: Spawner) -> int | None:
+        """The attempt's harness group, or None if it is gone or none is recorded.
+
+        The first time a group is seen gone, ``harness_gone_at`` is set, and no group is looked
+        for again. Having none on record doesn't set it: a live runner may still start one.
+        """
+        if lease.harness_gone_at is not None:
+            return None
+        recorded = self._recorded_group(lease)
+        if recorded is None:
+            return None
+        pgid, started_at = recorded
+        leader = spawner.process_started_at(pgid)
+        # An ID isn't reused while its group exists, so another leader means the group is gone.
+        # Without a leader, its children may still run.
+        if leader == started_at or (leader is None and not spawner.group_gone(pgid)):
+            return pgid
+        with transaction(self._conn):
+            self._conn.execute(
+                "UPDATE leases SET harness_gone_at = ? WHERE attempt_id = ?",
+                (now, lease.attempt_id),
+            )
+        return None
+
+    def _recorded_group(self, lease: Lease) -> tuple[int, int] | None:
+        """The harness group's ID and its leader's start time, from the lease or else the file."""
+        if lease.harness_pgid is not None and _may_be_harness(lease.harness_pgid):
+            return lease.harness_pgid, lease.harness_started_at
+        path = self._home / "tasks" / str(lease.task_id) / "run" / "harness.pgid"
+        recorded = _read_pgid_file(path)
+        return recorded if recorded and _may_be_harness(recorded[0]) else None
+
+    def _release(self, lease: Lease) -> None:
+        """Delete the lease of a stopped attempt and apply the retry rule."""
+        with transaction(self._conn):
+            deleted = self._conn.execute(
+                "DELETE FROM leases WHERE attempt_id = ?", (lease.attempt_id,)
+            ).rowcount
+            task = SqliteStore(self._conn, self._clock).get_task(lease.task_id)
+            # A cancelled task stays so, and one whose lease was stuck has already failed.
+            if deleted and task.state is TaskState.RUNNING:
+                _, reason = self._attempt(lease)
+                self.retry_or_fail(task, FailReason(reason))
+
+    def _mark_stuck(self, lease: Lease, now: int, pid: int | None, pgid: int | None) -> None:
+        """Fail the task and record what survives, the first time only. The lease stays."""
+        with transaction(self._conn):
+            # A stuck attempt is its task's last one, so a task has at most one such event.
+            if self._conn.execute(
+                "SELECT 1 FROM audit WHERE task_id = ? AND action = 'lease_stuck'",
+                (lease.task_id,),
+            ).fetchone():
+                return
+            attempt, _ = self._attempt(lease)
+            event = {
+                "at": now,
+                "task_id": lease.task_id,
+                "actor": "core",
+                "action": "lease_stuck",
+                "meta": {"attempt": attempt, "pid": pid, "pgid": pgid},
+            }
+            state = SqliteStore(self._conn, self._clock).get_task(lease.task_id).state
+            if state is TaskState.CANCELLED:
+                append_audit(self._conn, **event)
+                return
+            apply_transition(self._conn, expected=state, new=TaskState.FAILED, **event)
+            self._conn.execute(
+                "UPDATE tasks SET fail_code = ? WHERE id = ?",
+                (ErrorCode.LEASE_LOST.name, lease.task_id),
+            )
+
     def retry_or_fail(self, task: Task, reason: FailReason) -> TaskState:
         """Requeue a task whose latest attempt failed, or fail it, and return its new state.
 
@@ -214,3 +379,25 @@ class Leases:
                 "UPDATE tasks SET not_before = ? WHERE id = ?", (now + delay, task.id)
             )
         return new
+
+
+def _may_be_harness(pgid: int) -> bool:
+    """False for an ID that must never be signalled as a group, whoever recorded it.
+
+    To ``kill``, group 0 is the caller's own and group 1 is every process. The runner is in the
+    daemon's group, so that one is never a harness's either.
+    """
+    return pgid > 1 and pgid != os.getpgrp()
+
+
+def _read_pgid_file(path: Path) -> tuple[int, int] | None:
+    """The ``<pgid> <started_at>`` that ``evalwright launch`` wrote, or None if it wrote none.
+
+    The launcher puts the whole file in place in one step before it starts the harness. So a file
+    with anything else in it isn't the launcher's, and counts as missing.
+    """
+    try:
+        pgid, started_at = path.read_text(encoding="ascii").split()
+        return int(pgid), int(started_at)
+    except (FileNotFoundError, ValueError):
+        return None

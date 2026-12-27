@@ -27,9 +27,11 @@ from evalwright.store import db
 from evalwright.store.repo import (
     AUDIT_ACTIONS,
     SqliteStore,
+    add_worker_identity_rows,
     append_audit,
     apply_transition,
     insert_task_row,
+    revoke_identity_rows,
     transaction,
 )
 
@@ -470,15 +472,81 @@ def test_a_refused_move_leaves_the_callers_transaction_open(conn, store, refused
     assert _events(conn) == []
 
 
+def _insert_attempt(conn: sqlite3.Connection, task_id: int) -> None:
+    """Add attempt 41."""
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
+            "started_at, evidence_dir) "
+            "VALUES (41, 'uid-41', ?, 1, 'fake', 'fake', '1.0.0', 'running', 0, 'e')",
+            (task_id,),
+        )
+
+
+def _add_identities(conn: sqlite3.Connection, task_id: int) -> None:
+    hashes = {IdentityKind.WORKER: "a" * 64, IdentityKind.WORKER_BRIDGE: "b" * 64}
+    add_worker_identity_rows(
+        conn, owner="user", task_id=task_id, attempt_id=41, token_hashes=hashes, at=2000
+    )
+
+
+def _identities(conn: sqlite3.Connection) -> list[tuple]:
+    return conn.execute(
+        "SELECT kind, owner, task_id, attempt_id, token_hash, created_at, revoked_at "
+        "FROM identities ORDER BY id"
+    ).fetchall()
+
+
+def test_identity_rows_are_part_of_the_callers_transaction(conn, store):
+    task_id = _insert(store)
+    _insert_attempt(conn, task_id)
+
+    def expected(revoked_at: int | None) -> list[tuple]:
+        return [
+            ("worker", "user", task_id, 41, "a" * 64, 2000, revoked_at),
+            ("worker_bridge", "user", task_id, 41, "b" * 64, 2000, revoked_at),
+        ]
+
+    with pytest.raises(LookupError), transaction(conn):
+        _add_identities(conn, task_id)
+        assert _identities(conn) == expected(None)
+        raise LookupError
+    assert _identities(conn) == []
+
+    with transaction(conn):
+        _add_identities(conn, task_id)
+    with pytest.raises(LookupError), transaction(conn):
+        revoke_identity_rows(conn, 41, at=2060)
+        assert _identities(conn) == expected(2060)
+        raise LookupError
+    assert _identities(conn) == expected(None)
+
+    for at in (2060, 2070):  # the first time is kept
+        with transaction(conn):
+            revoke_identity_rows(conn, 41, at=at)
+        assert _identities(conn) == expected(2060)
+
+
+def test_identity_rows_need_an_open_transaction(conn, store):
+    task_id = _insert(store)
+    _insert_attempt(conn, task_id)
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        _add_identities(conn, task_id)
+    assert not conn.in_transaction
+    assert _identities(conn) == []
+
+    with transaction(conn):
+        _add_identities(conn, task_id)
+    before = _identities(conn)
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        revoke_identity_rows(conn, 41, at=2060)
+    assert not conn.in_transaction
+    assert _identities(conn) == before
+
+
 def test_identities_are_added_all_or_none(conn, store):
     task_id = _insert(store)
-    conn.execute(
-        "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
-        "started_at, evidence_dir) "
-        "VALUES (41, 'uid-41', ?, 1, 'fake', 'fake', '1.0.0', 'running', 0, 'e')",
-        (task_id,),
-    )
-    conn.commit()
+    _insert_attempt(conn, task_id)
     same = {IdentityKind.WORKER: "a" * 64, IdentityKind.WORKER_BRIDGE: "a" * 64}
     with pytest.raises(sqlite3.IntegrityError):  # the second row breaks the unique index
         store.add_worker_identities(
