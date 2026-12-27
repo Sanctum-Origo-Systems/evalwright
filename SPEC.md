@@ -45,7 +45,7 @@ Phase 2 on. Sec marks security work, labelled `needs-owner-review`.
 |---|---|---|
 | FR-0 | Package, `evalwright version`, `verify.sh`, CI, test guard | 1 |
 | FR-1 | Core types and protocols with fakes | 2 |
-| FR-2 | Config, signing key, `evalwright init` (Sec, key part) | 2 |
+| FR-2 | Config, signing key, `evalwright init` (Sec, key part) | 2, 4 (`service`) |
 | FR-3 | `evalwright doctor` | 2 (base), 3 (rest) |
 | FR-4 | SQLite store and migrations | 2 |
 | FR-5 | Queue, leases, retries, one worker, `finalize()` | 2 |
@@ -137,7 +137,8 @@ never print artifact content or a secret.
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
 `add research|plan "<text>"` and `add mr <url>` (FR-11, FR-12, FR-13), `status`, `show <id>`,
 `cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
-(FR-14), `label <id> <label>` (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
+(FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
+(FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
 `doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
 internal `mcp worker` (FR-6) and `hook <event>` (FR-8), and in Phase 4 `service install|remove`
 (FR-2).
@@ -255,8 +256,11 @@ they never open a user gate.
   signed and end in `done`; the decision row says which.
 - **Tampered gates.** `gate.list`, `task.show` and dispatch re-verify stored decisions. One that
   fails marks its gate `tampered` and moves the task back from `done` to `waiting_gate` in one
-  transaction (audited); status shows `TAMPERED`. Only a new signed decision moves it on: it is
-  verified like any other and accepted on the `tampered` gate.
+  transaction (audited), clearing `finished_at`; status shows `TAMPERED`. Only a new signed
+  decision moves it on: it is verified like any other and accepted on the `tampered` gate. This
+  is the one way out of a terminal state. A reopened task is active again, so retention skips
+  it. A task already purged (`purged_at` set) has nothing left to decide on: its gate is marked
+  `tampered` and it stays `done`, shown as `TAMPERED`.
 - **Cancelling a task in `waiting_gate`** closes its gate: status `closed`, so it leaves
   `evalwright gates` and frees the one-open-gate slot.
 - **Fixture tasks don't retry a finished attempt.** A `worker.finish` on a fixture task with
@@ -269,7 +273,9 @@ they never open a user gate.
   gate request and goes to `waiting_gate`. A finish without one isn't rejected by the API:
   `finalize()` records it as outcome `error` with `error_code` `gate_request`, an output check
   failure, and applies the retry rule. So a real task reaches `done` only through a decided
-  gate.
+  gate. The mirror case: a fixture task's finish that carries a gate request is recorded as
+  outcome `error` with `error_code` `INVALID_STATE` and ends in `graded` as a failed run. It
+  isn't refused at the API, so it can't turn into a retried lost worker.
 
 ## Leases, retries and caps
 
@@ -345,8 +351,9 @@ Payload (`params`):
   sent with `passed: false` and a `detail` saying why. On a real task it holds the graders that
   need no answer key.
 - `gate` belongs on a real task with outcome `ok` and on no other; its artifacts are a subset of
-  the evidence paths. A real `ok` finish without it is recorded as `error` (`gate_request`, see
-  [Task lifecycle](#task-lifecycle)). A fixture task sending `gate` gets `INVALID_STATE`.
+  the evidence paths. A real `ok` finish without it is recorded as `error` (`gate_request`), and
+  a fixture finish with it as `error` (`INVALID_STATE`); neither is refused (see
+  [Task lifecycle](#task-lifecycle)).
 - Result: `{state, gate_id?, terminal_reason}`.
 
 `attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
@@ -395,7 +402,8 @@ above: the token belongs to `params.attempt_id`. A scope failure never reaches s
    makes the outcome `error` with `EVIDENCE_MISSING`, not retried; steps 4 and 5 still run.
    Nothing is graded as passed on unverified evidence: every grade of that attempt is stored
    with `passed = 0` and the detail `evidence failed verification`. A fixture task still ends in
-   `graded`, as a failed run.
+   `graded`, as a failed run. The `evidence_files` rows hold what the daemon observed on disk
+   (its sha256 and size); a missing file gets no row.
 4. One transaction: `evidence_files` rows, usage, the `trajectory_summaries` row, score rows,
    `grader_results` rows (with the task's `eval_run_id`, NULL on a real task), then the gate, or
    `graded`, or the failure state with the retry rule (a cancelled task stays `cancelled`),
@@ -586,9 +594,16 @@ Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 `kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`) or `label_at_add`
 (`spec_sha256`, `class`, `to`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
 (exit 5). The daemon verifies in order and audits a refusal: key and signature
-(`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), a gate
-matching the IDs in status `open` or `tampered` (`INVALID_STATE`), then stores and
-transitions. Stored decisions are re-verified on read; a row that fails is `TAMPERED`.
+(`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), then the
+kind's own check (`INVALID_STATE`, or `NOT_FOUND` for an unknown ID), then stores and
+transitions:
+
+| Kind | Its own check |
+|---|---|
+| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered` |
+| `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
+| `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on |
+ Stored decisions are re-verified on read; a row that fails is `TAMPERED`.
 
 ## Evals and the mvp-v1 suite
 

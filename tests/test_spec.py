@@ -126,6 +126,21 @@ def test_terminal_reasons_map_to_attempt_states():
     assert {state for _, state in rows} <= states
 
 
+def test_gate_statuses_match_the_lifecycle():
+    lifecycle = _sections(SPEC.read_text())["Task lifecycle"]
+    named = set(re.findall(r"`(open|decided|tampered|closed)`", lifecycle))
+    assert {"open", "tampered", "closed"} <= named
+    assert set(_check_values("status", "gates")) == {"open", "decided", "tampered", "closed"}
+
+
+def test_decisions_match_the_lifecycle():
+    lifecycle = _sections(SPEC.read_text())["Task lifecycle"]
+    named = re.search(r"A gate decision is (.*?)\. All three are", lifecycle, re.S)
+    assert named, "the lifecycle no longer names the gate decisions"
+    decisions = re.findall(r"`(accepted|edited|rejected)`", named.group(1))
+    assert decisions == _check_values("decision", "approvals")
+
+
 def test_auth_paths_agree():
     config = _sections(SPEC.read_text())["Config"]
     named = re.search(r"An endpoint's `auth` is (.*?);", config, re.S)
