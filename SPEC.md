@@ -270,7 +270,9 @@ they never open a user gate.
   fail) and counts as one of the k runs, so retries can't hide failures. A cancelled fixture task
   stays `cancelled` and isn't one of the k runs; its grades are still stored. Only an attempt
   that never finished (`worker_lost`, `lease_lost`) is retried, because it produced no graded
-  run.
+  run. A fixture task that ends `failed` (preflight failed, retries used up, a stuck lease)
+  counts as one of the k runs and fails every grader: a run that couldn't be graded is a failed
+  run, never a smaller denominator.
 - **Every real class declares a gate.** A real task's attempt with outcome `ok` always carries a
   gate request and goes to `waiting_gate`. A finish without one isn't rejected by the API:
   `finalize()` records it as outcome `error` with `error_code` `gate_request`, an output check
@@ -298,7 +300,8 @@ they never open a user gate.
 - **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
   process's start time) and the harness process group (`harness_pgid`). The runner starts the
   harness through the internal launcher `evalwright launch <pgid file> -- <harness argv>`,
-  which calls `os.setsid()`, writes its own PID (the new group's ID) and start time to
+  spawned as an ordinary child (not with `start_new_session`). The launcher alone calls
+  `os.setsid()`, so it leads a new session and process group, then writes its own PID (the new group's ID) and start time to
   `run/harness.pgid` (runner-owned, out of the harness's reach) with fsync, and only then execs
   the harness. The runner sends both in a `worker.heartbeat` at once (`harness_pgid`,
   `harness_started_at`). So a harness never runs without its pgid on disk: the daemon reads it
@@ -316,9 +319,10 @@ they never open a user gate.
   The timing comes from that column, so a daemon restart mid-way picks up where it was. The
   lease row **stays** until the runner is not alive and the harness group is gone; only then is
   it deleted and the retry rule applied, on a later tick. If anything still exists 90 s after
-  `stop_started_at`, the task ends `failed` with `fail_code` `LEASE_LOST`, no retry, the lease
-  row is deleted (so its `source_key` lock is freed) and the stuck PID and group go into the
-  `lease_stuck` audit row, which doctor reports.
+  `stop_started_at`, the task ends `failed` with `fail_code` `LEASE_LOST`, no retry, and the
+  stuck PID and group go into the `lease_stuck` audit row, which doctor reports for the owner to
+  stop by hand. The lease row still stays until the processes are gone: while it exists it holds
+  the one worker slot and its `source_key` lock, so nothing starts next to a surviving harness.
   A task already `cancelled` stays `cancelled` either way; nothing is retried.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
   `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
@@ -329,8 +333,8 @@ they never open a user gate.
   Exactly one live attempt exists in every case.
 - A replacement attempt never starts before the old one has stopped: process group gone, lease
   ended.
-- At the wall clock cap the runner sends SIGTERM to the harness process group (started with
-  `start_new_session=True`), waits 10 s, then SIGKILL. No child survives.
+- At the wall clock cap the runner sends SIGTERM to the harness process group (the session the
+  launcher started), waits 10 s, then SIGKILL. No child survives.
 - Every way an attempt ends revokes its worker token. The token's row keeps its hash and
   attempt ID.
 - Cancelling a running task moves it to `cancelled` and has the runner kill the harness group.
@@ -640,7 +644,7 @@ transitions:
 | `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`) |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
-| `baseline_update` | the eval run is `completed`, and `baseline_sha256` matches the file `evalwright eval --update-baseline` wrote from it |
+| `baseline_update` | the eval run has ended (`eval_runs.ended_at` set), and `baseline_sha256` matches the file `evalwright eval --update-baseline` wrote from it. A run that didn't pass may still become the baseline: the signature is the owner's decision |
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows
 are re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision that fails
