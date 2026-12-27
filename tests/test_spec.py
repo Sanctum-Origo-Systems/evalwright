@@ -30,9 +30,31 @@ def _db() -> sqlite3.Connection:
     return db
 
 
+TABLES = {
+    "schema_version",
+    "identities",
+    "tasks",
+    "labels",
+    "attempts",
+    "attempt_results",
+    "evidence_files",
+    "quota_ledger",
+    "leases",
+    "gates",
+    "approvals",
+    "artifacts",
+    "scores",
+    "selftests",
+    "audit",
+    "eval_runs",
+    "grader_results",
+    "trajectory_summaries",
+}
+
+
 def test_store_schema_applies_and_every_table_is_strict():
     tables = _db().execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
-    assert len(tables) >= 18
+    assert {name for name, _ in tables} == TABLES
     for name, sql in tables:
         assert sql.rstrip().endswith("STRICT"), name
 
@@ -92,6 +114,30 @@ def test_terminal_reasons_match_the_finish_outcomes():
     assert sent, "the finish section no longer lists its outcomes"
     outcomes = re.findall(r"`(\w+)`", sent.group(1)) + ["worker_lost", "lease_lost"]
     assert outcomes == _check_values("terminal_reason", "attempts")
+
+
+def test_terminal_reasons_map_to_attempt_states():
+    finish = _sections(SPEC.read_text())["worker.finish and finalize"]
+    rows = re.findall(r"^\| `(\w+)` \| `(\w+)` \|$", finish, re.M)
+    assert [reason for reason, _ in rows] == _check_values("terminal_reason", "attempts")
+    states = set(_check_values("state", "attempts"))
+    assert {state for _, state in rows} <= states
+
+
+def test_auth_paths_agree():
+    text = SPEC.read_text()
+    config = _sections(text)["Config"]
+    assert re.search(r"auth: (\w+)", config).group(1) in {"subscription_login", "cloud_profile"}
+    assert "'subscription_login' | 'cloud_profile'" in _schema_sql()
+
+
+def test_internal_links_resolve():
+    text = SPEC.read_text()
+    slugs = {_slug(heading) for heading in re.findall(r"(?m)^## (.+)$", text)}
+    links = re.findall(r"\]\(#([\w-]+)\)", text)
+    assert links
+    for link in links:
+        assert link in slugs, link
 
 
 def test_section_anchors_are_unique():

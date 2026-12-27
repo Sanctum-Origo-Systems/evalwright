@@ -253,10 +253,15 @@ they never open a user gate.
 - A stored decision that fails verification marks the gate `tampered`: the task stays in
   `waiting_gate`, status shows `TAMPERED`, and only a new signed decision moves it. That decision
   is verified like any other and accepted on the `tampered` gate.
-- **Fixture tasks don't retry a finished attempt.** Every `worker.finish` on a fixture task ends
-  in `graded`, whatever the outcome: an `error` or `timeout` attempt is graded (its graders fail)
-  and counts as one of the k runs, so retries can't hide failures. Only an attempt that never
-  finished (`worker_lost`, `lease_lost`) is retried, because it produced no graded run.
+- **Fixture tasks don't retry a finished attempt.** A `worker.finish` on a fixture task with
+  outcome `ok`, `error` or `timeout` ends in `graded`: the failed attempt is graded (its graders
+  fail) and counts as one of the k runs, so retries can't hide failures. A cancelled fixture task
+  stays `cancelled` and isn't one of the k runs; its grades are still stored. Only an attempt
+  that never finished (`worker_lost`, `lease_lost`) is retried, because it produced no graded
+  run.
+- **Every real class declares a gate.** A real task's attempt with outcome `ok` always carries a
+  gate request and goes to `waiting_gate`; one without is an output check failure (retryable).
+  So a real task reaches `done` only through a decided gate.
 
 ## Leases, retries and caps
 
@@ -272,8 +277,8 @@ they never open a user gate.
 
 - **Retryable** (real tasks; fixture tasks retry only `worker_lost` and `lease_lost`, see
   [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, transient provider
-  error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid spec, wall clock cap
-  hit, cancelled, `EVIDENCE_MISSING`.
+  error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
+  spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
 - An expired lease ends its attempt as `worker_lost` and applies the retry rule, check and update
   in one transaction, so a second daemon start can't requeue twice.
 - A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
@@ -323,9 +328,21 @@ Payload (`params`):
 - `grades` is required on a fixture task, for every outcome; a grader whose input is missing is
   sent with `passed: false` and a `detail` saying why. On a real task it holds the graders that
   need no answer key.
-- `gate` only on a real task with outcome `ok` and a class gate; its artifacts are a subset of
-  the evidence paths. A fixture task sending `gate` gets `INVALID_STATE`.
+- `gate` is required on a real task with outcome `ok` and sent on no other; its artifacts are a
+  subset of the evidence paths. A fixture task sending `gate` gets `INVALID_STATE`.
 - Result: `{state, gate_id?, terminal_reason}`.
+
+`attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
+`state` follows from it:
+
+| `terminal_reason` | `attempts.state` |
+|---|---|
+| `ok` | `ok` |
+| `error` | `error` |
+| `timeout` | `killed` |
+| `cancelled` | `cancelled` |
+| `worker_lost` | `worker_lost` |
+| `lease_lost` | `worker_lost` |
 
 **Who may finish.** `rpc.py` hashes the token and finds its identity row, revoked or not:
 
@@ -532,10 +549,10 @@ local model endpoint exists. Dispatch re-checks the label against the chosen end
 
 Two signed actions: a gate decision, and a label lowering (also at add time). The key is Ed25519,
 made by `evalwright init`. The public key goes to config as `ed25519:<base64>` with a `key_id`,
-the first 16 hex characters of the sha256 of the raw 32-byte public key. On macOS the private key is a login keychain item
-with an empty trusted-app list, so every read raises the OS dialog. On Linux it's encrypted with
-AES-256-GCM under a key from `hashlib.scrypt` (n=2^15, r=8, p=1), mode 0600, passphrase read
-from `/dev/tty`.
+the first 16 hex characters of the sha256 of the raw 32-byte public key. On macOS the private
+key is a login keychain item with an empty trusted-app list, so every read raises the OS
+dialog. On Linux it's encrypted with AES-256-GCM under a key from `hashlib.scrypt` (n=2^15, r=8,
+p=1), mode 0600, passphrase read from `/dev/tty`.
 
 Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 
@@ -548,8 +565,8 @@ Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 (`spec_sha256`, `class`, `to`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
 (exit 5). The daemon verifies in order and audits a refusal: key and signature
 (`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), a gate
-matching the IDs in status `open` or `tampered` (`INVALID_STATE`), then stores and transitions. Stored decisions are
-re-verified on read; a row that fails is `TAMPERED`.
+matching the IDs in status `open` or `tampered` (`INVALID_STATE`), then stores and
+transitions. Stored decisions are re-verified on read; a row that fails is `TAMPERED`.
 
 ## Evals and the mvp-v1 suite
 
@@ -665,7 +682,7 @@ labels:
     - { id: downloads, match: { path: "~/Downloads/**" }, label: private }
     - { id: documents, match: { path: "~/Documents/**" }, label: private }
 endpoints:
-  - { id: claude-max, harness: claude_code, auth: max_login, labels: [public] }
+  - { id: claude-max, harness: claude_code, auth: subscription_login, labels: [public] }
 harness:
   claude_code: { tested_version: "0.0.0", sandbox: auto }  # init sets the installed version
 drivers:
@@ -675,7 +692,10 @@ signing: { key_store: auto, key_id: "", public_key: "" }
 notes: { enabled: false }
 ```
 
-An endpoint may add `env` (the provider variables it passes to the harness) and `classes`.
+An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud_profile` (a
+cloud model provider, through the variables in its `env`); the self-test's auth path uses the
+same names. An endpoint may add `env` (the provider variables it passes to the harness) and
+`classes`.
 Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
 
 ## Store schema
@@ -790,7 +810,7 @@ CREATE TABLE evidence_files (
   PRIMARY KEY (attempt_id, path)
 ) STRICT;
 
-CREATE TABLE quota_ledger (                    -- later: one row per attempt that spent quota or money
+CREATE TABLE quota_ledger (                     -- later: quota or money spent per attempt
   id INTEGER PRIMARY KEY,
   attempt_id INTEGER NOT NULL REFERENCES attempts(id),
   pool TEXT NOT NULL,
