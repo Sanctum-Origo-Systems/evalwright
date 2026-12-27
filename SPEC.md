@@ -376,7 +376,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` every minute, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` once before anything starts, once right after the harness is spawned, and every minute after that; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
