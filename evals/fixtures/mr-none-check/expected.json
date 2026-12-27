@@ -10,7 +10,17 @@
         26
       ],
       "keywords": [
-        "None",
+        "returns None",
+        "return None",
+        "be None",
+        "is None",
+        "on None",
+        "for None",
+        "against None",
+        "handle None",
+        "None check",
+        "NoneType",
+        "AttributeError",
         "null"
       ],
       "severity": "major"

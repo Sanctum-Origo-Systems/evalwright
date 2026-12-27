@@ -20,6 +20,16 @@ def _load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _words(text: str) -> list[str]:
+    # SPEC.md's keyword match: runs of letters, digits and underscores, ignoring case.
+    return re.findall(r"\w+", text.casefold())
+
+
+def _names(comment: str, keyword: str) -> bool:
+    said, phrase = _words(comment), _words(keyword)
+    return any(said[i : i + len(phrase)] == phrase for i in range(len(said)))
+
+
 def _added_lines(diff: str) -> dict[str, set[int]]:
     """Head-revision line numbers each file's added lines have in the diff."""
     added: dict[str, set[int]] = {}
@@ -126,7 +136,7 @@ def test_expected_json_is_expected_v1_and_points_at_the_diff(fixture_id):
             )
     for item in expected["planted"]:
         assert item["severity"] in SEVERITIES - {"nit"}
-        assert item["keywords"] and all(isinstance(k, str) and k for k in item["keywords"])
+        assert item["keywords"] and all(isinstance(k, str) and _words(k) for k in item["keywords"])
 
 
 def test_mr_none_check_plants_what_the_suite_says():
@@ -141,3 +151,42 @@ def test_mr_none_check_plants_what_the_suite_says():
     first, last = expected["planted"][0]["lines"]
     planted = "\n".join(source[first - 1 : last])
     assert "lookup_nickname" in planted and ".strip()" in planted
+
+
+def _none_check_keywords() -> list[str]:
+    return _load(FIXTURES / "mr-none-check" / "expected.json")["planted"][0]["keywords"]
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        "`lookup_nickname` returns `None` for an animal with no nickname.",
+        "nickname can be None here, so this crashes for the cat.",
+        "Missing None-check before calling `.strip()`.",
+        "If the nickname is None this line fails.",
+        "Calling `.strip()` on None raises.",
+        "This raises AttributeError for any animal outside NICKNAMES.",
+        "'NoneType' object has no attribute 'strip'",
+        "The nickname isn't checked for None.",
+        "Guard against `None` before the title is built.",
+        "This doesn't handle None.",
+        "The lookup result could be null.",
+    ],
+)
+def test_mr_none_check_keywords_match_real_findings(finding):
+    assert any(_names(finding, keyword) for keyword in _none_check_keywords())
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "Please rename this function to something shorter.",
+        "None of these names are clear.",
+        "The names are fine; nonetheless, title is vague.",
+        "The nickname should be stored in a constant.",
+        "Consider an f-string for the title too.",
+        "Nullify this branch and simplify.",
+    ],
+)
+def test_mr_none_check_keywords_ignore_unrelated_comments(unrelated):
+    assert not any(_names(unrelated, keyword) for keyword in _none_check_keywords())
