@@ -1,7 +1,7 @@
 """What ``finalize()`` checks before it does any work, and the revocation it ends with.
 
 Steps 1, 2 and 5 of SPEC.md#finalize. Each function that takes a connection opens a transaction
-of its own on it, so call it outside one.
+of its own on it, so call it outside one. Only ``check_finish_in`` runs in the caller's.
 """
 
 import hashlib
@@ -13,7 +13,12 @@ from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Identity
 from evalwright.security import signing
-from evalwright.store.repo import append_audit, revoke_identity_rows, transaction
+from evalwright.store.repo import (
+    _require_transaction,
+    append_audit,
+    revoke_identity_rows,
+    transaction,
+)
 
 
 def request_sha256(params: Mapping[str, object]) -> str:
@@ -37,15 +42,31 @@ def check_finish(
     aren't the stored ones, that adds one ``finish_conflict`` audit row. Without a stored result
     it raises, changing nothing, ``BAD_TOKEN`` if the token is revoked and ``LEASE_LOST`` if the
     attempt doesn't hold its lease. As for a heartbeat, an expired lease isn't held.
+
+    The answer only holds until this returns: another connection may then end or finish the
+    attempt. So ``finalize()`` calls ``check_finish_in`` in the transaction that writes the
+    outcome, before the first write.
     """
     # One transaction, so that another connection can't finish or end the attempt between the
     # checks.
     with transaction(conn):
         now = clock.now()  # read under the write lock, which may take a while to get
-        result = _replay(conn, identity.attempt_id, params, now)
-        if result is None:
-            _check_token(conn, identity)
-            _check_lease(conn, identity.attempt_id, now)
+        return check_finish_in(conn, identity, params, at=now)
+
+
+def check_finish_in(
+    conn: sqlite3.Connection, identity: Identity, params: Mapping[str, object], *, at: int
+) -> dict[str, object] | None:
+    """``check_finish`` as part of the caller's transaction on ``conn``.
+
+    ``at`` is the time for the lease check and for the audit row. Committing is up to the caller.
+    Raises ``RuntimeError`` if no transaction is open.
+    """
+    _require_transaction(conn)
+    result = _replay(conn, identity.attempt_id, params, at)
+    if result is None:
+        _check_token(conn, identity)
+        _check_lease(conn, identity.attempt_id, at)
     return result
 
 
@@ -76,12 +97,16 @@ def _replay(
     conn: sqlite3.Connection, attempt_id: int, params: Mapping[str, object], now: int
 ) -> dict[str, object] | None:
     """The result stored for this attempt and key, or None. Audits params that differ."""
-    row = conn.execute(
-        "SELECT r.result_json, r.request_sha256, a.task_id, a.n FROM attempt_results AS r "
-        "JOIN attempts AS a ON a.id = r.attempt_id "
-        "WHERE r.attempt_id = ? AND r.idempotency_key = ?",
-        (attempt_id, params["idempotency_key"]),
-    ).fetchone()
+    try:
+        row = conn.execute(
+            "SELECT r.result_json, r.request_sha256, a.task_id, a.n FROM attempt_results AS r "
+            "JOIN attempts AS a ON a.id = r.attempt_id "
+            "WHERE r.attempt_id = ? AND r.idempotency_key = ?",
+            (attempt_id, params["idempotency_key"]),
+        ).fetchone()
+    except UnicodeEncodeError:
+        # The key has a lone surrogate. SQLite can't take one, so no stored row has this key.
+        return None
     if row is None:
         return None
     result_json, stored_sha256, task_id, attempt = row

@@ -1,5 +1,6 @@
 """The replay, token and lease checks of ``finalize()``, and token revocation (SPEC.md#finalize)."""
 
+import copy
 import hashlib
 import json
 import uuid
@@ -7,17 +8,20 @@ from contextlib import closing
 
 import pytest
 
+from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 from evalwright.daemon import finalize_guards
 from evalwright.daemon.finalize_guards import (
     check_finish,
+    check_finish_in,
     request_sha256,
     revoke_finished_attempts,
     revoke_tokens,
 )
 from evalwright.daemon.identities import issue_tokens, resolve
+from evalwright.daemon.leases import FakeSpawner, Leases
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, revoke_identity_rows, transaction
 
@@ -39,6 +43,13 @@ class World:
         self.store = SqliteStore(conn, self.clock)
         self.task_id = self.add_task()
         self.runner_tokens = {}
+
+    def through(self, conn):
+        """The same world, read and written through another connection."""
+        other = copy.copy(self)
+        other.conn = conn
+        other.store = SqliteStore(conn, self.clock)
+        return other
 
     def add_task(self):
         return self.store.insert_task(
@@ -302,6 +313,109 @@ def test_another_attempts_result_under_the_same_key_is_not_a_replay(finished):
     finished.add_attempt(NEWER, n=3)
     finished.add_lease(NEWER)
     assert finished.finish(finish_params(attempt_id=NEWER)) is None
+
+
+# A key that SQLite can't take as a value
+
+SURROGATE_KEY = "\ud800"
+
+
+def test_a_surrogate_key_with_a_revoked_token_is_refused(finished):
+    finished.add_lease(ATTEMPT)
+    finished.revoke(ATTEMPT)
+    assert finished.refused(finish_params(idempotency_key=SURROGATE_KEY)) is ErrorCode.BAD_TOKEN
+
+
+def test_a_surrogate_key_without_a_lease_is_refused(finished):
+    assert finished.refused(finish_params(idempotency_key=SURROGATE_KEY)) is ErrorCode.LEASE_LOST
+
+
+def test_a_surrogate_key_with_a_live_token_and_its_lease_passes(world):
+    world.add_attempt(ATTEMPT)
+    world.add_lease(ATTEMPT)
+    before = world.snapshot()
+    assert world.finish(finish_params(idempotency_key=SURROGATE_KEY)) is None
+    assert world.snapshot() == before
+
+
+# The second check, in the caller's transaction
+
+
+@pytest.fixture
+def checked(world):
+    """A world where ``check_finish`` has just let ``ATTEMPT`` finish."""
+    world.add_attempt(ATTEMPT)
+    world.add_lease(ATTEMPT)
+    assert world.finish(finish_params()) is None
+    return world
+
+
+@pytest.fixture
+def other(checked, tmp_path):
+    """``checked`` through a second connection to its database."""
+    with closing(db.connect(tmp_path / "evalwright.db")) as conn:
+        yield checked.through(conn)
+
+
+def finish_elsewhere(other):
+    """Leave what another copy of the same finish does if it commits first."""
+    other.store_result(finish_params())
+    other.write("DELETE FROM leases WHERE attempt_id = ?", ATTEMPT)
+
+
+def test_an_attempt_that_expired_since_the_first_check_is_refused(checked, other, tmp_path):
+    identity = resolve(checked.store, checked.runner_tokens[ATTEMPT])
+    checked.clock.advance(TTL)
+    now = checked.clock.now()
+    spawner = FakeSpawner(checked.clock)
+    spawner.processes[1001] = 7  # the runner is alive, so the lease stays while it is stopped
+    Leases(other.conn, checked.clock, load(tmp_path)).expire(now, spawner)
+    before = other.snapshot()
+    assert [row[4] for row in before["audit"]].count("attempt_ended") == 1
+
+    with pytest.raises(EvalwrightError) as caught, transaction(checked.conn):
+        check_finish_in(checked.conn, identity, finish_params(), at=now)
+
+    assert caught.value.code is ErrorCode.BAD_TOKEN
+    assert not checked.conn.in_transaction
+    assert other.snapshot() == before
+
+
+def test_an_attempt_finished_since_the_first_check_is_a_replay(checked, other):
+    identity = resolve(checked.store, checked.runner_tokens[ATTEMPT])
+    finish_elsewhere(other)
+    before = other.snapshot()
+    with transaction(checked.conn):
+        assert check_finish_in(checked.conn, identity, finish_params(), at=NOW + 1) == RESULT
+    assert other.snapshot() == before
+
+
+def test_a_conflict_found_by_the_second_check_is_audited_in_the_callers_transaction(checked, other):
+    identity = resolve(checked.store, checked.runner_tokens[ATTEMPT])
+    finish_elsewhere(other)
+    before = other.snapshot()
+    params = finish_params(outcome="error")
+    with transaction(checked.conn):
+        assert check_finish_in(checked.conn, identity, params, at=NOW + 1) == RESULT
+        assert other.snapshot() == before  # not committed yet
+
+    after = other.snapshot()
+    *earlier, event = after.pop("audit")
+    assert earlier == before.pop("audit")
+    assert after == before
+    _, at, task_id, actor, action, meta, *_ = event
+    assert (at, task_id, actor) == (NOW + 1, checked.task_id, "worker:41")
+    assert action == "finish_conflict"
+    assert json.loads(meta) == {"attempt": 1}
+
+
+def test_the_second_check_needs_an_open_transaction(checked):
+    identity = resolve(checked.store, checked.runner_tokens[ATTEMPT])
+    before = checked.snapshot()
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        check_finish_in(checked.conn, identity, finish_params(), at=NOW)
+    assert not checked.conn.in_transaction
+    assert checked.snapshot() == before
 
 
 # Revocation
