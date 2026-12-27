@@ -6,10 +6,14 @@ inject a reader uses the real one.
 
 import contextlib
 import errno
+import io
 import json
 import os
+import signal
 import socket
 import stat
+import subprocess
+import sys
 import threading
 from contextlib import ExitStack, closing
 
@@ -541,6 +545,134 @@ def test_threads_that_cannot_start_free_their_slots(start, path, capsys, monkeyp
     lines = capsys.readouterr().err.splitlines()
     assert len(lines) == 17
     assert all("RuntimeError" in line for line in lines)
+
+
+# Log lines that can't be written
+
+
+class _BrokenStream:
+    """A stderr whose reader is gone."""
+
+    def write(self, text):
+        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+
+def _closed_stream():
+    stream = io.StringIO()
+    stream.close()
+    return stream
+
+
+def _fail_once():
+    """A credential reader that fails for the first connection only."""
+    errors = [OSError("no credentials")]
+
+    def reader(sock):
+        if errors:
+            raise errors.pop()
+        return os.geteuid()
+
+    return reader
+
+
+@pytest.mark.parametrize(
+    "stderr", [_BrokenStream(), None, _closed_stream()], ids=["broken", "none", "closed"]
+)
+def test_a_log_line_that_cannot_be_written_is_dropped(start, path, monkeypatch, stderr):
+    rpc.register("test.broken", _raise_marker, {IdentityKind.USER})
+    monkeypatch.setattr(sys, "stderr", stderr)
+    start(peer_uid=_fail_once())
+    with Client(path) as client:
+        client.assert_closed_unanswered()
+    with Client(path) as other, Client(path) as client:
+        other.assert_ping()
+        client.send("test.broken")
+        client.assert_closed_unanswered()
+        other.assert_ping()
+    _assert_serves(path)
+
+
+def test_logging_goes_on_once_stderr_works_again(start, path, monkeypatch):
+    class Disk(io.RawIOBase):
+        full = True
+        written = b""
+
+        def writable(self):
+            return True
+
+        def write(self, data):
+            if self.full:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            self.written += bytes(data)
+            return len(data)
+
+    disk = Disk()
+    # Buffered in the same way as the real stderr.
+    stderr = io.TextIOWrapper(io.BufferedWriter(disk), encoding="utf-8", line_buffering=True)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    rpc.register("test.broken", _raise_marker, {IdentityKind.USER})
+    start(peer_uid=_fail_once())
+    with Client(path) as client:
+        client.assert_closed_unanswered()
+    disk.full = False
+    with Client(path) as client:
+        client.send("test.broken")
+        client.assert_closed_unanswered()
+    line = b"evalwright: test.broken failed: RuntimeError: closed the connection\n"
+    assert disk.written == line  # the first line was dropped, not kept for later
+
+
+# A daemon that fails its first peer check. SIGTERM shuts it down.
+_DAEMON_PROCESS = """
+import os, signal, sys
+from pathlib import Path
+from evalwright.config.load import load
+from evalwright.core.clock import FakeClock
+from evalwright.daemon import server
+
+errors = [OSError("no credentials")]
+
+def peer_uid(sock):
+    if errors:
+        raise errors.pop()
+    return os.geteuid()
+
+bind_listener = server.bind_listener
+
+def bind(path):
+    listener = bind_listener(path)
+    print("listening", flush=True)
+    return listener
+
+server.bind_listener = bind
+daemon = server.Daemon(load(Path(sys.argv[1])), None, FakeClock(0), peer_uid=peer_uid)
+signal.signal(signal.SIGTERM, lambda *_: daemon.shutdown())
+daemon.serve_forever()
+"""
+
+
+def test_a_failed_log_line_does_not_change_the_exit_code(short_tmp, path):
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        # -I ignores PYTHONUNBUFFERED, which would hide a line left in the buffer.
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-c", _DAEMON_PROCESS, str(short_tmp)],
+            stdout=subprocess.PIPE,
+            stderr=writer,
+        )
+    finally:
+        os.close(writer)
+    with process:
+        try:
+            assert process.stdout.readline() == b"listening\n"
+            with Client(path) as client:
+                client.assert_closed_unanswered()  # and logged
+            _assert_serves(path)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(WAIT_SECONDS) == 0
+        finally:
+            process.kill()
 
 
 # Limits and shutdown
