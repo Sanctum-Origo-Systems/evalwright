@@ -1,0 +1,11 @@
+# Review routing. With one owner, who also opens AutoLoop's pull requests, a required
+# code-owner review couldn't be given, so the ruleset doesn't require one. Enforcement is
+# AutoLoop's protected_paths in autoloop.toml.
+*                   @andywidjaja
+/tests/             @andywidjaja
+/tests/fixtures/    @andywidjaja
+/evals/             @andywidjaja
+/scripts/           @andywidjaja
+/.github/           @andywidjaja
+/.claude/           @andywidjaja
+/autoloop.toml      @andywidjaja

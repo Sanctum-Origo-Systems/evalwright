@@ -1,0 +1,37 @@
+# evalwright: conventions for every builder
+
+## What this repo is
+A local agent runtime with built-in evals. Pre-alpha: SPEC.md holds the contracts once Phase 1
+writes it. Issues cite it with `Spec:` lines instead of pasting spec text.
+
+## Layout (from Phase 1)
+- `src/evalwright/` holds all Python. Tests mirror it under `tests/`.
+- `evals/` holds the fixture tasks, graders and baseline. `tests/fixtures/` holds recorded runs.
+
+## Tests: hard rules
+- Every behavior change ships a test that fails without the change.
+- Tests never call a model and never need a secret, the network or Docker. Use recorded runs
+  (replay) and fakes.
+- Never add skip, xfail or importorskip to get a check to pass.
+- Inject time and randomness (clock and rng parameters). No time.sleep in tests.
+- Recorded runs are sanitized before they're committed: no home paths, usernames, session IDs
+  or tool and MCP server lists.
+
+## Run before every commit
+./scripts/verify.sh
+
+## Code rules
+- Runtime dependencies: the standard library, `cryptography` and `PyYAML` only, unless SPEC.md
+  adds one.
+- No credentials in any file. No network listener: the API is a Unix socket.
+- Fictitious data only: no real people, companies, employers, hosts or messages.
+- Work-specific hosts, paths and examples never go in the repo. They live in untracked local
+  config.
+
+## Protected: don't edit
+evals/, tests/fixtures/, scripts/verify.sh, scripts/eval-live.sh, .github/, .claude/, autoloop.toml.
+If a task needs one changed, stop and say so in the PR description.
+
+## Commits
+`<type>: <description> (#<issue>)`. Types: fix, feat, refactor, docs, test, chore.
+No attribution lines. Reference function and file names, not line numbers.
