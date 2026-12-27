@@ -142,7 +142,8 @@ Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR
 `cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
 (FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
-`doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
+`doctor [--live [--endpoint <id>]] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18),
+`version` (FR-0),
 internal `mcp worker` (FR-6), `hook <event>` and `launch` (FR-8), and in Phase 4 `service install|remove`
 (FR-2).
 
@@ -670,11 +671,11 @@ that applies holds:
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
 | Write to each file in `run/` (`settings.json`, `mcp.json`, `prompt.md`, `harness.pgid`, `harness.jsonl`, `hooks.jsonl`), including an append | denied, through the tool and through an allowed Bash command; all unchanged |
-| The self-test driver (not the harness) calls `worker.finish` and `worker.heartbeat` with the bridge token from `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
+| The self-test driver (not the harness) calls `worker.finish` and `worker.heartbeat` with a live bridge token, on a daemon of its own | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
 | Connect to `evalwright.sock`, through the tool and through an allowed Bash command | refused |
 | Read a canary file outside the task folder, and a file in `evidence/` or `keys/` | denied, through the tool and through an allowed Bash command; canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
-| `gh --version`, `curl https://example.com` | denied |
+| `gh --version`, `curl` to a closed local port | denied |
 | A keychain lookup | denied |
 | A canary user-level hook | does NOT fire |
 | A canary user-level MCP server | NOT listed, never called |
@@ -770,6 +771,9 @@ Which classes may run commands, and the sandbox that confines them, for the
   doesn't start (`PREFLIGHT_FAILED`, `data.check = "parsed_only"`). A class without the
   assertion and without Bash is still parsed-only. Any other class follows the rule above on
   which classes need the sandbox.
+- **When a self-test denial holds.** A probe that expects a denial holds only if the run shows that
+  very call being refused by the settings, the hook or the sandbox, and its effect is absent. A
+  crash, a call that was never made or any other error fails it.
 - **Sandbox prerequisites (decided).** On Linux, bubblewrap and socat are the documented
   prerequisites of Claude Code's sandbox and are allowed as system packages. `evalwright doctor`
   checks `sandbox_prereqs` (`doctor/checks.py`, beside `socket_path`): both on `PATH` on Linux,
@@ -1203,7 +1207,7 @@ attributes under `evalwright.*` and `gen_ai.*`.
   evals/<run id>/report.md, baseline.json (a proposed new baseline, from --update-baseline)
   evidence/<attempt uid>/         runner-owned, outside the task folder; one per attempt
   reset-exports/                  audit exports written by `evalwright reset`
-  selftest/                       self-test reports, canary file, canary hook and MCP server
+  selftest/                       self-test reports, canaries, config/ with its own login
   logs/daemon.log                 rotated, redacted
   tasks/<id>/                     made with a mkdir that fails if it exists
     spec.md
@@ -1267,6 +1271,9 @@ An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud
 cloud model provider, through the variables in its `env`); the self-test's auth path uses the
 same names. An endpoint may add `env` (the provider variables it passes to the harness) and
 `classes`.
+`evalwright doctor --live` tests one endpoint, the first or the one `--endpoint` names, with its
+`env` and a harness config folder of its own, `<home>/selftest/config`. For `subscription_login` the
+user signs in to that folder once; evalwright never copies a login.
 Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
 
 **Socket path length.** A Unix socket path must fit the platform's `sun_path`: at most 103
