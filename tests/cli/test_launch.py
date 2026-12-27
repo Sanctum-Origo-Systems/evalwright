@@ -3,8 +3,11 @@
 import json
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -78,17 +81,32 @@ def test_child_keeps_the_pid_recorded_in_the_pgid_file(tmp_path):
 
 def test_order_is_setsid_then_fsync_of_the_whole_file_then_exec(tmp_path, monkeypatch, calls):
     pgid_file = tmp_path / "harness.pgid"
+    pgid_file.write_text("old")
+    temporary = tmp_path / f"harness.pgid.{os.getpid()}.tmp"
+    real_replace = os.replace
 
     def fsync(fd):
-        assert os.fstat(fd).st_ino == pgid_file.stat().st_ino
-        calls.append(("fsync", pgid_file.read_text()))
+        synced = os.fstat(fd)
+        if stat.S_ISDIR(synced.st_mode):
+            assert synced.st_ino == tmp_path.stat().st_ino
+            calls.append(("fsync folder", pgid_file.read_text()))
+        else:
+            assert synced.st_ino == temporary.stat().st_ino
+            calls.append(("fsync file", temporary.read_text(), pgid_file.read_text()))
+
+    def replace(source, target):
+        calls.append(("replace", source, target))
+        real_replace(source, target)
 
     monkeypatch.setattr(launch_module.os, "fsync", fsync)
+    monkeypatch.setattr(launch_module.os, "replace", replace)
     with pytest.raises(Exec):
         launch(pgid_file, ["prog", "arg"])
     assert calls == [
         ("setsid",),
-        ("fsync", expected_content()),
+        ("fsync file", expected_content(), "old"),
+        ("replace", temporary, pgid_file),
+        ("fsync folder", expected_content()),
         ("execvp", "prog", ["prog", "arg"]),
     ]
 
@@ -142,6 +160,169 @@ def test_a_failed_write_fails_without_exec(tmp_path, monkeypatch, calls, capsys)
     assert launch(tmp_path / "harness.pgid", ["prog"]) == 1
     assert_one_error_line(capsys.readouterr().err)
     assert calls == [("setsid",)]
+
+
+@pytest.mark.parametrize("step", ["write", "fsync", "replace"])
+def test_a_failure_after_the_temporary_file_exists_leaves_the_folder_as_it_was(
+    tmp_path, monkeypatch, calls, capsys, step
+):
+    pgid_file = tmp_path / "harness.pgid"
+    pgid_file.write_text("old")
+    temporary = tmp_path / f"harness.pgid.{os.getpid()}.tmp"
+    seen = []
+
+    def fail(*args):
+        seen.append(temporary.exists())
+        raise OSError(28, "No space left on device")
+
+    def open_with_failing_write(*args, **kwargs):
+        file = open(*args, **kwargs)
+        file.write = fail
+        return file
+
+    if step == "write":
+        monkeypatch.setattr(launch_module, "open", open_with_failing_write, raising=False)
+    else:
+        monkeypatch.setattr(launch_module.os, step, fail)
+    assert launch(pgid_file, ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert seen == [True]
+    assert "execvp" not in [call[0] for call in calls]
+    assert list(tmp_path.iterdir()) == [pgid_file]
+    assert pgid_file.read_text() == "old"
+
+
+def test_a_failed_folder_sync_fails_without_exec(tmp_path, monkeypatch, calls, capsys):
+    pgid_file = tmp_path / "harness.pgid"
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(launch_module.os, "fsync", fsync)
+    assert launch(pgid_file, ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert calls == [("setsid",)]
+    assert list(tmp_path.iterdir()) == [pgid_file]  # no temporary file
+
+
+def test_a_reader_never_sees_an_empty_or_partial_file(tmp_path, monkeypatch, calls):
+    pgid_file = tmp_path / "harness.pgid"
+    polled = threading.Condition()
+    polls = 0
+    seen = set()
+    done = threading.Event()
+
+    def read_in_a_loop():
+        nonlocal polls
+        while not done.is_set():
+            try:
+                content = pgid_file.read_text()
+            except FileNotFoundError:
+                content = None
+            with polled:
+                seen.add(content)
+                polls += 1
+                polled.notify_all()
+
+    def wait_for_a_poll():
+        with polled:
+            target = polls + 2  # the next one may have started before this call
+            assert polled.wait_for(lambda: polls >= target, timeout=30)
+
+    def open_then_wait(*args, **kwargs):
+        file = open(*args, **kwargs)
+        wait_for_a_poll()  # while the file being written is still empty
+        return file
+
+    monkeypatch.setattr(launch_module, "open", open_then_wait, raising=False)
+    reader = threading.Thread(target=read_in_a_loop)
+    reader.start()
+    try:
+        for _ in range(50):
+            with pytest.raises(Exec):
+                launch(pgid_file, ["prog"])
+        wait_for_a_poll()
+    finally:
+        done.set()
+        reader.join()
+    assert seen == {None, expected_content()}  # None: before the first launch wrote it
+
+
+def test_a_symlink_at_the_final_path_is_replaced_not_followed(tmp_path, calls):
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    pgid_file = tmp_path / "harness.pgid"
+    pgid_file.symlink_to(target)
+    with pytest.raises(Exec):
+        launch(pgid_file, ["prog"])
+    assert stat.S_ISREG(pgid_file.lstat().st_mode)
+    assert pgid_file.read_text() == expected_content()
+    assert target.read_text() == "untouched"
+
+
+def test_a_symlink_at_the_temporary_name_fails_without_exec(tmp_path, calls, capsys):
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    planted = tmp_path / f"harness.pgid.{os.getpid()}.tmp"
+    planted.symlink_to(target)
+    assert launch(tmp_path / "harness.pgid", ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert calls == [("setsid",)]
+    assert target.read_text() == "untouched"
+    # The launcher didn't create the symlink, so it doesn't remove it.
+    assert set(tmp_path.iterdir()) == {planted, target}
+
+
+def test_the_file_has_mode_0600_and_is_the_only_new_one(tmp_path, calls):
+    pgid_file = tmp_path / "harness.pgid"
+    umask = os.umask(0)
+    try:
+        with pytest.raises(Exec):
+            launch(pgid_file, ["prog"])
+    finally:
+        os.umask(umask)
+    assert stat.S_IMODE(pgid_file.stat().st_mode) == 0o600
+    assert list(tmp_path.iterdir()) == [pgid_file]
+
+
+def test_the_program_can_read_its_finished_file_at_once(tmp_path):
+    pgid_file = tmp_path / "harness.pgid"
+    with subprocess.Popen(
+        [*LAUNCH, str(pgid_file), "--", "cat", str(pgid_file)], stdout=subprocess.PIPE, text=True
+    ) as proc:
+        content = proc.stdout.read()
+    assert proc.returncode == 0
+    assert re.fullmatch(rf"{proc.pid} \d+", content)
+
+
+def test_a_pipeline_in_the_program_ends_quietly(tmp_path):
+    # Not a Python child: Python ignores SIGPIPE and SIGXFSZ again when it starts.
+    done = subprocess.run(
+        [*LAUNCH, str(tmp_path / "harness.pgid"), "--", "sh", "-c", "yes | head -1"],
+        capture_output=True,
+        text=True,
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, "y\n", "")
+
+
+@pytest.mark.parametrize("has_sigxfsz", [True, False])
+def test_ignored_signals_are_default_only_for_the_exec(tmp_path, monkeypatch, calls, has_sigxfsz):
+    numbers = (signal.SIGPIPE, signal.SIGXFSZ)
+    before = [signal.getsignal(number) for number in numbers]
+    assert before == [signal.SIG_IGN, signal.SIG_IGN]
+    at_exec = []
+
+    def execvp(file, argv):
+        at_exec.extend(signal.getsignal(number) for number in numbers)
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(launch_module.os, "execvp", execvp)
+    if not has_sigxfsz:
+        monkeypatch.delattr(launch_module.signal, "SIGXFSZ")
+    assert launch(tmp_path / "harness.pgid", ["prog"]) == 1
+    assert at_exec == [signal.SIG_DFL, signal.SIG_DFL if has_sigxfsz else signal.SIG_IGN]
+    assert [signal.getsignal(number) for number in numbers] == before
 
 
 def test_a_program_that_does_not_exist_exits_1(tmp_path):
