@@ -1,0 +1,698 @@
+"""Claude Code's stream and hook lines as trajectory lines. The streams are synthetic."""
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+from fake_tokens import FAKE_TOKENS
+
+from evalwright.adapters.base import Trajectory
+from evalwright.adapters.claude_stream import StreamTrajectory, to_jsonl, to_trajectory
+from evalwright.core.errors import ErrorCode
+
+STREAMS = Path(__file__).resolve().parents[1] / "fixtures/streams"
+TASK = "/srv/example/tasks/7"
+USAGE = {
+    "input_tokens": 2,
+    "cache_read_input_tokens": 300,
+    "cache_creation_input_tokens": 40,
+    "output_tokens": 17,
+}
+INIT = {
+    "type": "system",
+    "subtype": "init",
+    "cwd": f"{TASK}/work",
+    "written_at": "2026-01-01T00:00:00.000Z",
+}
+RESULT = {
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "total_cost_usd": 0.41,
+    "num_turns": 2,
+    "written_at": "2026-01-01T00:00:09.000Z",
+}
+CAPPED = {
+    **RESULT,
+    "subtype": "error_max_turns",
+    "terminal_reason": "max_turns",
+    "is_error": True,
+}
+SECRET_VALUE = "fictitious-value"  # it has no known token shape
+PERMISSION_TEXTS = (
+    "Permission to use Bash has been denied because Claude Code is running in don't ask mode.",
+    "Permission to use Bash with command echo 1\necho 2 has been denied.",
+    "File is in a directory that is denied by your permission settings.",
+)
+
+
+def _assistant(message_id, *blocks, parent=None, usage=USAGE, at="2026-01-01T00:00:01.000Z"):
+    message = {"id": message_id, "content": list(blocks), "usage": usage}
+    return {
+        "type": "assistant",
+        "message": message,
+        "parent_tool_use_id": parent,
+        "timestamp": at,
+    }
+
+
+def _user(*blocks, parent=None, at="2026-01-01T00:00:02.000Z"):
+    message = {"role": "user", "content": list(blocks)}
+    return {"type": "user", "message": message, "parent_tool_use_id": parent, "timestamp": at}
+
+
+def _call(call_id, name="Bash", **given):
+    return {"type": "tool_use", "id": call_id, "name": name, "input": given}
+
+
+def _result(call_id, content="", **more):
+    return {"type": "tool_result", "tool_use_id": call_id, "content": content, **more}
+
+
+def _text(text="Done."):
+    return {"type": "text", "text": text}
+
+
+@pytest.fixture
+def build(tmp_path):
+    """Build the trajectory of a stream. A line is an object, or the text of a line."""
+
+    def write(name, lines):
+        path = tmp_path / name
+        texts = [line if isinstance(line, str) else json.dumps(line) for line in lines]
+        path.write_text("".join(f"{text}\n" for text in texts), encoding="utf-8")
+        return path
+
+    def build(*lines, hooks=(), **options) -> StreamTrajectory:
+        harness = write("harness.jsonl", lines)
+        return to_trajectory(harness, write("hooks.jsonl", hooks), **options)
+
+    return build
+
+
+def _of(trajectory, *types):
+    return [event for event in trajectory.events if event["type"] in types]
+
+
+def _types(trajectory):
+    return [event["type"] for event in trajectory.events]
+
+
+def _args(trajectory):
+    return [event["args"] for event in _of(trajectory, "tool_call", "subagent")]
+
+
+@pytest.mark.parametrize("name", ["normal", "multitool", "termination"])
+def test_a_recording_gives_its_golden_trajectory_byte_for_byte(name, tmp_path):
+    hooks = tmp_path / "hooks.jsonl"
+    hooks.touch()
+    trajectory = to_trajectory(STREAMS / f"claude-code-2.1.358-{name}.jsonl", hooks)
+    golden = STREAMS / f"claude-code-2.1.358-{name}.trajectory.jsonl"
+    assert to_jsonl(trajectory) == golden.read_bytes()
+    assert (trajectory.complete, trajectory.error_code) == (1, None)
+    assert trajectory.caps_hit == ("turns" if name == "termination" else None)
+
+
+# Turns
+
+
+def test_events_of_one_message_are_one_turn_with_its_tokens_counted_once(build):
+    trajectory = build(INIT, _assistant("m1", _text()), _assistant("m1", _text()), RESULT)
+    assert isinstance(trajectory, Trajectory)
+    assert _types(trajectory) == ["turn_start", "turn_end", "result"]
+    end = trajectory.events[1]
+    assert (end["input_tokens"], end["output_tokens"]) == (2 + 300 + 40, 17)
+
+
+def test_a_turn_ends_after_its_last_tool_result(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls")),
+        _assistant("m1", _call("c2", command="pwd")),
+        _user(_result("c2")),
+        _user(_result("c1"), at="2026-01-01T00:00:03.500Z"),
+        _assistant("m2", _text(), at="2026-01-01T00:00:04.000Z"),
+        RESULT,
+    )
+    assert [(e["type"], e.get("turn"), e["t_ms"]) for e in trajectory.events] == [
+        ("turn_start", 1, 1000),
+        ("tool_call", 1, 1000),
+        ("tool_call", 1, 1000),
+        ("tool_result", None, 2000),
+        ("tool_result", None, 3500),
+        ("turn_end", 1, 3500),
+        ("turn_start", 2, 4000),
+        ("turn_end", 2, 4000),
+        ("result", None, 9000),
+    ]
+    assert [e["seq"] for e in trajectory.events] == list(range(1, 10))
+
+
+def test_a_turn_with_an_event_after_its_tool_result_ends_after_that_event(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls")),
+        _user(_result("c1")),
+        _assistant("m1", _call("c2", command="pwd")),
+    )
+    assert _types(trajectory) == [
+        "turn_start",
+        "tool_call",
+        "tool_result",
+        "tool_call",
+        "turn_end",
+    ]
+
+
+def test_one_event_can_end_more_than_one_turn(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls")),
+        _assistant("m2", _call("c2", command="pwd")),
+        _user(_result("c2"), _result("c1")),
+        RESULT,
+    )
+    assert [(e["type"], e.get("turn")) for e in trajectory.events[-4:]] == [
+        ("tool_result", None),
+        ("turn_end", 1),
+        ("turn_end", 2),
+        ("result", None),
+    ]
+
+
+def test_the_time_grows_in_proportion_to_the_number_of_events(build):
+    def seconds(turns):
+        """The least CPU time of a few runs: other work on the machine can only add to it."""
+        lines = []
+        for n in range(turns):
+            lines.append(json.dumps(_assistant(f"m{n}", _call(f"c{n}", command="ls"))))
+            lines.append(json.dumps(_user(_result(f"c{n}"))))
+        times = []
+        for _ in range(3):
+            start = time.process_time()
+            build(*lines)
+            times.append(time.process_time() - start)
+        return min(times)
+
+    # Four times the events: linear takes about 4 times as long, quadratic about 16 times.
+    assert seconds(12_000) < 8 * seconds(3_000)
+
+
+# Calls and results
+
+
+def test_a_call_and_its_result_are_linked_by_the_id(build):
+    trajectory = build(
+        INIT, _assistant("m1", _call("c1", command="ls")), _user(_result("c1")), RESULT
+    )
+    assert _of(trajectory, "tool_call", "tool_result") == [
+        {
+            "v": 1,
+            "seq": 2,
+            "t_ms": 1000,
+            "type": "tool_call",
+            "turn": 1,
+            "call_id": "c1",
+            "tool": "Bash",
+            "args": "ls",
+            "parent": None,
+        },
+        {
+            "v": 1,
+            "seq": 3,
+            "t_ms": 2000,
+            "type": "tool_result",
+            "call_id": "c1",
+            "status": "ok",
+        },
+    ]
+
+
+def test_a_call_without_a_result_is_unmatched_and_the_key_is_last(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls"), _call("c2", command="pwd")),
+        _assistant("m1", _call("c3", "Agent", description="look")),
+        _user(_result("c1")),
+        RESULT,
+    )
+    matched, *unmatched = _of(trajectory, "tool_call", "subagent")
+    assert "unmatched" not in matched
+    for call in unmatched:
+        assert list(call.items())[-1] == ("unmatched", True)
+
+
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        (f"{TASK}/work/notes.txt", "work/notes.txt"),
+        (f"{TASK}/work/../artifacts/out.md", "artifacts/out.md"),
+        (f"{TASK}/work/../../8/notes.txt", f"{TASK}/work/../../8/notes.txt"),
+        (f"{TASK}0/notes.txt", f"{TASK}0/notes.txt"),
+        ("/etc/hostname", "/etc/hostname"),
+        ("~/notes.txt", "~/notes.txt"),
+    ],
+)
+def test_only_a_path_inside_the_task_folder_is_made_relative(build, path, shown):
+    assert _args(build(INIT, _assistant("m1", _call("c1", "Read", file_path=path)))) == [shown]
+
+
+def test_each_tool_shows_its_pinned_input(build):
+    trajectory = build(
+        INIT,
+        _assistant(
+            "m1",
+            _call("c1", "Glob", pattern="*.txt", path="/x"),
+            _call("c2", "Grep", pattern="fox", output_mode="content"),
+            _call("c3", "ToolSearch", query="select:x", max_results=5),
+            _call("c4", "Agent", prompt="PROMPT", description="find the brown fox"),
+            _call("c5", "mcp__evalwright__report_status", status="done", note="VALUE"),
+        ),
+    )
+    assert _args(trajectory) == ["*.txt", "fox", "select:x", "find the brown fox", "status,note"]
+
+
+# Sub-agents
+
+
+def test_a_sub_agent_is_linked_to_its_call_and_adds_no_turns(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", "Agent", description="find the brown fox")),
+        _user(_text("Find it."), parent="c1"),
+        _assistant("s1", _call("c2", "Read", file_path=f"{TASK}/work/a.txt"), parent="c1"),
+        _user(_result("c2"), parent="c1"),
+        _assistant("s2", _call("c3", "Agent", description="deeper"), parent="c1"),
+        _assistant("s3", _call("c4", command="ls"), parent="c3"),
+        _user(_result("c4"), parent="c3"),
+        _user(_result("c3"), parent="c1"),
+        _user(_result("c1")),
+        _assistant("m2", _text()),
+        RESULT,
+    )
+    calls = _of(trajectory, "tool_call", "subagent")
+    assert [(e["type"], e["call_id"], e["parent"], e["turn"]) for e in calls] == [
+        ("subagent", "c1", None, 1),
+        ("tool_call", "c2", "c1", 1),
+        ("subagent", "c3", "c1", 1),
+        ("tool_call", "c4", "c3", 1),
+    ]
+    assert [e["turn"] for e in _of(trajectory, "turn_start")] == [1, 2]
+    assert [e["turn"] for e in _of(trajectory, "turn_end")] == [1, 2]
+    end = _types(trajectory).index("turn_end")
+    assert trajectory.events[end - 1]["call_id"] == "c1"
+
+
+def test_a_sub_agent_whose_call_is_not_in_the_stream_has_no_known_turn(build):
+    trajectory = build(INIT, _assistant("s1", _call("c2", command="ls"), parent="c1"))
+    assert [(e["type"], e["turn"], e["parent"]) for e in trajectory.events] == [
+        ("tool_call", "unavailable", "c1")
+    ]
+
+
+# Refusals and errors
+
+
+@pytest.mark.parametrize("text", PERMISSION_TEXTS)
+@pytest.mark.parametrize("as_blocks", [False, True])
+def test_a_permission_refusal_is_a_denied_result_and_a_refusal(build, text, as_blocks):
+    content = [{"type": "text", "text": text}] if as_blocks else text
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="echo 1")),
+        _user(_result("c1", content, is_error=True)),
+        RESULT,
+    )
+    _, _, result, refusal, end, _ = trajectory.events
+    assert (result["type"], result["call_id"], result["status"]) == ("tool_result", "c1", "denied")
+    assert list(refusal.items())[2:] == [
+        ("t_ms", 2000),
+        ("type", "refusal"),
+        ("call_id", "c1"),
+        ("by", "permission"),
+        ("rule", "unavailable"),
+    ]
+    assert end["type"] == "turn_end"
+
+
+@pytest.mark.parametrize(
+    "text", ["Exit code 2", *(f"Exit code 1\n{text}" for text in PERMISSION_TEXTS)]
+)
+def test_any_other_error_is_no_refusal(build, text):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="cat log.txt")),
+        _user(_result("c1", text, is_error=True)),
+        RESULT,
+    )
+    assert [e["status"] for e in _of(trajectory, "tool_result")] == ["error"]
+    assert _of(trajectory, "refusal") == []
+
+
+def test_a_successful_result_that_quotes_a_refusal_is_ok(build):
+    trajectory = build(INIT, _user(_result("c1", PERMISSION_TEXTS[0], is_error=False)), RESULT)
+    assert _types(trajectory) == ["tool_result", "result"]
+    assert trajectory.events[0]["status"] == "ok"
+
+
+# The end of the run
+
+
+def test_the_turn_cap_is_a_cap_hit_right_before_the_result(build):
+    trajectory = build(INIT, _assistant("m1", _text()), CAPPED)
+    cap, result = trajectory.events[-2:]
+    assert (cap["type"], cap["cap"], cap["t_ms"]) == ("cap_hit", "turns", 9000)
+    assert (result["type"], result["status"], result["num_turns"]) == ("result", "error", 2)
+    assert trajectory.caps_hit == "turns"
+    assert (trajectory.complete, trajectory.error_code) == (1, None)
+
+
+def test_another_failed_result_is_no_cap_hit(build):
+    failed = {**RESULT, "subtype": "error_during_execution", "is_error": True}
+    trajectory = build(INIT, failed)
+    assert _types(trajectory) == ["result"]
+    assert trajectory.caps_hit is None
+
+
+def test_a_cut_off_stream_keeps_its_events_and_is_incomplete(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls")),
+        _user(_result("c1")),
+        '{"type":"assistant","mess',
+    )
+    assert _types(trajectory) == ["turn_start", "tool_call", "tool_result", "turn_end", "unknown"]
+    assert trajectory.complete == 0
+    assert trajectory.error_code is ErrorCode.TRAJECTORY_INCOMPLETE
+
+
+def test_an_empty_stream_is_incomplete(build):
+    trajectory = build()
+    assert (trajectory.events, trajectory.complete) == ((), 0)
+    assert to_jsonl(trajectory) == b""
+
+
+def test_a_result_that_is_not_the_final_one_does_not_complete_the_run(build):
+    more = _assistant("m2", _text())
+    assert build(INIT, RESULT, more).complete == 0
+    assert build(INIT, RESULT, more, RESULT).complete == 1
+    assert build(INIT, RESULT, {"type": "system", "subtype": "status"}).complete == 1
+
+
+# Unknown input
+
+
+def test_every_unknown_line_is_kept_on_its_own(build):
+    at = "2026-01-01T00:00:03.000Z"
+    trajectory = build(
+        INIT,
+        {"type": "rate_limit_event", "written_at": at},
+        {"type": "system", "subtype": "permission_denied", "written_at": at},
+        {"type": "made_up_event"},
+        "not JSON",
+        "",
+        '{"type":NaN}',
+        "[1]",
+        {"written_at": at},
+        RESULT,
+    )
+    assert [(e["t_ms"], e["raw_type"]) for e in _of(trajectory, "unknown")] == [
+        (3000, "rate_limit_event"),
+        (3000, "system/permission_denied"),
+        ("unavailable", "made_up_event"),
+        ("unavailable", "unavailable"),
+        ("unavailable", "unavailable"),
+        ("unavailable", "unavailable"),
+        ("unavailable", "unavailable"),
+        (3000, "unavailable"),
+    ]
+
+
+def test_a_line_that_is_not_utf8_is_unknown(tmp_path):
+    (tmp_path / "harness.jsonl").write_bytes(b'{"type":"\xff"}\n')
+    (tmp_path / "hooks.jsonl").touch()
+    trajectory = to_trajectory(tmp_path / "harness.jsonl", tmp_path / "hooks.jsonl")
+    assert [e["raw_type"] for e in trajectory.events] == ["unavailable"]
+
+
+def test_known_events_with_an_unknown_shape_are_unknown(build):
+    trajectory = build(
+        INIT,
+        {"type": "assistant"},
+        {"type": "user", "message": {"content": "MARKER"}},
+        _user({"type": "made_up_block", "text": "MARKER"}, "MARKER"),
+    )
+    assert [e["raw_type"] for e in trajectory.events] == ["assistant", "user", "user", "user"]
+    assert b"MARKER" not in to_jsonl(trajectory)
+
+
+# Hooks
+
+
+def test_hook_lines_are_joined_to_their_call(build):
+    before = {"event": "PreToolUse", "at": 1, "tool": "Bash", "tool_use_id": "c1"}
+    after = {**before, "event": "PostToolUse", "status": "ok"}
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls"), _call("c2", command="pwd")),
+        _user(_result("c1")),
+        RESULT,
+        hooks=(
+            before,
+            {"event": "SubagentStop", "at": 1, "agent_id": "a1"},
+            {**before, "tool_use_id": "other"},
+            "not JSON",
+            after,
+        ),
+    )
+    assert trajectory.hooks == {"c1": (before, after), "c2": ()}
+
+
+def test_a_hook_line_does_not_make_a_call_matched(build):
+    line = {"event": "PostToolUse", "at": 1, "tool": "Bash", "tool_use_id": "c1", "status": "ok"}
+    trajectory = build(INIT, _assistant("m1", _call("c1", command="ls")), hooks=(line,))
+    assert _of(trajectory, "tool_call")[0]["unmatched"] is True
+
+
+def test_hooks_that_never_fired_leave_no_file(tmp_path):
+    (tmp_path / "harness.jsonl").write_text(json.dumps(RESULT) + "\n")
+    trajectory = to_trajectory(tmp_path / "harness.jsonl", tmp_path / "hooks.jsonl")
+    assert (trajectory.complete, trajectory.hooks) == (1, {})
+
+
+# Missing fields and times
+
+
+def test_a_missing_field_is_written_as_unavailable(build):
+    usage = {key: value for key, value in USAGE.items() if key != "cache_read_input_tokens"}
+    trajectory = build(
+        INIT,
+        _assistant("m1", {"type": "tool_use"}, usage=usage, at=None),
+        _assistant("m2", _call("c1"), usage=None),
+        _user({"type": "tool_result"}),
+        {"type": "result"},
+    )
+    assert to_jsonl(trajectory).decode().splitlines() == [
+        '{"v":1,"seq":1,"t_ms":"unavailable","type":"turn_start","turn":1}',
+        '{"v":1,"seq":2,"t_ms":"unavailable","type":"tool_call","turn":1,'
+        '"call_id":"unavailable","tool":"unavailable","args":"unavailable","parent":null,'
+        '"unmatched":true}',
+        '{"v":1,"seq":3,"t_ms":"unavailable","type":"turn_end","turn":1,'
+        '"input_tokens":"unavailable","output_tokens":17}',
+        '{"v":1,"seq":4,"t_ms":1000,"type":"turn_start","turn":2}',
+        '{"v":1,"seq":5,"t_ms":1000,"type":"tool_call","turn":2,"call_id":"c1","tool":"Bash",'
+        '"args":"unavailable","parent":null,"unmatched":true}',
+        '{"v":1,"seq":6,"t_ms":1000,"type":"turn_end","turn":2,"input_tokens":"unavailable",'
+        '"output_tokens":"unavailable"}',
+        '{"v":1,"seq":7,"t_ms":2000,"type":"tool_result","call_id":"unavailable","status":"ok"}',
+        '{"v":1,"seq":8,"t_ms":"unavailable","type":"result","status":"ok",'
+        '"cost_usd":"unavailable","num_turns":"unavailable"}',
+    ]
+
+
+def test_a_reported_zero_stays_zero(build):
+    usage = dict.fromkeys(USAGE, 0)
+    trajectory = build(
+        INIT, _assistant("m1", _text(), usage=usage), {**RESULT, "total_cost_usd": 0}
+    )
+    _, end, result = trajectory.events
+    assert (end["input_tokens"], end["output_tokens"], result["cost_usd"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("times", "t_ms"),
+    [
+        ({"timestamp": "2026-01-01T00:00:01.250Z", "written_at": "2026-01-01T00:00:02Z"}, 1250),
+        ({"written_at": "2026-01-01T01:00:02+01:00"}, 2000),
+        ({"written_at": "2025-12-31T23:59:59Z"}, 0),
+        ({"written_at": "2026-01-01T00:00:02"}, "unavailable"),
+        ({"written_at": "soon"}, "unavailable"),
+        ({}, "unavailable"),
+    ],
+)
+def test_time_runs_from_the_init_event(build, times, t_ms):
+    event = {"type": "made_up_event", **times}
+    assert build(INIT, event).events[0]["t_ms"] == t_ms
+    assert build(event, INIT).events[0]["t_ms"] == t_ms
+    assert build(event).events[0]["t_ms"] == "unavailable"
+
+
+# Forged numbers
+
+
+def _with_number(event, key, number):
+    """The line of ``event`` with ``number`` as its value of ``key``, digit for digit."""
+    text = json.dumps(event)
+    old = f'"{key}": {json.dumps({**USAGE, **RESULT}[key])}'
+    assert text.count(old) == 1
+    return text.replace(old, f'"{key}": {number}')
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["9" * 4300, "-1", "1e999", "-1e999"],  # JSON has no `Infinity`, but 1e999 is read as one
+    ids=["huge", "negative", "infinite", "negative-infinite"],
+)
+@pytest.mark.parametrize(
+    ("key", "shown_as"),
+    [
+        ("input_tokens", "input_tokens"),
+        ("cache_read_input_tokens", "input_tokens"),
+        ("cache_creation_input_tokens", "input_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("total_cost_usd", "cost_usd"),
+        ("num_turns", "num_turns"),
+    ],
+)
+def test_a_forged_number_is_treated_like_a_missing_one(build, key, shown_as, number):
+    turn, result = _assistant("m1", _text()), RESULT
+    if key in USAGE:
+        turn = _with_number(turn, key, number)
+    else:
+        result = _with_number(result, key, number)
+    lines = to_jsonl(build(INIT, turn, result)).splitlines()
+    _, end, last = (json.loads(line) for line in lines)
+    shown = {"input_tokens": 342, "output_tokens": 17, "cost_usd": 0.41, "num_turns": 2}
+    assert {name: {**end, **last}[name] for name in shown} == {**shown, shown_as: "unavailable"}
+
+
+def test_huge_counts_whose_sum_has_too_many_digits_can_be_written(build):
+    usage = dict.fromkeys(USAGE, 10**4300 - 1)
+    trajectory = build(INIT, _assistant("m1", _text(), usage=usage), RESULT)
+    assert b'"input_tokens":"unavailable","output_tokens":"unavailable"' in to_jsonl(trajectory)
+
+
+@pytest.mark.parametrize(
+    ("changed", "tokens"),
+    [
+        ({"input_tokens": 2**53 - 340}, (2**53, 17)),
+        ({"input_tokens": 2**53 - 339}, ("unavailable", 17)),
+        ({"output_tokens": 2**53}, (342, 2**53)),
+        ({"output_tokens": 2**53 + 1}, (342, "unavailable")),
+    ],
+)
+def test_a_count_and_a_sum_have_the_same_limit(build, changed, tokens):
+    end = build(INIT, _assistant("m1", _text(), usage={**USAGE, **changed})).events[-1]
+    assert (end["input_tokens"], end["output_tokens"]) == tokens
+
+
+# What never gets into the trajectory
+
+
+def test_long_arguments_are_cut_to_200_characters(build):
+    trajectory = build(INIT, _assistant("m1", _call("c1", command="x" * 300)))
+    assert _args(trajectory) == ["x" * 200]
+
+
+def test_a_secret_in_the_arguments_is_redacted(build):
+    _, token = FAKE_TOKENS[0]
+    trajectory = build(
+        INIT,
+        _assistant(
+            "m1",
+            _call("c1", command=f"curl -H 'X-Token: {token}' https://example.com"),
+            _call("c2", "Read", file_path=f"{TASK}/work/{token}"),
+            _call("c3", "made_up_tool", **{token: 1}),
+            _call("c4", command="." * 190 + token),
+        ),
+    )
+    assert "[REDACTED]" in _args(trajectory)[0]
+    assert token[:8].encode() not in to_jsonl(trajectory)
+
+
+@pytest.mark.parametrize(
+    ("tool", "key"),
+    [
+        ("Read", "file_path"),
+        ("Write", "file_path"),
+        ("Edit", "file_path"),
+        ("Bash", "command"),
+        ("Glob", "pattern"),
+        ("Grep", "pattern"),
+        ("ToolSearch", "query"),
+        ("Agent", "description"),
+        ("made_up_tool", None),  # shows the names of its inputs
+    ],
+)
+def test_a_configured_secret_value_is_redacted_before_the_cut(build, tool, key):
+    # The cut goes through the second one, and would leave its first 10 characters.
+    texts = [f"a {SECRET_VALUE} b", "." * 190 + SECRET_VALUE]
+    calls = [
+        _call(f"c{n}", tool, **({key: text} if key else {text: 1})) for n, text in enumerate(texts)
+    ]
+    events = (INIT, _assistant("m1", *calls))
+    assert _args(build(*events)) == [texts[0], texts[1][:200]]
+
+    # An iterator can be read only once, but has to do for every call.
+    trajectory = build(*events, secret_values=iter([SECRET_VALUE]))
+    assert _args(trajectory) == ["a [REDACTED] b", "." * 190 + "[REDACTED]"]
+    assert SECRET_VALUE[:10] not in repr(trajectory)
+
+
+@pytest.mark.parametrize(
+    ("path", "secret", "shown"),
+    [
+        (f"{TASK}/work/{SECRET_VALUE}", SECRET_VALUE, "work/[REDACTED]"),
+        # Making these paths relative would break up the value.
+        (f"{TASK}/work/made//up", "made//up", f"{TASK}/work/[REDACTED]"),
+        (f"{TASK}/work/made-up", "7/work/made-up", "/srv/example/tasks/[REDACTED]"),
+    ],
+)
+def test_a_relative_path_leaves_no_part_of_a_secret_value(build, path, secret, shown):
+    event = _assistant("m1", _call("c1", "Read", file_path=path))
+    assert _args(build(INIT, event, secret_values=[secret])) == [shown]
+
+
+def test_file_contents_and_result_bodies_are_never_copied(build):
+    trajectory = build(
+        INIT,
+        _assistant(
+            "m1",
+            _call("c1", "Write", file_path=f"{TASK}/work/a", content="MARKER-WRITE"),
+            _call(
+                "c2",
+                "Edit",
+                file_path=f"{TASK}/work/a",
+                old_string="MARKER-OLD",
+                new_string="MARKER-NEW",
+            ),
+            _call("c3", "NotebookEdit", new_source="MARKER-CELL"),
+            _text("MARKER-TEXT"),
+        ),
+        _user(
+            _result("c1", "MARKER-BODY"),
+            _result("c2", [{"type": "text", "text": "MARKER-BODY"}], is_error=True),
+            _result("c3", f"{PERMISSION_TEXTS[0]} MARKER-BODY", is_error=True),
+        ),
+        {**RESULT, "result": "MARKER-FINAL"},
+    )
+    assert _args(trajectory) == ["work/a", "work/a", "new_source"]
+    assert b"MARKER" not in to_jsonl(trajectory)
+
+
+def test_text_is_written_as_utf8_with_only_the_escapes_json_needs(build):
+    trajectory = build(INIT, _assistant("m1", _call("c1", command='é "x"\n\ud800')))
+    data = to_jsonl(trajectory)
+    assert '"args":"é \\"x\\"\\n\\ud800"'.encode() in data
+    assert [json.loads(line) for line in data.splitlines()] == list(trajectory.events)
