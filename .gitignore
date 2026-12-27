@@ -35,3 +35,6 @@ autoloop/run_history.jsonl
 .vscode/
 *.swp
 .DS_Store
+
+# Phase 1 spike notes and recordings stay local until sanitized.
+/spike/
