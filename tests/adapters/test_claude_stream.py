@@ -1,6 +1,7 @@
 """Claude Code's stream and hook lines as trajectory lines. The streams are synthetic."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,7 @@ CAPPED = {
     "terminal_reason": "max_turns",
     "is_error": True,
 }
+SECRET_VALUE = "fictitious-value"  # it has no known token shape
 PERMISSION_TEXTS = (
     "Permission to use Bash has been denied because Claude Code is running in don't ask mode.",
     "Permission to use Bash with command echo 1\necho 2 has been denied.",
@@ -82,8 +84,9 @@ def build(tmp_path):
         path.write_text("".join(f"{text}\n" for text in texts), encoding="utf-8")
         return path
 
-    def build(*lines, hooks=()) -> StreamTrajectory:
-        return to_trajectory(write("harness.jsonl", lines), write("hooks.jsonl", hooks))
+    def build(*lines, hooks=(), **options) -> StreamTrajectory:
+        harness = write("harness.jsonl", lines)
+        return to_trajectory(harness, write("hooks.jsonl", hooks), **options)
 
     return build
 
@@ -160,6 +163,40 @@ def test_a_turn_with_an_event_after_its_tool_result_ends_after_that_event(build)
         "tool_call",
         "turn_end",
     ]
+
+
+def test_one_event_can_end_more_than_one_turn(build):
+    trajectory = build(
+        INIT,
+        _assistant("m1", _call("c1", command="ls")),
+        _assistant("m2", _call("c2", command="pwd")),
+        _user(_result("c2"), _result("c1")),
+        RESULT,
+    )
+    assert [(e["type"], e.get("turn")) for e in trajectory.events[-4:]] == [
+        ("tool_result", None),
+        ("turn_end", 1),
+        ("turn_end", 2),
+        ("result", None),
+    ]
+
+
+def test_the_time_grows_in_proportion_to_the_number_of_events(build):
+    def seconds(turns):
+        """The least CPU time of a few runs: other work on the machine can only add to it."""
+        lines = []
+        for n in range(turns):
+            lines.append(json.dumps(_assistant(f"m{n}", _call(f"c{n}", command="ls"))))
+            lines.append(json.dumps(_user(_result(f"c{n}"))))
+        times = []
+        for _ in range(3):
+            start = time.process_time()
+            build(*lines)
+            times.append(time.process_time() - start)
+        return min(times)
+
+    # Four times the events: linear takes about 4 times as long, quadratic about 16 times.
+    assert seconds(12_000) < 8 * seconds(3_000)
 
 
 # Calls and results
@@ -501,6 +538,65 @@ def test_time_runs_from_the_init_event(build, times, t_ms):
     assert build(event).events[0]["t_ms"] == "unavailable"
 
 
+# Forged numbers
+
+
+def _with_number(event, key, number):
+    """The line of ``event`` with ``number`` as its value of ``key``, digit for digit."""
+    text = json.dumps(event)
+    old = f'"{key}": {json.dumps({**USAGE, **RESULT}[key])}'
+    assert text.count(old) == 1
+    return text.replace(old, f'"{key}": {number}')
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["9" * 4300, "-1", "1e999", "-1e999"],  # JSON has no `Infinity`, but 1e999 is read as one
+    ids=["huge", "negative", "infinite", "negative-infinite"],
+)
+@pytest.mark.parametrize(
+    ("key", "shown_as"),
+    [
+        ("input_tokens", "input_tokens"),
+        ("cache_read_input_tokens", "input_tokens"),
+        ("cache_creation_input_tokens", "input_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("total_cost_usd", "cost_usd"),
+        ("num_turns", "num_turns"),
+    ],
+)
+def test_a_forged_number_is_treated_like_a_missing_one(build, key, shown_as, number):
+    turn, result = _assistant("m1", _text()), RESULT
+    if key in USAGE:
+        turn = _with_number(turn, key, number)
+    else:
+        result = _with_number(result, key, number)
+    lines = to_jsonl(build(INIT, turn, result)).splitlines()
+    _, end, last = (json.loads(line) for line in lines)
+    shown = {"input_tokens": 342, "output_tokens": 17, "cost_usd": 0.41, "num_turns": 2}
+    assert {name: {**end, **last}[name] for name in shown} == {**shown, shown_as: "unavailable"}
+
+
+def test_huge_counts_whose_sum_has_too_many_digits_can_be_written(build):
+    usage = dict.fromkeys(USAGE, 10**4300 - 1)
+    trajectory = build(INIT, _assistant("m1", _text(), usage=usage), RESULT)
+    assert b'"input_tokens":"unavailable","output_tokens":"unavailable"' in to_jsonl(trajectory)
+
+
+@pytest.mark.parametrize(
+    ("changed", "tokens"),
+    [
+        ({"input_tokens": 2**53 - 340}, (2**53, 17)),
+        ({"input_tokens": 2**53 - 339}, ("unavailable", 17)),
+        ({"output_tokens": 2**53}, (342, 2**53)),
+        ({"output_tokens": 2**53 + 1}, (342, "unavailable")),
+    ],
+)
+def test_a_count_and_a_sum_have_the_same_limit(build, changed, tokens):
+    end = build(INIT, _assistant("m1", _text(), usage={**USAGE, **changed})).events[-1]
+    assert (end["input_tokens"], end["output_tokens"]) == tokens
+
+
 # What never gets into the trajectory
 
 
@@ -523,6 +619,49 @@ def test_a_secret_in_the_arguments_is_redacted(build):
     )
     assert "[REDACTED]" in _args(trajectory)[0]
     assert token[:8].encode() not in to_jsonl(trajectory)
+
+
+@pytest.mark.parametrize(
+    ("tool", "key"),
+    [
+        ("Read", "file_path"),
+        ("Write", "file_path"),
+        ("Edit", "file_path"),
+        ("Bash", "command"),
+        ("Glob", "pattern"),
+        ("Grep", "pattern"),
+        ("ToolSearch", "query"),
+        ("Agent", "description"),
+        ("made_up_tool", None),  # shows the names of its inputs
+    ],
+)
+def test_a_configured_secret_value_is_redacted_before_the_cut(build, tool, key):
+    # The cut goes through the second one, and would leave its first 10 characters.
+    texts = [f"a {SECRET_VALUE} b", "." * 190 + SECRET_VALUE]
+    calls = [
+        _call(f"c{n}", tool, **({key: text} if key else {text: 1})) for n, text in enumerate(texts)
+    ]
+    events = (INIT, _assistant("m1", *calls))
+    assert _args(build(*events)) == [texts[0], texts[1][:200]]
+
+    # An iterator can be read only once, but has to do for every call.
+    trajectory = build(*events, secret_values=iter([SECRET_VALUE]))
+    assert _args(trajectory) == ["a [REDACTED] b", "." * 190 + "[REDACTED]"]
+    assert SECRET_VALUE[:10] not in repr(trajectory)
+
+
+@pytest.mark.parametrize(
+    ("path", "secret", "shown"),
+    [
+        (f"{TASK}/work/{SECRET_VALUE}", SECRET_VALUE, "work/[REDACTED]"),
+        # Making these paths relative would break up the value.
+        (f"{TASK}/work/made//up", "made//up", f"{TASK}/work/[REDACTED]"),
+        (f"{TASK}/work/made-up", "7/work/made-up", "/srv/example/tasks/[REDACTED]"),
+    ],
+)
+def test_a_relative_path_leaves_no_part_of_a_secret_value(build, path, secret, shown):
+    event = _assistant("m1", _call("c1", "Read", file_path=path))
+    assert _args(build(INIT, event, secret_values=[secret])) == [shown]
 
 
 def test_file_contents_and_result_bodies_are_never_copied(build):

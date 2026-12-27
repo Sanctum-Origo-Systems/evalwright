@@ -6,10 +6,10 @@ here. Nor is a hook or sandbox ``refusal``: SPEC.md doesn't pin where one goes.
 """
 
 import json
-import math
 import os.path
 import re
-from collections.abc import Iterator, Mapping
+import sys
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -20,6 +20,9 @@ from evalwright.adapters.redact import redact_args
 from evalwright.core.errors import ErrorCode
 
 UNAVAILABLE = "unavailable"
+
+# The largest count or sum of counts. A larger one is treated like a missing one.
+_MAX_COUNT = 2**53
 
 _INPUT_TOKENS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
@@ -69,14 +72,22 @@ class _Turn:
 class _Index:
     """What a line needs to know about events further on in the stream, or further back."""
 
-    turns: dict[str | int, _Turn] = field(default_factory=dict)  # by message ID
+    starts: dict[int, _Turn] = field(default_factory=dict)  # position -> the turn it starts
+    ends: dict[int, list[_Turn]] = field(default_factory=dict)  # position -> the turns it ends
     event_turns: dict[int, int | str] = field(default_factory=dict)  # position -> turn number
     call_turns: dict[str, int | str] = field(default_factory=dict)  # call ID -> turn number
     results: set[str] = field(default_factory=set)  # IDs of the calls that have a result
 
 
-def to_trajectory(harness_jsonl: Path, hooks_jsonl: Path) -> StreamTrajectory:
-    """The trajectory of the run that wrote these two files, finished or cut off."""
+def to_trajectory(
+    harness_jsonl: Path, hooks_jsonl: Path, *, secret_values: Iterable[str] = ()
+) -> StreamTrajectory:
+    """The trajectory of the run that wrote these two files, finished or cut off.
+
+    ``secret_values`` holds the values of the configured secret environment variables. They are
+    redacted from every call's ``args`` and kept nowhere.
+    """
+    secret_values = tuple(secret_values)  # every call goes through them again
     events = _read(harness_jsonl.read_bytes())
     try:
         hook_lines = _read(hooks_jsonl.read_bytes())
@@ -94,7 +105,7 @@ def to_trajectory(harness_jsonl: Path, hooks_jsonl: Path) -> StreamTrajectory:
     caps_hit: Literal["turns"] | None = None
     for position, event in enumerate(events):
         t_ms = _t_ms(event, start)
-        for line in _event_lines(position, event, index, task_dir):
+        for line in _event_lines(position, event, index, task_dir, secret_values):
             lines.append({"v": 1, "seq": len(lines) + 1, "t_ms": t_ms, **line})
             if line["type"] == "cap_hit":
                 caps_hit = "turns"
@@ -133,6 +144,7 @@ def _not_json(constant: str) -> None:
 
 def _index(events: list[_Line]) -> _Index:
     index = _Index()
+    turns: dict[str | int, _Turn] = {}  # by message ID
     own_calls: dict[str, _Turn] = {}  # calls of a turn itself, not of a sub-agent in it
     for position, event in enumerate(events):
         blocks = _blocks(event)
@@ -144,8 +156,8 @@ def _index(events: list[_Line]) -> _Index:
             message = event["message"]
             # An event without a message ID can't be grouped, so it's a turn on its own.
             key = _text(message.get("id")) or position
-            new = _Turn(len(index.turns) + 1, first=position, last=position)
-            turn = index.turns.setdefault(key, new)
+            new = _Turn(len(turns) + 1, first=position, last=position)
+            turn = turns.setdefault(key, new)
             turn.last = position
             if isinstance(message.get("usage"), dict):
                 turn.usage = message["usage"]
@@ -161,23 +173,30 @@ def _index(events: list[_Line]) -> _Index:
                 index.results.add(call_id)
                 if call_id in own_calls:
                     own_calls[call_id].last = position
+    for turn in turns.values():
+        index.starts[turn.first] = turn
+        index.ends.setdefault(turn.last, []).append(turn)
     return index
 
 
 def _event_lines(
-    position: int, event: _Line, index: _Index, task_dir: PurePosixPath | None
+    position: int,
+    event: _Line,
+    index: _Index,
+    task_dir: PurePosixPath | None,
+    secret_values: tuple[str, ...],
 ) -> Iterator[_Line]:
     """The lines of one event, without the keys that every line has."""
-    for turn in index.turns.values():
-        if turn.first == position:
-            yield {"type": "turn_start", "turn": turn.number}
+    if position in index.starts:
+        yield {"type": "turn_start", "turn": index.starts[position].number}
 
     blocks = _blocks(event)
     if blocks is not None:
         for block in blocks:
             if _is_call(event, block):
                 parent = _text(event.get("parent_tool_use_id"))
-                line = _call_line(block, index.event_turns[position], parent, task_dir)
+                number = index.event_turns[position]
+                line = _call_line(block, number, parent, task_dir, secret_values)
                 if line["call_id"] not in index.results:
                     line["unmatched"] = True
                 yield line
@@ -191,25 +210,28 @@ def _event_lines(
         yield {
             "type": "result",
             "status": "error" if event.get("is_error") is True else "ok",
-            "cost_usd": _number(event.get("total_cost_usd")),
-            "num_turns": _integer(event.get("num_turns")),
+            "cost_usd": _cost(event.get("total_cost_usd")),
+            "num_turns": _count(event.get("num_turns")),
         }
     elif not _is_init(event):
         yield _unknown(event)
 
-    for turn in index.turns.values():
-        if turn.last == position:
-            counts = [_integer(turn.usage.get(key)) for key in _INPUT_TOKENS]
-            yield {
-                "type": "turn_end",
-                "turn": turn.number,
-                "input_tokens": UNAVAILABLE if UNAVAILABLE in counts else sum(counts),
-                "output_tokens": _integer(turn.usage.get("output_tokens")),
-            }
+    for turn in index.ends.get(position, ()):
+        counts = [_count(turn.usage.get(key)) for key in _INPUT_TOKENS]
+        yield {
+            "type": "turn_end",
+            "turn": turn.number,
+            "input_tokens": UNAVAILABLE if UNAVAILABLE in counts else _count(sum(counts)),
+            "output_tokens": _count(turn.usage.get("output_tokens")),
+        }
 
 
 def _call_line(
-    block: _Line, turn: int | str, parent: str | None, task_dir: PurePosixPath | None
+    block: _Line,
+    turn: int | str,
+    parent: str | None,
+    task_dir: PurePosixPath | None,
+    secret_values: tuple[str, ...],
 ) -> _Line:
     tool = _text(block.get("name"))
     return {
@@ -217,18 +239,23 @@ def _call_line(
         "turn": turn,
         "call_id": _text(block.get("id")) or UNAVAILABLE,
         "tool": tool or UNAVAILABLE,
-        "args": _args(tool, block.get("input"), task_dir),
+        "args": _args(tool, block.get("input"), task_dir, secret_values),
         "parent": parent,
     }
 
 
-def _args(tool: str | None, given: object, task_dir: PurePosixPath | None) -> str:
+def _args(
+    tool: str | None,
+    given: object,
+    task_dir: PurePosixPath | None,
+    secret_values: tuple[str, ...],
+) -> str:
     """The summary of a call's input. File contents and unlisted values never get here."""
     if not isinstance(given, dict):
         return UNAVAILABLE
     key = _SHOWN_INPUT.get(tool)
     if key is None:
-        return redact_args(",".join(given))
+        return redact_args(",".join(given), secret_values)
     value = given.get(key)
     if not isinstance(value, str):
         return UNAVAILABLE
@@ -236,8 +263,11 @@ def _args(tool: str | None, given: object, task_dir: PurePosixPath | None) -> st
         # Normalized first: `<task>/../x` isn't inside the task folder.
         path = PurePosixPath(os.path.normpath(value))
         if path.is_relative_to(task_dir):
-            value = str(path.relative_to(task_dir))
-    return redact_args(value)
+            relative = str(path.relative_to(task_dir))
+            # A secret that the shorter form breaks up, as in `a//b`, could no longer be found.
+            if not any(secret in value and secret not in relative for secret in secret_values):
+                value = relative
+    return redact_args(value, secret_values)
 
 
 def _result_lines(block: _Line) -> Iterator[_Line]:
@@ -323,11 +353,12 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _integer(value: object) -> int | str:
-    return value if type(value) is int else UNAVAILABLE
+def _count(value: object) -> int | str:
+    return value if type(value) is int and 0 <= value <= _MAX_COUNT else UNAVAILABLE
 
 
-def _number(value: object) -> int | float | str:
-    if type(value) is float and math.isfinite(value):
+def _cost(value: object) -> int | float | str:
+    """A finite number of at least 0. An integer too large for a float isn't finite either."""
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
         return value
-    return _integer(value)
+    return UNAVAILABLE
