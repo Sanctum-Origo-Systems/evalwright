@@ -530,7 +530,7 @@ Payload (`params`), here for a real MR review task with outcome `ok`:
 `worker_bridge`), which may call only `worker.report_status` and `note.propose`. The bridge
 token goes into `run/mcp.json` for the worker MCP bridge, which the harness starts, so the
 harness can read it. The runner token is never written to a file or an environment the harness
-can reach: the runner holds it in memory and passes it to no child. A bridge token on
+can reach: the runner holds it in memory and passes it to no child. A live bridge token on
 `worker.heartbeat` or `worker.finish` is `FORBIDDEN_SCOPE` and audited `refused`, so the harness
 can't forge a finish. A self-test probe proves it.
 
@@ -546,7 +546,7 @@ can't forge a finish. A self-test probe proves it.
 | A bridge token, of any attempt | `FORBIDDEN_SCOPE` | `refused` |
 | Unknown token | `BAD_TOKEN` | `refused` |
 
-Every other call with a revoked token is `BAD_TOKEN`.
+On any other method a revoked token, of either kind, is `BAD_TOKEN`, checked before its scope.
 
 ## finalize
 
