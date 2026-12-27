@@ -212,6 +212,88 @@ def test_zero_retries_are_accepted(doc):
     assert validate(doc) is None
 
 
+RULE = {"id": "downloads", "match": {"host": "git.example.com"}, "label": "private"}
+ENDPOINT = {"id": "claude-max", "harness": "other", "auth": "cloud_profile", "labels": []}
+
+# Each value has the right shape, and is wrong only next to SPEC.md or the rest of the defaults:
+# the path to set, the value, and the message after "config: ".
+UNSAFE_OR_CONTRADICTORY = [
+    ("labels.unknown", "public", "labels.unknown must be private"),
+    ("labels.unknown", "work_confidential", "labels.unknown must be private"),
+    ("harness.claude_code.sandbox", "off", "harness.claude_code.sandbox must be auto"),
+    ("harness.claude_code.sandbox", "atuo", "harness.claude_code.sandbox must be auto"),
+    (
+        "scheduler.lease_heartbeat_minutes",
+        25,
+        "scheduler.lease_heartbeat_minutes must be less than scheduler.lease_ttl_minutes: "
+        "25 is not less than 25",
+    ),
+    (
+        "scheduler.lease_heartbeat_minutes",
+        26,
+        "scheduler.lease_heartbeat_minutes must be less than scheduler.lease_ttl_minutes: "
+        "26 is not less than 25",
+    ),
+    (
+        "scheduler.backoff_minutes",
+        [1, 5],
+        "scheduler.backoff_minutes must have a delay for each of scheduler.retries: "
+        "2 is fewer than 3",
+    ),
+    (
+        "retention.cache_cap_gb",
+        21,
+        "retention.cache_cap_gb must not be more than retention.total_cap_gb: 21 is more than 20",
+    ),
+    (
+        "labels.rules",
+        [RULE, RULE | {"id": "other"}, RULE],
+        "labels.rules[2].id must be unique: labels.rules[0] is also 'downloads'",
+    ),
+    (
+        "endpoints",
+        [ENDPOINT, ENDPOINT | {"id": "other"}, ENDPOINT],
+        "endpoints[2].id must be unique: endpoints[0] is also 'claude-max'",
+    ),
+]
+
+
+@pytest.mark.parametrize(("path", "value", "message"), UNSAFE_OR_CONTRADICTORY)
+def test_an_unsafe_or_contradictory_value_is_refused_with_its_path(doc, path, value, message):
+    _set(doc, path, value)
+    assert _error(doc) == f"config: {message}"
+
+
+@pytest.mark.parametrize(("path", "value", "message"), UNSAFE_OR_CONTRADICTORY)
+def test_a_shape_error_is_reported_first(doc, path, value, message):
+    _set(doc, path, value)
+    doc["notes"]["enabled"] = "no"  # the last key, so every other shape check runs before it
+    assert _error(doc) == "config: notes.enabled must be true or false"
+
+
+def test_a_repeated_id_that_is_not_plain_text_still_gives_one_line(doc):
+    doc["endpoints"] = [ENDPOINT | {"id": "a\nb", "env": {"PROFILE": "example-value"}}] * 2
+    message = _error(doc)
+    assert message.endswith(r"endpoints[0] is also 'a\nb'")
+    assert "example-value" not in message
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("scheduler.lease_heartbeat_minutes", 24),
+        ("scheduler.backoff_minutes", [1, 5, 25, 60]),
+        ("retention.cache_cap_gb", 20),
+        ("endpoints", []),
+        ("endpoints[0].id", "downloads"),  # also a rule's id: only ids in one list must differ
+        ("labels.public_requires_proof", False),
+    ],
+)
+def test_a_value_at_the_edge_is_accepted(doc, path, value):
+    _set(doc, path, value)
+    assert validate(doc) is None
+
+
 def test_yaml_is_only_read_with_safe_load():
     assert SRC_FILES
     unsafe = [

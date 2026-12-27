@@ -1,6 +1,7 @@
 """The shape of a complete config document (SPEC.md#config), and ``validate``, which checks it.
 
-A message names the path that is wrong but never its value: an endpoint's ``env`` may be private.
+A message names the path that is wrong but not its value: an endpoint's ``env`` may be private.
+The exceptions are a repeated ``id`` and the numbers of two fields that contradict each other.
 """
 
 import re
@@ -21,9 +22,13 @@ def _refuse(path: str, problem: str) -> ConfigError:
     return ConfigError(f"config: {path or 'the document'} {problem}")
 
 
+def _one_line(text: str) -> str:
+    """Free text with line breaks and the like escaped, so the message stays on one line."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def _join(path: str, key: object) -> str:
-    # A key is free text: escape line breaks and the like, so the message stays on one line.
-    name = "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(key))
+    name = _one_line(str(key))
     return f"{path}.{name}" if path else name
 
 
@@ -144,7 +149,7 @@ _document = _mapping(
         ),
         "labels": _mapping(
             {
-                "unknown": _label,
+                "unknown": _string,  # its one allowed value is _refuse_unsafe's check
                 "public_requires_proof": _boolean,
                 "rules": _list_of(_mapping({"id": _string, "match": _match, "label": _label})),
             }
@@ -163,6 +168,7 @@ _document = _mapping(
                 },
             )
         ),
+        # The one allowed value of sandbox is _refuse_unsafe's check too.
         "harness": _mapping(
             {"claude_code": _mapping({"tested_version": _string, "sandbox": _string})}
         ),
@@ -179,10 +185,61 @@ _document = _mapping(
 )
 
 
+def _refuse_unsafe(doc: dict) -> None:
+    """Refuse a value that would weaken a rule of SPEC.md."""
+    # Lowering a label needs a signature, so config can't do it for every unmatched source.
+    if doc["labels"]["unknown"] != TaskLabel.PRIVATE:
+        raise _refuse("labels.unknown", f"must be {TaskLabel.PRIVATE}")
+    # A typo, or "off", must not turn into a run without its sandbox.
+    if doc["harness"]["claude_code"]["sandbox"] != "auto":
+        raise _refuse("harness.claude_code.sandbox", "must be auto")
+
+
+def _refuse_repeated_ids(items: list[dict], path: str) -> None:
+    first: dict[str, int] = {}
+    for index, item in enumerate(items):
+        earlier = first.setdefault(item["id"], index)
+        if earlier != index:
+            raise _refuse(
+                f"{path}[{index}].id",
+                f"must be unique: {path}[{earlier}] is also '{_one_line(item['id'])}'",
+            )
+
+
+def _refuse_contradictions(doc: dict) -> None:
+    """Refuse values that are each fine alone but not together."""
+    scheduler, retention = doc["scheduler"], doc["retention"]
+    # Otherwise a healthy worker loses its lease between two heartbeats.
+    heartbeat, ttl = scheduler["lease_heartbeat_minutes"], scheduler["lease_ttl_minutes"]
+    if heartbeat >= ttl:
+        raise _refuse(
+            "scheduler.lease_heartbeat_minutes",
+            f"must be less than scheduler.lease_ttl_minutes: {heartbeat} is not less than {ttl}",
+        )
+    # Otherwise a retry has no delay to use. Spare delays do no harm.
+    delays, retries = len(scheduler["backoff_minutes"]), scheduler["retries"]
+    if delays < retries:
+        raise _refuse(
+            "scheduler.backoff_minutes",
+            f"must have a delay for each of scheduler.retries: {delays} is fewer than {retries}",
+        )
+    cache, total = retention["cache_cap_gb"], retention["total_cap_gb"]
+    if cache > total:
+        raise _refuse(
+            "retention.cache_cap_gb",
+            f"must not be more than retention.total_cap_gb: {cache} is more than {total}",
+        )
+    _refuse_repeated_ids(doc["labels"]["rules"], "labels.rules")
+    _refuse_repeated_ids(doc["endpoints"], "endpoints")
+
+
 def validate(doc: dict) -> None:
     """Check a complete, merged config document, without changing it.
 
     Raises ``ConfigError``, naming the dotted path, for the first unknown key, missing key, or
-    wrong type or value.
+    wrong type or value. Only a document of the right shape is then checked for values that are
+    unsafe or contradict each other.
     """
     _document(doc, "")
+    _refuse_unsafe(doc)
+    _refuse_contradictions(doc)
