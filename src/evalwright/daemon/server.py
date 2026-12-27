@@ -9,6 +9,7 @@ import errno
 import json
 import os
 import selectors
+import signal
 import socket
 import sys
 import threading
@@ -25,6 +26,7 @@ from evalwright.store.base import Store
 from evalwright.store.repo import append_audit, transaction
 
 MAX_CONNECTIONS = 16
+STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
 
 # What accept() fails with while the process or the system is out of file descriptors or memory.
 _SHORTAGES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
@@ -74,15 +76,27 @@ class Daemon:
         self._wake_receiver, self._wake_sender = socket.socketpair()
         self._wake_sender.setblocking(False)
 
-    def serve_forever(self) -> None:
+    def serve_forever(
+        self,
+        *,
+        on_ready: Callable[[], object] | None = None,
+        signals: socket.socket | None = None,
+    ) -> None:
         """Bind the socket and serve until ``shutdown``, then remove the socket file.
+
+        ``on_ready`` is called once, in this thread, as soon as clients can connect.
+
+        ``signals`` is the other end of the socket given to ``signal.set_wakeup_fd``. A signal
+        in ``STOP_SIGNALS`` that arrives on it ends the loop too, and any other is ignored.
 
         Raises ``DaemonStartError``, or its subclass ``DaemonRunningError``, if it can't start.
         """
         path = self._config.socket_path()
         with self._wake_receiver, self._wake_sender, bind_listener(path) as listener:
             try:
-                self._accept_until_shutdown(listener)
+                if on_ready is not None:
+                    on_ready()
+                self._accept_until_shutdown(listener, signals)
             finally:
                 self._end_connections()
                 # Before the listener closes: after that, the file could be another daemon's.
@@ -97,18 +111,27 @@ class Daemon:
         with contextlib.suppress(OSError):  # already shut down
             self._wake_sender.send(b"x")
 
-    def _accept_until_shutdown(self, listener: socket.socket) -> None:
+    def _accept_until_shutdown(
+        self, listener: socket.socket, signals: socket.socket | None
+    ) -> None:
         listener.setblocking(False)  # a client may be gone between select and accept
         # Both are opened now: during a shortage there may be no file descriptor for a new one.
         with selectors.DefaultSelector() as selector, selectors.DefaultSelector() as wake_only:
             selector.register(listener, selectors.EVENT_READ)
             selector.register(self._wake_receiver, selectors.EVENT_READ)
             wake_only.register(self._wake_receiver, selectors.EVENT_READ)
+            if signals is not None:
+                selector.register(signals, selectors.EVENT_READ)
+                wake_only.register(signals, selectors.EVENT_READ)
             while True:
                 ready = [key.fileobj for key, _ in selector.select()]
                 if self._wake_receiver in ready:
                     return
-                self._accept(listener)
+                # Each byte is the number of one signal.
+                if signals in ready and not STOP_SIGNALS.isdisjoint(signals.recv(4096)):
+                    return
+                if listener in ready:
+                    self._accept(listener)
                 if self._in_shortage:
                     # The waiting client keeps the listener readable, so don't select on it.
                     wake_only.select(RETRY_SECONDS)
