@@ -17,6 +17,9 @@ pull request, never a side effect of a feature: if a task seems to need one, sto
 - Inject time and randomness (clock and rng parameters). No time.sleep in tests.
 - A test that binds a Unix socket uses the `short_tmp` fixture, never `tmp_path`: macOS caps
   socket paths at 104 bytes and its `tmp_path` is longer.
+- Made-up keys, tokens and UUIDs are built in code, like `str(uuid.UUID(int=1))` or `"ab" * 32`,
+  never written as a random-looking literal: CI scans every commit for secrets, and a later
+  commit can't take a finding back.
 - Recorded runs are sanitized before they're committed: no home paths, usernames, session IDs
   or tool and MCP server lists.
 
