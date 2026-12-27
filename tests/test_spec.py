@@ -79,14 +79,24 @@ def test_every_foreign_key_names_a_real_table_and_column():
     info = {t: db.execute(f"PRAGMA table_info({t})").fetchall() for t in tables}
     columns = {t: {row[1] for row in rows} for t, rows in info.items()}
     primary = {t: [row[1] for row in rows if row[5]] for t, rows in info.items()}
+    unique = {
+        t: [
+            [row[2] for row in db.execute(f"PRAGMA index_info({index[1]})")]
+            for index in db.execute(f"PRAGMA index_list({t})")
+            if index[2] and not index[4]
+        ]
+        for t in tables
+    }
     for table in tables:
         for fk in db.execute(f"PRAGMA foreign_key_list({table})"):
             target, source_col, target_col = fk[2], fk[3], fk[4]
             assert target in columns, f"{table}.{source_col} -> missing table {target}"
             assert source_col in columns[table], f"{table}: no column {source_col}"
-            # A bare REFERENCES points at the target's primary key.
+            # A bare REFERENCES points at the target's primary key; a named column must be the
+            # primary key or unique, or SQLite fails every insert with "foreign key mismatch".
             wanted = [target_col] if target_col else primary[target]
             assert wanted and set(wanted) <= columns[target], f"{table} -> {target}.{target_col}"
+            assert wanted == primary[target] or wanted in unique[target], f"{table} -> {target}"
 
 
 def test_audit_is_append_only():
@@ -119,8 +129,8 @@ def test_terminal_reasons_match_the_finish_outcomes():
 
 
 def test_terminal_reasons_map_to_attempt_states():
-    finish = _sections(SPEC.read_text())["Leases, retries and caps"]
-    rows = re.findall(r"^\| `(\w+)` \| `(\w+)` \|$", finish, re.M)
+    leases = _sections(SPEC.read_text())["Leases, retries and caps"]
+    rows = re.findall(r"^\| `(\w+)` \| `(\w+)` \|$", leases, re.M)
     assert [reason for reason, _ in rows] == _check_values("terminal_reason", "attempts")
     states = set(_check_values("state", "attempts"))
     assert {state for _, state in rows} <= states

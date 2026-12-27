@@ -294,15 +294,20 @@ they never open a user gate.
   [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, transient provider
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
   spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
+- **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
+  process's start time) and the harness process group (`harness_pgid`, which the runner sends
+  in its first `worker.heartbeat` after starting the harness). The runner is "alive" only if a
+  process with that PID exists and has that start time, so a reused PID never counts. The
+  harness group is "gone" when `os.killpg(pgid, 0)` fails with `ESRCH`.
 - **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired,
   in one transaction (check and update), so a second daemon start can't end it twice. It
-  revokes the token and sets the terminal reason:
-  - `worker_lost` when the lease's `holder_pid` is gone: the lease row is deleted and the retry
-    rule applies.
-  - `lease_lost` when `holder_pid` is still alive: the daemon sends it SIGTERM (the runner then
-    kills its harness group and exits) and the lease row **stays** until `holder_pid` has
-    exited. Only then is the row deleted and the retry rule applied, on a later tick.
-  - A task already `cancelled` stays `cancelled` either way; nothing is retried.
+  revokes the token and sets the terminal reason: `lease_lost` if the runner is alive,
+  `worker_lost` if not. Then it stops what's left: SIGTERM to a live runner and to the harness
+  group, and after 30 s SIGKILL to both. The lease row **stays** until the runner is not alive
+  and the harness group is gone; only then is it deleted and the retry rule applied, on a later
+  tick. If they still exist 60 s after SIGKILL, the task ends `failed` with `fail_code`
+  `LEASE_LOST`, no retry, and doctor reports the stuck process.
+  A task already `cancelled` stays `cancelled` either way; nothing is retried.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
   `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
   harness can start on the task folder, while the old row exists.
@@ -610,10 +615,13 @@ transitions:
 |---|---|
 | `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
-| `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on |
+| `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
 
-A refusal stores nothing, so no approval row and no nonce are kept for it. Stored decisions are
-re-verified on read; a row that fails is `TAMPERED`.
+A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows
+are re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision that fails
+reopens its gate ([Task lifecycle](#task-lifecycle)). A `label_change` or `label_at_add` that
+fails is void: the task's label goes back to the highest label it had before that lowering
+(audited), status shows `TAMPERED`, and dispatch uses the restored label.
 
 ## Evals and the mvp-v1 suite
 
@@ -881,7 +889,9 @@ CREATE TABLE leases (
   attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
   task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(id),
   source_key TEXT,
-  holder_pid INTEGER NOT NULL,
+  holder_pid INTEGER NOT NULL,                 -- the runner
+  holder_started_at INTEGER NOT NULL,          -- its process start time: a reused PID won't match
+  harness_pgid INTEGER,                        -- the harness process group, from the first heartbeat
   expires_at INTEGER NOT NULL,
   heartbeat_at INTEGER NOT NULL
 ) STRICT;
