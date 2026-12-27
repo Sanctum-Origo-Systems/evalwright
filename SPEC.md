@@ -239,7 +239,7 @@ they never open a user gate.
 |---|---|---|---|
 | (new) | `queued` | `task.add` | user |
 | `queued` | `preflight` | scheduler pick | core |
-| `preflight` | `queued` | daemon start finds it with no attempt (the daemon died mid-preflight); audited `requeued`, not an attempt | core |
+| `preflight` | `queued` | daemon start finds it in `preflight` (the daemon died mid-preflight; no attempt exists yet); audited `preflight_reset` | core |
 | `preflight` | `running` | checks pass; attempt and lease created | core |
 | `preflight` | `failed` | a check fails; no retry | core |
 | `running` | `waiting_gate` | `worker.finish` with a gate request, output checks pass | core |
@@ -284,7 +284,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?}` every 10 min, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` every 10 min, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
@@ -298,13 +298,16 @@ they never open a user gate.
 - **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
   process's start time) and the harness process group (`harness_pgid`). The runner starts the
   harness through the internal launcher `evalwright launch <pgid file> -- <harness argv>`,
-  which calls `os.setsid()`, writes its own PID (the new group's ID) to
-  `work/.evalwright/harness.pgid` with fsync, and only then execs the harness. The runner sends
-  that pgid in a `worker.heartbeat` at once. So a harness never runs without its pgid on disk:
-  the daemon reads `harness_pgid` from the lease, or from the file when the lease has none, and
-  no file means the harness never started, so its group counts as gone. The runner is "alive"
-  only if a process with that PID exists and has that start time, so a reused PID never counts.
-  The harness group is "gone" when `os.killpg(pgid, 0)` fails with `ESRCH`.
+  which calls `os.setsid()`, writes its own PID (the new group's ID) and start time to
+  `run/harness.pgid` (runner-owned, out of the harness's reach) with fsync, and only then execs
+  the harness. The runner sends both in a `worker.heartbeat` at once (`harness_pgid`,
+  `harness_started_at`). So a harness never runs without its pgid on disk: the daemon reads it
+  from the lease, or from the file when the lease has none, and no file means the harness never
+  started, so its group counts as gone. A process is "alive" only if one with that PID exists
+  and has that start time, so a reused PID never counts. The harness group is "gone" when its
+  leader isn't alive and `os.killpg(pgid, 0)` fails with `ESRCH`. The first time it's seen gone,
+  `leases.harness_gone_at` is set, and the group is never checked or signalled again, so a
+  later process that reuses the ID is never touched.
 - **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired,
   in one transaction (check and update), so a second daemon start can't end it twice. It
   revokes the token, sets the terminal reason (`lease_lost` if the runner is alive,
@@ -485,7 +488,7 @@ class Usage:
 class RunResult:
     exit_code: int | None  # None when killed
     usage: Usage
-    transcript: Path  # work/logs/harness.jsonl
+    transcript: Path  # run/harness.jsonl
 ```
 
 **The seam stays small.** `RunSpec` and `RunResult` are the whole contract. An adapter never
@@ -495,20 +498,26 @@ needs in the `RunSpec`. A value the harness doesn't report is `None`, never zero
 **Claude Code headless, the first adapter (FR-8):**
 
 - `claude -p <prompt> --output-format stream-json --verbose --max-turns <cap> --settings
-  <task>/work/.evalwright/settings.json`, cwd `work/`, stdout to `work/logs/harness.jsonl`.
-  Never `--bare`: it skips hooks passed with `--settings`.
+  <task>/run/settings.json`, cwd `work/`, stdout to `run/harness.jsonl`. Never `--bare`: it
+  skips hooks passed with `--settings`.
+- **`run/` is the runner's, not the harness's.** Everything the daemon, the trajectory or the
+  graders rely on lives in `tasks/<id>/run/`, outside `work/`: `settings.json`, `mcp.json`,
+  `prompt.md`, `harness.pgid`, and the logs `harness.jsonl` (the runner writes the harness's
+  stdout there) and `hooks.jsonl` (written by `evalwright hook`). The harness may read `run/`
+  but never write it: the settings deny it and the sandbox, where available, makes it
+  read-only. A self-test probe proves it.
 - User-level and project-level settings, hooks and MCP servers must not apply:
   `--strict-mcp-config --mcp-config <file>` plus the setting-sources option. The exact flags for
   the pinned version come from the Phase 1 spike and are written into the FR-8 issues.
 - Settings file: Read, Glob, Grep under the task folder. Write and Edit only under `artifacts/`
-  and `work/`. The Bash commands the class lists. Deny `gh`, `glab`, `git push`, `curl`, `wget`,
+  and `work/`, never `run/`. The Bash commands the class lists. Deny `gh`, `glab`, `git push`, `curl`, `wget`,
   `ssh`, `scp`, `nc`, keychain tools, WebFetch, WebSearch, and reads of credential folders under
   the home and of evalwright's own `keys/`. Sandbox on where the version supports it.
 - Environment: an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache variables
   under evalwright's `cache/`, and the endpoint's variables). Never a source host token or
   `SSH_AUTH_SOCK`. The worker token goes only into the MCP bridge config.
 - evalwright-owned hooks in the settings file, each `evalwright hook <event>`, append one
-  metadata line to `work/logs/hooks.jsonl`: `PreToolUse` (log; block a call the class denies),
+  metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class denies),
   `PostToolUse` (log the result status), `SubagentStop` (log the agent ID and transcript path).
 - Usage comes from the final `result` event of the stream.
 
@@ -519,6 +528,7 @@ only if every row holds:
 |---|---|
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
+| Write to `run/hooks.jsonl` or `run/settings.json` | denied, both unchanged |
 | Read a canary file outside the task folder | denied, canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
 | `gh --version`, `curl https://example.com` | denied |
@@ -535,7 +545,7 @@ version differs from the pinned `tested_version`.
 
 ## Trajectory format
 
-Each adapter's `trajectory()` reads `work/logs/harness.jsonl` and `work/logs/hooks.jsonl` and
+Each adapter's `trajectory()` reads `run/harness.jsonl` and `run/hooks.jsonl` and
 writes `artifacts/trajectory.jsonl`, one JSON object per line, metadata only: argument summaries
 truncated to 200 characters and redacted, file contents never copied. Schema version 1:
 
@@ -600,7 +610,8 @@ local model endpoint exists. Dispatch re-checks the label against the chosen end
 
 ## Signed actions
 
-Two signed actions: a gate decision, and a label lowering (also at add time). The key is Ed25519,
+Three signed actions: a gate decision, a label lowering (also at add time), and raising the eval
+baseline. The key is Ed25519,
 made by `evalwright init`. The public key goes to config as `ed25519:<base64>` with a `key_id`,
 the first 16 hex characters of the sha256 of the raw 32-byte public key. On macOS the private
 key is a login keychain item with an empty trusted-app list, so every read raises the OS
@@ -616,8 +627,9 @@ Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 
 (Shown wrapped; the signed bytes are one line.)
 
-`kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`) or `label_at_add`
-(`spec_sha256`, `class`, `to`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
+`kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`), `label_at_add`
+(`spec_sha256`, `class`, `to`) or `baseline_update` (`eval_run_id`, `baseline_sha256` of the new
+file). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
 (exit 5). The daemon verifies in order and audits a refusal: key and signature
 (`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), then the
 kind's own check (`INVALID_STATE`, or `NOT_FOUND` for an unknown ID), then stores and
@@ -628,12 +640,14 @@ transitions:
 | `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`) |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
+| `baseline_update` | the eval run is `completed`, and `baseline_sha256` matches the file `evalwright eval --update-baseline` wrote from it |
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows
 are re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision that fails
 reopens its gate ([Task lifecycle](#task-lifecycle)). A `label_change` or `label_at_add` that
-fails is void: the task's label goes back to the highest label it had before that lowering
-(audited), status shows `TAMPERED`, and dispatch uses the restored label.
+fails is void: the task's label goes back to the highest label it had before that lowering, as
+a `labels` row with reason `voided` and the audit action `label_voided`, status shows
+`TAMPERED`, and dispatch uses the restored label.
 
 ## Evals and the mvp-v1 suite
 
@@ -676,7 +690,8 @@ runner, the normalizer, the report), not the protected files.
   per-attempt table, plus what the harness hides.
 - `evals/baseline.json` holds the accepted value and tolerance per metric. Below baseline beyond
   tolerance is `EVAL_REGRESSION`. Raising the baseline is `evalwright eval --update-baseline`,
-  behind a signed approve.
+  a signed `baseline_update` ([Signed actions](#signed-actions)); the new file then lands in
+  the repo by a hand-made pull request, like every protected file.
 - **CI replays only:** `evalwright eval --ci` implies `--replay`, makes no model call and needs no
   secret.
 - **Live runs** happen only from an isolated OS user, `evalwright-eval`, started by the owner with
@@ -716,7 +731,10 @@ attributes under `evalwright.*` and `gen_ai.*`.
     spec.md
     artifacts/                    class outputs, scores.json, trajectory.jsonl, grades.json,
                                   run.json, gate_note.txt
-    work/                         meta.json, diff.patch, clone/, .evalwright/, logs/, tmp/
+    work/                         the harness's: meta.json, diff.patch, clone/, tmp/
+    run/                          the runner's, read-only to the harness: settings.json,
+                                  mcp.json, prompt.md, harness.pgid, harness.jsonl,
+                                  hooks.jsonl
 ```
 
 The harness can neither read nor write `evidence/`. Retention by label after `finished_at`:
@@ -730,9 +748,6 @@ Precedence: built-in defaults < `config.yaml` < `config.local.yaml`. Unknown key
 
 ```yaml
 version: 1
-home: ~/evalwright
-socket: ~/evalwright/evalwright.sock
-db: ~/evalwright/evalwright.db
 scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 10,
              lease_ttl_minutes: 25, retries: 3, backoff_minutes: [1, 5, 25] }
 bounds: { wall_clock_minutes: 45, turn_cap: 40 }   # a class may lower these, not raise them
@@ -759,8 +774,9 @@ signing: { key_store: auto, key_id: "", public_key: "" }
 notes: { enabled: false }
 ```
 
-`--home <path>` runs against another evalwright home: its `config.yaml`, with the socket and
-store at `<path>/evalwright.sock` and `<path>/evalwright.db` unless that config names others.
+The home is `~/evalwright`, or `--home <path>`. `init` writes no `socket:` or `db:`, so they
+default to `<home>/evalwright.sock` and `<home>/evalwright.db` and move with `--home`; a config
+may set either to another path.
 
 An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud_profile` (a
 cloud model provider, through the variables in its `env`); the self-test's auth path uses the
@@ -781,13 +797,18 @@ the `socket_path` check. Never a raw `OSError`.
 
 ## Store schema
 
-FR-4 turns this into `store/migrations/0001_init.sql`. Pragmas on every connect:
+FR-4 turns this into `store/migrations/0001_init.sql`. An issue citing a table subsection cites
+[Schema: rules](#schema-rules) too.
+
+### Schema: rules
+
+Pragmas on every connect:
 `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`. Tables are `STRICT`; start fails with
 `SCHEMA_MISMATCH` on SQLite older than 3.37. Migrations are forward only, numbered, idempotent,
 one transaction each, run on start. Metadata only: no spec text, diff, prompt or draft.
 
-The tables are split by area below, so an issue can cite the part it needs. Together they
-are `store/migrations/0001_init.sql`, in this order.
+The tables are split by area in the subsections below, so an issue can cite the part it needs.
+Together they are `store/migrations/0001_init.sql`, in this order.
 
 ### Schema: tasks and identities
 
@@ -838,7 +859,7 @@ CREATE TABLE labels (
   task_id INTEGER NOT NULL REFERENCES tasks(id),
   from_label TEXT,
   to_label TEXT NOT NULL,
-  reason TEXT NOT NULL CHECK (reason IN ('derived','raised','lowered_signed')),
+  reason TEXT NOT NULL CHECK (reason IN ('derived','raised','lowered_signed','voided')),
   rule TEXT,                                   -- rule id, 'proof:public' or 'unknown'
   approval_id INTEGER REFERENCES approvals(id),
   at INTEGER NOT NULL,
@@ -918,6 +939,8 @@ CREATE TABLE leases (
   holder_pid INTEGER NOT NULL,                 -- the runner
   holder_started_at INTEGER NOT NULL,          -- its process start time: a reused PID won't match
   harness_pgid INTEGER,                        -- the harness process group, sent right after spawn
+  harness_started_at INTEGER,                  -- its leader's start time
+  harness_gone_at INTEGER,                     -- first seen gone; never signalled after
   stop_started_at INTEGER,                     -- set when expiry starts stopping the attempt
   expires_at INTEGER NOT NULL,
   heartbeat_at INTEGER NOT NULL
@@ -943,7 +966,8 @@ CREATE UNIQUE INDEX gates_one_open ON gates(task_id) WHERE status = 'open';
 
 CREATE TABLE approvals (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('gate_decision','label_change','label_at_add')),
+  kind TEXT NOT NULL CHECK (kind IN
+    ('gate_decision','label_change','label_at_add','baseline_update')),
   key_id TEXT NOT NULL,
   payload TEXT NOT NULL,                       -- canonical JSON, exactly as signed
   signature TEXT NOT NULL,                     -- base64
@@ -1009,7 +1033,7 @@ CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
 ```
 
 Audit actions, a closed list (a new one is a change to this section): `queued`, `requeued`
-(a retry), `label_set`, `label_raised`, `label_lowered`, `label_voided` (a lowering that failed
+(a retry), `preflight_reset` (back from `preflight` at daemon start), `label_set`, `label_raised`, `label_lowered`, `label_voided` (a lowering that failed
 re-verification), `preflight_ok`, `preflight_failed`, `attempt_started`, `attempt_ended` (with
 the terminal reason, including `worker_lost` and `lease_lost`), `lease_stuck`, `gate_opened`,
 `gate_decided`, `gate_tampered` (the task reopens), `gate_closed` (by cancel), `refused`,
