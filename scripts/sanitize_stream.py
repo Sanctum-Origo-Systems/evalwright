@@ -3,9 +3,12 @@
 
 A recorded `claude -p --output-format stream-json --verbose` stream carries details of the
 machine it ran on that gitleaks doesn't catch: the working directory and home paths, the user
-name, session and message IDs, and the lists of tools, MCP servers, slash commands, agents and
-plugins installed there. This script rewrites a recording so none of that is left, keeps every
-event and its order, and refuses to write output that still holds any of it.
+name, session and message IDs, the lists of tools, MCP servers, slash commands, agents and
+plugins installed there, and account details: when the login's credential expires and the
+account's usage and overage state in rate-limit events. This script rewrites a recording so
+none of that is left, keeps every event and its order, and refuses to write output that still
+holds any of it. A thinking block's signature becomes a fixed placeholder, so secret scanners
+don't mistake it for a key.
 
     python3 scripts/sanitize_stream.py RECORDING OUT --home /home/someone --user someone
 
@@ -57,6 +60,14 @@ BUILTIN_TOOLS = frozenset(
 OWN_MCP_SERVER = "evalwright"
 # Init-event lists that describe the machine's setup. Emptied completely.
 SETUP_LISTS = ("slash_commands", "agents", "skills", "plugins")
+# Account details the stream carries: dropped wherever they appear.
+ACCOUNT_KEYS = frozenset({"credential_expires_at"})
+# A rate-limit event describes the account's usage and billing state; only its status stays.
+RATE_LIMIT_KEPT = frozenset({"status"})
+# A thinking block's signature: an opaque, high-entropy blob that secret scanners can mistake
+# for a key. It carries nothing the trajectory reads, so it becomes a fixed placeholder.
+SIGNATURE_KEY = "signature"
+FAKE_SIGNATURE = "example-signature"
 # Keys whose values identify a session, request or message. Mapped to stable fakes.
 ID_KEYS = frozenset({"session_id", "uuid", "parent_uuid", "request_id"})
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
@@ -190,6 +201,8 @@ class Sanitizer:
         if isinstance(value, str):
             if key in ID_KEYS:
                 return self.fake_id(value.lower())
+            if key == SIGNATURE_KEY and value:
+                return FAKE_SIGNATURE
             return self.text(value)
         if isinstance(value, list):
             return [self.value(item) for item in value]
@@ -198,6 +211,8 @@ class Sanitizer:
         return value
 
     def event(self, event: object) -> object:
+        if isinstance(event, dict):
+            event = self.drop_account_details(event)
         if isinstance(event, dict) and event.get("type") == "system":
             event = dict(event)
             if isinstance(event.get("tools"), list):
@@ -217,6 +232,17 @@ class Sanitizer:
                     self.dropped += len(event[name])
                     event[name] = []
         return self.value(event)
+
+    def drop_account_details(self, event: dict) -> dict:
+        """Remove what describes the account rather than the run: credential expiry, and a
+        rate-limit event's usage, windows and overage state (only its status stays)."""
+        event = {k: v for k, v in event.items() if k not in ACCOUNT_KEYS}
+        info = event.get("rate_limit_info")
+        if isinstance(info, dict):
+            kept = {k: v for k, v in info.items() if k in RATE_LIMIT_KEPT}
+            self.dropped += len(info) - len(kept)
+            event["rate_limit_info"] = kept
+        return event
 
 
 def sanitize_lines(lines: list[str], home: str, user: str) -> tuple[list[str], Sanitizer]:
@@ -280,6 +306,12 @@ def leftovers(lines: list[str], home: str, user: str) -> Iterator[str]:
             event = json.loads(line) if line else None
         except json.JSONDecodeError:
             continue
+        if isinstance(event, dict):
+            if any(key in event for key in ACCOUNT_KEYS):
+                yield f"line {n}: account detail"
+            info = event.get("rate_limit_info")
+            if isinstance(info, dict) and set(info) - RATE_LIMIT_KEPT:
+                yield f"line {n}: account usage"
         for block in _tool_uses(event):
             agent = (block.get("input") or {}).get("subagent_type")
             if isinstance(agent, str) and agent not in BUILTIN_AGENTS:
