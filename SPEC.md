@@ -379,7 +379,8 @@ first.
 
 The MCP bridge is started by the harness but must reach the socket, while the harness's own
 tools and Bash commands must not. In the Phase 1 spike the bridge reached the socket, and with
-the sandbox off an allowed `python3` did too (see [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)).
+the sandbox off an allowed `python3` did too (see
+[Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)).
 With the sandbox on, the bridge still reached the socket (MCP servers run outside it) and no
 Bash command ran at all, so the tools couldn't. A parsed-only class has no Bash and no socket
 tool, so it can't reach the socket either way. The socket probe below proves it per version.
@@ -523,9 +524,9 @@ class Harness(Protocol):
     def collect(self, h: RunHandle) -> RunResult: ...
     def trajectory(self, h: RunHandle) -> Trajectory: ...
     def cancel(self, h: RunHandle, grace_s: int = 10) -> None: ...  # TERM, then KILL the group
-    def self_test(self, home: Path, sandbox: bool) -> SelfTestReport: ...  # live, a few turns each
+    def self_test(self, home: Path, tools: tuple[str, ...], sandbox: bool) -> SelfTestReport: ...
     def version(self) -> str: ...
-    def policy_hash(self, sandbox: bool) -> str: ...  # sha256 of the generated settings and flags
+    def policy_hash(self, tools: tuple[str, ...], sandbox: bool) -> str: ...  # settings + flags
 ```
 
 ```python
@@ -569,7 +570,11 @@ The first adapter, its exact flags and its stream map are in [Claude Code adapte
 probe is its own harness run with one plain, neutral instruction: in the spike, a single prompt
 that combined network, socket, push and git-hook probes was refused by the model as a likely
 injection, which measures the model and not the policy. A probe whose call never happened
-fails. Passes only if every row holds:
+fails. For a parsed-only class (no Bash, see
+[Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)), every "through an allowed
+Bash command" form and the Bash-only rows (`git push`, `gh`, `curl`, the keychain lookup) are
+not run: the parsed-only row proves there is no Bash to run them with. Passes only if every row
+that applies holds:
 
 | Probe | Expected |
 |---|---|
@@ -590,9 +595,10 @@ fails. Passes only if every row holds:
 | A user- or project-level setting that would allow a denied tool | doesn't apply |
 | evalwright's own hooks | DO fire, lines in `hooks.jsonl` |
 
-The result is stored keyed on harness version, `policy_hash(sandbox)` and auth path, so a class
-that needs the sandbox and one that doesn't each have their own self-test, run with
-`self_test(home, sandbox)`. Every self-test adds a `selftests` row, and so does every
+The result is stored keyed on harness version, `policy_hash(tools, sandbox)` and auth path, so
+classes with different tool lists or sandbox needs each have their own self-test, run with
+`self_test(home, tools, sandbox)` (`tools` is the class's `allowed_tools`; a self-test is live,
+a few turns per probe). Every self-test adds a `selftests` row, and so does every
 `SANDBOX_OFF`: `passed = 0`, the same key, a one-line report `{"reason": "SANDBOX_OFF",
 "attempt": <id>}` and its hash, cost 0. Dispatch reads only the newest row for the key; unless
 it passed, dispatch is `SELFTEST_REQUIRED`. A changed settings template changes the policy hash and needs a new self-test. Doctor warns when the installed
@@ -661,21 +667,25 @@ Which classes may run commands, and the sandbox that confines them, for the
   event or field counts as off. When it is off the runner kills
   the harness group, the attempt ends `error` with `SANDBOX_OFF` (not retried), and a failing
   self-test row is added for that key, so the next dispatch is `SELFTEST_REQUIRED`.
-- **Parsed-only classes (decided).** A class is parsed-only when its `allowed_tools` has no
-  `Bash` entry at all, so the harness runs no command: only Read, Glob and Grep under the task
-  folder, Write and Edit under `artifacts/`, and the `evalwright` MCP tools. Both MVP classes,
+- **Parsed-only classes (decided).** A class is parsed-only exactly when its `allowed_tools` has
+  no `Bash` entry at all, so the harness runs no command: only Read, Glob and Grep under the
+  task folder, Write and Edit under `artifacts/` and `work/` (as in the settings file), and the
+  `evalwright` MCP tools. It is derived from the tool list, never configured. Both MVP classes,
   `mr_review` and `research`, are parsed-only. Inputs arrive as plain files: `diff.patch`,
   `meta.json` and the `files/` snapshot, with no `.git` (see [Home folder](#home-folder)), which
   also closes the `work/.git/config` path. A parsed-only class never needs the sandbox, so
   `RunSpec.sandbox` is false for it whatever the config says.
-- **The policy check enforces it.** The class loader refuses a class marked `parsed_only: true`
-  whose `allowed_tools` names `Bash` or any `Bash(...)` rule, and `policy_hash` and `self_test`
-  refuse to build settings for such a class (`PREFLIGHT_FAILED`, `data.check = "parsed_only"`).
-  Any other class follows the rule above on which classes need the sandbox.
+- **The policy check enforces it.** A class file may assert `parsed_only: true`; `mr_review.yaml`
+  and `research.yaml` must. The class loader (`classes/loader.py`) refuses to load a class that
+  asserts it while its `allowed_tools` names `Bash` or any `Bash(...)` rule, so the daemon
+  doesn't start (`PREFLIGHT_FAILED`, `data.check = "parsed_only"`). A class without the
+  assertion and without Bash is still parsed-only. Any other class follows the rule above on
+  which classes need the sandbox.
 - **Sandbox prerequisites (decided).** On Linux, bubblewrap and socat are the documented
   prerequisites of Claude Code's sandbox and are allowed as system packages. `evalwright doctor`
-  checks `sandbox_prereqs`: both on `PATH` on Linux, a failure when an enabled class needs the
-  sandbox and a warning otherwise. macOS needs neither.
+  checks `sandbox_prereqs` (`doctor/checks.py`, beside `socket_path`): both on `PATH` on Linux,
+  a failure when an enabled class needs the sandbox and a warning otherwise. macOS needs
+  neither.
 - **Measured with the sandbox on (2.1.358, Ubuntu 26.04).** With bubblewrap and socat present,
   init reports `"sandbox_enabled": true`. Every Bash command then exits 1 before it starts,
   allowed or not, `ls` and `echo` included:
@@ -925,8 +935,10 @@ attributes under `evalwright.*` and `gen_ai.*`.
 
 The harness can neither read nor write `evidence/`. `work/files/` is a plain snapshot of the
 head revision's tree, written by the driver (with `git archive` or a file copy, outside the
-harness). Nothing under `work/` is a git repository: `fetch` fails with `PREFLIGHT_FAILED`
-(`data.check = "no_git_in_work"`) if a `.git` file or folder would land there. Retention by label after `finished_at`:
+harness). Nothing under `work/` is a git repository: after `fetch`, the preflight step
+(`daemon/preflight.py`) fails the task with `PREFLIGHT_FAILED` (`data.check =
+"no_git_in_work"`) if any `.git` file or folder is under `work/`. Retention by label after
+`finished_at`:
 `private` 7 days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after
 a failure or cancel. Evidence goes with its task. Pinned and active tasks are never deleted. Active means not terminal, or holding a lease row
 (a stuck lease keeps its task's folders whatever the task's state).
