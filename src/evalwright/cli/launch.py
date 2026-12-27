@@ -27,6 +27,8 @@ def launch(pgid_file: Path, argv: Sequence[str]) -> int:
         os.execvp(argv[0], argv)
     except OSError as error:
         return _fail(f"cannot run {argv[0]!r}: {error.strerror}")
+    except ValueError as error:  # an argument no program can be given, such as one with a NUL byte
+        return _fail(f"cannot run {argv[0]!r}: {error}")
 
 
 def process_start_time(pid: int) -> int:

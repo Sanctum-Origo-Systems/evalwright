@@ -2,15 +2,17 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from evalwright.cli import launch as launch_module
 from evalwright.cli.launch import launch, process_start_time
-from evalwright.cli.main import main
+from evalwright.cli.main import build_parser, main
 
 LAUNCH = [sys.executable, "-m", "evalwright.cli.main", "launch"]
 
@@ -171,6 +173,73 @@ def test_the_child_argv_may_start_with_a_flag_or_separator(tmp_path, calls, chil
     with pytest.raises(Exec):
         main(["--json", "launch", str(tmp_path / "harness.pgid"), "--", *child_argv])
     assert calls[-1] == ("execvp", child_argv[0], child_argv)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (["--home", "/x/h", "--debug"], []),
+        ([], ["--home", "/x/h", "--debug"]),
+        (["--home", "/x/h"], ["--debug"]),
+        (["--debug"], ["--home", "/x/h"]),
+    ],
+)
+def test_global_flags_before_the_separator_are_evalwrights(tmp_path, calls, before, after):
+    pgid_file = tmp_path / "harness.pgid"
+    child_argv = ["prog", "--home", "/child", "--debug", "--", "--home=/other"]
+    argv = [*before, "launch", *after, str(pgid_file), "--", *child_argv]
+    args = build_parser().parse_args(argv)
+    assert (args.home, args.debug, args.pgid_file) == (Path("/x/h"), True, pgid_file)
+    with pytest.raises(Exec):
+        main(argv)
+    assert calls[-1] == ("execvp", "prog", child_argv)
+
+
+def test_global_flags_after_the_separator_are_only_the_childs(tmp_path, monkeypatch, calls):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    child_argv = ["prog", "--home", "/child", "--debug"]
+    argv = ["launch", str(tmp_path / "harness.pgid"), "--", *child_argv]
+    args = build_parser().parse_args(argv)
+    assert (args.home, args.debug) == (tmp_path / "evalwright", False)
+    with pytest.raises(Exec):
+        main(argv)
+    assert calls[-1] == ("execvp", "prog", child_argv)
+
+
+def test_help_names_every_global_flag(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "200")  # so that no usage is wrapped
+
+    def usage_flags(command):
+        with pytest.raises(SystemExit) as exc:
+            main([command, "--help"])
+        assert exc.value.code == 0
+        return re.findall(r"\[.*?\]", capsys.readouterr().out.splitlines()[0])
+
+    # launch's usage is written by hand; argparse writes the one of version, which has no others.
+    flags = usage_flags("version")
+    assert {"[--json]", "[--debug]", "[--home <path>]"} <= set(flags)
+    assert usage_flags("launch") == flags
+
+
+@pytest.mark.parametrize("nul_in", ["program", "argument"])
+def test_a_nul_byte_fails_without_exec(tmp_path, nul_in):
+    # In its own process with the real exec, which would replace the test process if it worked.
+    code = """if True:
+        import sys
+        from pathlib import Path
+        from evalwright.cli.launch import launch
+        argv = [sys.executable, "-c", "print('executed')", "x"]
+        argv[{"program": 0, "argument": 3}[sys.argv[2]]] += "\\0"
+        sys.exit(launch(Path(sys.argv[1]), argv))
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "harness.pgid"), nul_in],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert_one_error_line(done.stderr)
 
 
 @pytest.mark.parametrize(
