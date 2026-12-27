@@ -14,8 +14,8 @@ test_timeout = 300
 spec_truncation = 10000
 # SPEC.md sections cited with `Spec:` lines. Shared budget across every reference.
 context_paths = ["SPEC.md"]
-context_truncation = 32000  # shared by an issue's Spec: sections; SPEC.md's store schema alone is ~12000
-diff_truncation = 128000  # the default 8000 shows the in-build review only part of a PR; SPEC.md's own PR is ~77000
+context_truncation = 16000
+diff_truncation = 128000  # big enough for the SPEC.md v1 PR (about 77,000 characters) to be reviewed whole
 
 pr_reviewer = "andywidjaja"
 
