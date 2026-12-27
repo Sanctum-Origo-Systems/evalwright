@@ -7,8 +7,9 @@ import pytest
 from evalwright.core.clock import FakeClock, SystemClock
 
 # Both have a fraction above one half, so rounding instead of truncating would show.
+# The monotonic value is about two weeks, long enough that a slightly wrong divisor shows too.
 WALL_NS = 1_800_000_000_900_000_000
-MONOTONIC_NS = 12_345_678_900
+MONOTONIC_NS = 1_234_567_890_900_000
 
 
 def _patch_wall(monkeypatch: pytest.MonkeyPatch, ns: int) -> None:
@@ -19,6 +20,10 @@ def _patch_wall(monkeypatch: pytest.MonkeyPatch, ns: int) -> None:
 def _patch_monotonic(monkeypatch: pytest.MonkeyPatch, ns: int) -> None:
     monkeypatch.setattr(time, "monotonic_ns", lambda: ns)
     monkeypatch.setattr(time, "monotonic", lambda: ns / 1e9)
+
+
+def test_a_fake_clock_starts_its_monotonic_reading_at_zero():
+    assert FakeClock(1000).monotonic_ms() == 0
 
 
 def test_a_fake_clock_stands_still_until_advanced():
@@ -59,7 +64,7 @@ def test_system_monotonic_ms_is_the_monotonic_clock_in_milliseconds(monkeypatch)
     _patch_monotonic(monkeypatch, MONOTONIC_NS)
     reading = SystemClock().monotonic_ms()
     assert type(reading) is int
-    assert reading == 12_345
+    assert reading == 1_234_567_890
 
 
 def test_a_wall_clock_change_leaves_system_monotonic_ms_unchanged(monkeypatch):

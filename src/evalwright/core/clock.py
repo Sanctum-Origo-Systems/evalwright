@@ -27,7 +27,7 @@ class SystemClock:
 
 
 class FakeClock:
-    """A clock for tests. It moves only when ``advance`` is called."""
+    """A clock for tests. ``monotonic_ms`` starts at 0. Only ``advance`` moves either reading."""
 
     def __init__(self, start: int) -> None:
         self._now = start
