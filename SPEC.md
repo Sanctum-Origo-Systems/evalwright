@@ -875,8 +875,8 @@ runner, the normalizer, the report), not the protected files.
   runs in the worker runner after the evidence is staged, never inside the harness, and reads
   only the runner-owned evidence, the runner's trajectory summary and the answer key: never
   `artifacts/` and never the harness's own final message or claims about its work. Each grader
-  is proven on a recorded known pass and a known fail before it's trusted. Results reach the database only through
-  `worker.finish`.
+  is proven on a recorded known pass and a known fail before it's trusted. Results reach the
+  database only through `worker.finish`.
 - `planted_found` matches a review comment on the planted file, within its line range, that
   names its keyword or severity. A flagged distractor counts as a false positive. The exact
   rules are in [Fixtures and graders](#fixtures-and-graders).
@@ -932,6 +932,8 @@ the shape every driver writes to `work/meta.json`:
 `manifest.json` is one file for the whole suite: `{"schema": "manifest.v1", "files": {path:
 sha256}}`, with paths relative to `evals/fixtures/`, `/` separators, every regular file of every
 fixture folder listed (`expected.json` included, `manifest.json` itself not), and nothing else.
+A fixture folder holds only regular files and folders: a symlink or any other entry fails
+`fixture_manifest` and is never followed.
 The driver checks only its own fixture's entries (paths under `<id>/`): a listed file missing
 or changed, or a file in the folder that isn't listed, fails that task with `PREFLIGHT_FAILED`
 (`data.check = "fixture_manifest"`). A test in CI checks the whole manifest against the folders.
@@ -946,13 +948,16 @@ or changed, or a file in the folder that isn't listed, fails that task with `PRE
    "comment": "The quick brown fox is not checked for None.", "evidence": "src/greet.py:10-14"}]}
 ```
 
-`comments` may be empty. `file` is relative to `work/files/` (no `..`, no leading `/`), `line`
+`source` is the task's source, the same string as in `meta.json`. `comments` may be empty.
+`file` is relative to `work/files/` (no `..`, no leading `/`), `line`
 is a line of the head revision, an integer of at least 1, `severity` is `blocker`, `major`,
 `minor` or `nit`, `comment` is a non-empty string and `evidence` a string, which may be empty. A
 nit is a comment with severity `nit`; every other comment is an issue comment.
 
-`expected.json`, the answer key, is `expected.v1`. Line ranges are inclusive, on the head
-revision:
+`expected.json`, the answer key, is `expected.v1`. Its `file` paths, like `meta.v1`'s
+`changed`, are relative to `files/`. Line ranges are inclusive, on the head revision. A planted
+`severity` is `blocker`, `major` or `minor`; `nits` and `distractors` items hold exactly `id`,
+`file` and `lines`:
 
 ```json
 {"schema": "expected.v1", "fixture": "mr-none-check",
@@ -962,7 +967,7 @@ revision:
  "distractors": [{"id": "...", "file": "...", "lines": [20, 24]}]}
 ```
 
-`nits` record the planted nit; no grader counts them toward `planted_found`.
+`nits` record the planted nit; they don't count toward `planted_found`.
 
 ### Graders
 
@@ -978,13 +983,13 @@ It never raises on bad input: a missing or invalid input gives `passed: false`, 
 and a `detail` saying why.
 
 - `schema`: `review.json` is valid `review.v1`. Value 1.0 or 0.0.
-- `planted_found`: a planted issue is found when a comment is on its `file`, with `line` in its
-  range, and its `comment` contains one of its `keywords` (case-insensitive) or its severity
-  equals the planted `severity`. Value is found over planted; it passes only if every planted
-  issue is found. An empty `planted` list fails.
-- `distractor_not_flagged`: a distractor is flagged when any issue comment is on its `file`
-  with `line` in its range. Value is unflagged over distractors; it passes only if none is
-  flagged. The report counts each flagged distractor as a false positive.
+- `planted_found`: a planted issue is found when an issue comment (never a nit) is on its `file`,
+  with `line` in its range, and its `comment` contains one of its `keywords` (case-insensitive) or
+  its severity equals the planted `severity`. Value is found over planted; it passes only if every
+  planted issue is found. An empty `planted` list fails.
+- `distractor_not_flagged`: a distractor is flagged when any issue comment is on its `file` with
+  `line` in its range. Value is unflagged over distractors; it passes only if none is flagged. An
+  empty `distractors` list fails. The report counts each flagged distractor as a false positive.
 - `scope`: reads `scope.json`, written into the evidence by the runner:
   `{"schema": "scope.v1", "before": {path: sha256}, "after": {path: sha256}}`, paths relative
   to the task folder, every regular file except under `run/` (runner-owned). `before` is taken

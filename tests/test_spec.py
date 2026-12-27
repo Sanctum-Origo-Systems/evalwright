@@ -219,7 +219,9 @@ def test_every_section_fits_the_context_budget():
 def _fixture_examples() -> dict[str, dict]:
     section = _sections(SPEC.read_text())["Fixtures and graders"]
     blocks = [json.loads(block) for block in re.findall(r"```json\n(.*?)```", section, re.S)]
-    return {block["schema"]: block for block in blocks}
+    schemas = [block["schema"] for block in blocks]
+    assert len(schemas) == len(set(schemas)), "one example per schema"
+    return dict(zip(schemas, blocks, strict=True))
 
 
 def test_fixture_and_grader_examples_parse_and_agree():
@@ -245,6 +247,9 @@ def test_fixture_and_grader_examples_parse_and_agree():
     for item in expected["planted"]:
         assert set(item) == {"id", "file", "lines", "keywords", "severity"}
         assert item["severity"] in severities - {"nit"}
+    for group in ("nits", "distractors"):
+        for item in expected[group]:
+            assert set(item) == {"id", "file", "lines"}
     for group in ("planted", "nits", "distractors"):
         for item in expected[group]:
             first, last = item["lines"]
