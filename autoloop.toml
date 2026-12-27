@@ -15,7 +15,7 @@ spec_truncation = 10000
 # SPEC.md sections cited with `Spec:` lines. Shared budget across every reference.
 context_paths = ["SPEC.md"]
 context_truncation = 16000
-diff_truncation = 64000  # the default 8000 shows the in-build review only part of a PR
+diff_truncation = 128000  # big enough for the SPEC.md v1 PR (about 77,000 characters) to be reviewed whole
 
 pr_reviewer = "andywidjaja"
 
@@ -42,6 +42,10 @@ protected_paths = [
   "tests/fixtures/",
   "scripts/verify.sh",
   "scripts/eval-live.sh",
+  "scripts/sanitize_stream.py",
+  "SPEC.md",
+  "CLAUDE.md",
+  "tests/test_spec.py",
 ]
 
 auto_merge = false
