@@ -61,16 +61,22 @@ def issue_tokens(
     return runner_token, bridge_token
 
 
-def resolve(store: Store, token: str | None) -> Identity:
+def resolve(store: Store, token: object) -> Identity:
     """The identity of a call made with ``token``, or the unsigned ``user`` if it is None.
 
     A revoked token still resolves, with ``revoked_at`` set: what it may do is up to the caller.
-    Raises ``BAD_TOKEN`` for a string that was never issued.
+    Raises ``BAD_TOKEN`` for a string that was never issued, for a value of any other type and
+    for a token whose row is damaged. A database error is none of these and propagates.
     """
     if token is None:
         return UNSIGNED_USER
+    if not isinstance(token, str):
+        raise EvalwrightError(ErrorCode.BAD_TOKEN, "the token is not a string")
     token_hash = _hash(token)
-    identity = store.identity_by_token_hash(token_hash)
+    try:
+        identity = store.identity_by_token_hash(token_hash)
+    except ValueError as error:  # the row's kind is not an IdentityKind
+        raise EvalwrightError(ErrorCode.BAD_TOKEN, "unknown token") from error
     if identity is None or not hmac.compare_digest(identity.token_hash, token_hash):
         raise EvalwrightError(ErrorCode.BAD_TOKEN, "unknown token")
     return identity

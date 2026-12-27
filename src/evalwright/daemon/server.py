@@ -1,7 +1,8 @@
 """The daemon's serve loop: it accepts connections, checks who is calling and answers requests.
 
 ``listener.py`` binds the socket, ``peer.py`` reads the caller's UID and ``rpc.py`` holds the
-protocol. This module joins them and writes the ``refused`` audit rows that ``rpc.py`` can't.
+protocol. This module joins them, looks up tokens and writes the ``refused`` audit rows for
+``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
 """
 
 import contextlib
@@ -18,15 +19,29 @@ from collections.abc import Callable
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode
+from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
-from evalwright.daemon.identities import UNSIGNED_USER
+from evalwright.daemon.identities import UNSIGNED_USER, resolve
+from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.store import db
 from evalwright.store.base import Store
-from evalwright.store.repo import append_audit, transaction
+from evalwright.store.repo import SqliteStore, append_audit, transaction
 
 MAX_CONNECTIONS = 16
+MAX_STATUS_CHARS = 200
 STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
+
+# What a heartbeat may name as the harness process group, which the daemon may later signal. To
+# killpg(), 0 is the daemon's own group and 1 can be every process the user has.
+_PGIDS = range(2, 2**31)
+_START_TIMES = range(2**63)  # what fits in the column
+
+# The error codes that get a ``refused`` audit row, with the row's ``reason``.
+_REFUSALS = {
+    ErrorCode.FORBIDDEN_SCOPE: "forbidden_scope",
+    ErrorCode.BAD_TOKEN: "bad_token",
+}
 
 # What accept() fails with while the process or the system is out of file descriptors or memory.
 _SHORTAGES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
@@ -36,11 +51,14 @@ RETRY_SECONDS = 1.0  # the wait before the next accept() during a shortage
 class Daemon:
     """Serves the API on ``config.socket_path()``. An instance serves once.
 
-    Every call is made as the unsigned ``user``: it doesn't look up a worker's token yet.
+    A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so the audit rows written here go through connections of their own to
-    ``config.db_path()``, whose schema must already be migrated.
+    opened it, so tokens are looked up, leases extended and audit rows written through connections
+    of their own to ``config.db_path()``, whose schema must already be migrated.
+
+    ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID. It is
+    kept nowhere else.
     """
 
     def __init__(
@@ -55,6 +73,7 @@ class Daemon:
         self._store = store
         self._clock = clock
         self._peer_uid = peer_uid
+        self.statuses: dict[int, str] = {}
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
         self._in_shortage = False  # only the serve loop uses it
@@ -80,6 +99,13 @@ class Daemon:
         path = self._config.socket_path()
         with self._wake_receiver, self._wake_sender, bind_listener(path) as listener:
             try:
+                # Not in __init__: the registry is shared by the whole process, so only a daemon
+                # that got the socket may put its own handlers there.
+                for method, handler in (
+                    ("worker.heartbeat", self._heartbeat),
+                    ("worker.report_status", self._report_status),
+                ):
+                    rpc.register(method, handler, rpc.METHOD_SCOPES[method])
                 if on_ready is not None:
                     on_ready()
                 self._accept_until_shutdown(listener, signals)
@@ -187,17 +213,45 @@ class Daemon:
 
     def _answer(self, line: bytes) -> bytes | None:
         """The response line, or None if handling the request hit a bug, which is logged."""
+        caller = UNSIGNED_USER
+
+        def identify(token: object) -> Identity:
+            nonlocal caller
+            with contextlib.closing(db.connect(self._config.db_path())) as conn:
+                caller = resolve(SqliteStore(conn, self._clock), token)
+            return caller
+
         try:
-            response = rpc.handle_line(line, UNSIGNED_USER)
+            response = rpc.handle_line(line, UNSIGNED_USER, identify)
             error = response.get("error")
-            if error and error["code"] == ErrorCode.FORBIDDEN_SCOPE:
-                method = _method_name(line)
-                self._audit_refusal("user", {"reason": "forbidden_scope", "method": method})
+            if error and error["code"] in _REFUSALS:
+                meta = {"reason": _REFUSALS[error["code"]]} | _call_meta(line)
+                self._audit_refusal(_actor(caller), meta)
             return json.dumps(response, allow_nan=False).encode() + b"\n"
         except Exception as bug:
             # Neither the message nor the params, which may be private.
-            _log(f"{_method_name(line)} failed: {type(bug).__name__}: closed the connection")
+            _log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
             return None
+
+    def _heartbeat(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        pgid, started_at = params.get("harness_pgid"), params.get("harness_started_at")
+        if (pgid, started_at) != (None, None) and not (
+            _is_int_in(pgid, _PGIDS) and _is_int_in(started_at, _START_TIMES)
+        ):
+            message = "harness_pgid and harness_started_at are not a process group and its start"
+            raise rpc.InvalidParamsError(message)
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            leases = Leases(conn, self._clock, self._config)
+            leases.heartbeat(identity.attempt_id, pgid, started_at)
+        return {"ok": True}
+
+    def _report_status(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        text = params.get("text")
+        if not isinstance(text, str) or len(text) > MAX_STATUS_CHARS:
+            message = f"text is not a string of at most {MAX_STATUS_CHARS} characters"
+            raise rpc.InvalidParamsError(message)
+        self.statuses[identity.attempt_id] = text
+        return {"ok": True}
 
     def _audit_refusal(self, actor: str, meta: dict[str, object]) -> None:
         with contextlib.closing(db.connect(self._config.db_path())) as conn, transaction(conn):
@@ -217,12 +271,39 @@ class Daemon:
                     conn.shutdown(socket.SHUT_RDWR)  # its thread wakes up and closes it
 
 
-def _method_name(line: bytes) -> str:
-    """The method of a request that was refused by scope or reached its handler.
+def _is_int_in(value: object, allowed: range) -> bool:
+    return type(value) is int and value in allowed  # True is an instance of int too
 
-    Such a request parsed, and its method is a known name, so it's safe to log and audit.
+
+def _actor(caller: Identity) -> str:
+    """The audit ``actor`` of a call: ``worker:<attempt ID>`` for either token of an attempt.
+
+    A token that stands for nobody proves no more than the caller's UID does: that is the user's.
     """
-    return json.loads(line.decode("utf-8"))["method"]
+    return "user" if caller.attempt_id is None else f"worker:{caller.attempt_id}"
+
+
+def _call_meta(line: bytes) -> dict[str, object]:
+    """What the audit row of a refused request says about the call.
+
+    Such a request parsed, but its method's name and its params may be any text. Only a name in
+    the scope table and an integer ``attempt_id`` are safe to keep.
+    """
+    request = json.loads(line.decode("utf-8"))
+    meta = {}
+    if request["method"] in rpc.METHOD_SCOPES:
+        meta["method"] = request["method"]
+    params = request.get("params")
+    attempt_id = params.get("attempt_id") if isinstance(params, dict) else None
+    if type(attempt_id) is int:  # True is an instance of int too
+        meta["attempt_id"] = attempt_id
+    return meta
+
+
+def _log_name(line: bytes) -> str:
+    """What the log calls a request that parsed: its method, if that is a known name."""
+    name = json.loads(line.decode("utf-8"))["method"]
+    return name if rpc.is_known(name) else "an unknown method"
 
 
 def _log(message: str) -> None:

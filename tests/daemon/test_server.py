@@ -325,7 +325,7 @@ def test_a_peer_refusal_that_cannot_be_audited_still_refuses(start, path, conn, 
 # Requests
 
 
-def test_a_tokenless_worker_call_is_forbidden_and_audited_without_its_params(start, path, conn):
+def test_a_tokenless_worker_call_is_audited_with_no_param_but_the_attempt(start, path, conn):
     start()
     params = {"attempt_id": 987654, "idempotency_key": "marker-key", "outcome": "marker-outcome"}
     with Client(path) as client:
@@ -333,7 +333,7 @@ def test_a_tokenless_worker_call_is_forbidden_and_audited_without_its_params(sta
         assert response["error"]["code"] == 1001
         assert response["api"] == 1
         # Written before the answer, so it's there by now.
-        meta = {"reason": "forbidden_scope", "method": "worker.finish"}
+        meta = {"reason": "forbidden_scope", "method": "worker.finish", "attempt_id": 987654}
         assert _audit(conn) == [(NOW, None, "user", "refused", meta)]
         client.assert_ping()
     assert len(_audit(conn)) == 1
