@@ -4,14 +4,16 @@ import io
 import json
 import os
 import select
+import socket
 import subprocess
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fake_daemon import dripping, endless, fake_daemon, full_daemon, saying, silent
 
 import evalwright
 from evalwright.cli.main import build_parser, main
@@ -34,6 +36,9 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 
+NOT_REPORTED = "The status could not be reported. Go on without it."
+TOO_LONG = "The text is too long: the limit is 200 characters."
+
 
 @pytest.fixture(autouse=True)
 def _own_registry(monkeypatch):
@@ -49,7 +54,7 @@ def run(short_tmp, monkeypatch, capsys):
     and stderr. In every run, the bridge token is on neither stream.
     """
 
-    def run(*messages, token=FAKE_TOKEN, attempt_id=str(ATTEMPT), flags=()):
+    def run(*messages, token=FAKE_TOKEN, attempt_id=str(ATTEMPT), flags=(), home=short_tmp):
         for name, value in [
             ("EVALWRIGHT_BRIDGE_TOKEN", token),
             ("EVALWRIGHT_ATTEMPT_ID", attempt_id),
@@ -61,7 +66,7 @@ def run(short_tmp, monkeypatch, capsys):
         lines = [m if isinstance(m, bytes) else json.dumps(m).encode() for m in messages]
         stdin = io.BytesIO(b"".join(line + b"\n" for line in lines))
         monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stdin))
-        code = main(["mcp", "worker", "--home", str(short_tmp), *flags])
+        code = main(["mcp", "worker", "--home", str(home), *flags])
         out, err = capsys.readouterr()
         if token:
             assert token not in out + err
@@ -77,7 +82,8 @@ def calls(monkeypatch):
     """The calls to the daemon, which are recorded and answered with ``ok`` instead of sent."""
     made = []
 
-    def call(method, params, *, config):
+    def call(method, params, *, config, timeout):
+        assert timeout == 5
         made.append((method, params))
         return {"ok": True}
 
@@ -146,12 +152,9 @@ INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 LIST = request("list", "tools/list")
 
 
-def assert_tool_error(response):
-    assert response["result"]["isError"] is True
-    [content] = response["result"]["content"]
-    assert content["type"] == "text"
-    assert content["text"]
-    assert "Traceback" not in content["text"]
+def assert_tool_error(response, text=NOT_REPORTED):
+    """The harness's model reads exactly ``text``, so nothing about the machine or the daemon."""
+    assert response["result"] == {"content": [{"type": "text", "text": text}], "isError": True}
 
 
 # The protocol
@@ -176,7 +179,16 @@ def test_the_handshake_gets_two_responses_and_one_tool(run, calls):
     assert calls == []
 
 
-@pytest.mark.parametrize("method", ["ping", "resources/list", "worker.finish", ""])
+def test_ping_gets_an_empty_result_before_and_after_initialize(run, calls):
+    before, _, after = run(
+        {"jsonrpc": "2.0", "id": "a", "method": "ping"}, INITIALIZE, INITIALIZED, request(7, "ping")
+    ).responses
+    assert before == {"jsonrpc": "2.0", "id": "a", "result": {}}
+    assert after == {"jsonrpc": "2.0", "id": 7, "result": {}}
+    assert calls == []
+
+
+@pytest.mark.parametrize("method", ["resources/list", "worker.finish", ""])
 def test_any_other_method_is_not_found(run, calls, method):
     [response] = run(request(5, method)).responses
     assert (response["id"], response["error"]["code"]) == (5, METHOD_NOT_FOUND)
@@ -262,20 +274,25 @@ def test_a_second_status_replaces_the_first(run, daemon):
     assert daemon.statuses == {ATTEMPT: "three"}
 
 
-@pytest.mark.parametrize("text", ["x" * 201, None, 5], ids=["201-characters", "null", "number"])
-def test_a_text_the_daemon_refuses_is_a_tool_error_and_changes_nothing(run, daemon, text):
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [("x" * 201, TOO_LONG), (None, NOT_REPORTED), (5, NOT_REPORTED)],
+    ids=["201-characters", "null", "number"],
+)
+def test_a_refused_text_is_a_tool_error_and_changes_nothing(run, daemon, text, error):
     run(report(5, "kept"), token=daemon.token)
     [refused] = run(report(5, text), token=daemon.token).responses
-    assert_tool_error(refused)
+    assert_tool_error(refused, error)
     assert daemon.statuses == {ATTEMPT: "kept"}
 
 
-def test_a_valid_status_after_a_refused_one_succeeds(run, daemon):
-    refused, accepted = run(report(5, "x" * 201), report(6, "ok"), token=daemon.token).responses
-    assert_tool_error(refused)
+def test_a_status_of_200_characters_after_a_refused_one_succeeds(run, daemon):
+    longest = "é" * 200
+    refused, accepted = run(report(5, "x" * 201), report(6, longest), token=daemon.token).responses
+    assert_tool_error(refused, TOO_LONG)
     assert accepted["id"] == 6
     assert "isError" not in accepted["result"]
-    assert daemon.statuses == {ATTEMPT: "ok"}
+    assert daemon.statuses == {ATTEMPT: longest}
 
 
 def test_a_revoked_token_is_a_tool_error(run, daemon):
@@ -283,7 +300,6 @@ def test_a_revoked_token_is_a_tool_error(run, daemon):
     result = run(report(5, "late"), LIST, token=daemon.token)  # it checks for the token's text
     refused, listed = result.responses
     assert_tool_error(refused)
-    assert "BAD_TOKEN" in refused["result"]["content"][0]["text"]
     assert listed["result"]["tools"]
     assert result.err == ""
     assert daemon.statuses == {}
@@ -292,15 +308,71 @@ def test_a_revoked_token_is_a_tool_error(run, daemon):
 def test_another_attempts_id_is_a_tool_error(run, daemon):
     [refused] = run(report(5, "x"), token=daemon.token, attempt_id="42").responses
     assert_tool_error(refused)
-    assert "FORBIDDEN_SCOPE" in refused["result"]["content"][0]["text"]
     assert daemon.statuses == {}
 
 
-def test_no_daemon_is_a_tool_error_and_the_server_keeps_serving(run):
-    result = run(report(5, "x"), LIST)
+MARKER = "MARKER"
+
+
+def _response(**fields) -> bytes:
+    return json.dumps({"rpc": "2.0", "api": 1, "id": 1} | fields).encode() + b"\n"
+
+
+def _refusal(code: int) -> bytes:
+    text = f"{MARKER} {FAKE_TOKEN}: run evalwright daemon"
+    return _response(error={"code": code, "message": text, "data": {"hint": text}})
+
+
+def _stale_socket(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.bind(str(path))
+    return nullcontext()
+
+
+def _answering(answer):
+    return lambda path: fake_daemon(path, answer)
+
+
+@pytest.mark.parametrize(
+    "daemon_at",
+    [
+        pytest.param(lambda path: nullcontext(), id="no-socket"),
+        pytest.param(_stale_socket, id="stale-socket"),
+        pytest.param(full_daemon, id="full-backlog"),
+        pytest.param(_answering(silent), id="silent"),
+        pytest.param(_answering(dripping), id="dripping"),
+        pytest.param(_answering(endless), id="endless"),
+        pytest.param(_answering(saying(b"")), id="closed"),
+        pytest.param(_answering(saying(MARKER.encode() + b"\n")), id="not-json"),
+        pytest.param(_answering(saying(b"[" * 200_000 + b"\n")), id="nested-too-deeply"),
+        pytest.param(_answering(saying(_refusal(1002))), id="package-error"),
+        pytest.param(_answering(saying(_refusal(-32602))), id="json-rpc-error"),
+        pytest.param(_answering(saying(_refusal(1999))), id="unknown-error"),
+        pytest.param(_answering(saying(_response(result={"ok": MARKER}))), id="not-ok"),
+    ],
+)
+def test_a_failed_call_tells_nothing_and_the_server_keeps_serving(
+    run, short_tmp, monkeypatch, daemon_at
+):
+    # Long enough for the daemons that do answer: only the stuck ones use all of it.
+    monkeypatch.setattr(worker_server, "CALL_SECONDS", 1.0)
+    home = short_tmp / MARKER
+    home.mkdir()
+    with daemon_at(home / "evalwright.sock"):
+        result = run(report(5, "x"), LIST, home=home)
     refused, listed = result.responses
     assert_tool_error(refused)
     assert listed["result"]["tools"]
+    assert (result.code, result.err) == (0, "")
+
+
+def test_a_connect_that_is_denied_tells_nothing(run, monkeypatch):
+    def connect(self, address):
+        raise PermissionError(13, MARKER)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    result = run(report(5, "x"))
+    assert_tool_error(result.responses[0])
     assert (result.code, result.err) == (0, "")
 
 
@@ -315,22 +387,17 @@ def test_a_text_nested_to_any_depth_does_not_stop_the_server(run):
     assert listed["result"]["tools"]
 
 
-def test_an_answer_that_is_not_ok_is_a_tool_error(run, monkeypatch):
-    monkeypatch.setattr(worker_server, "call", lambda *args, **kwargs: {"ok": False})
-    [response] = run(report(5, "x")).responses
-    assert_tool_error(response)
-
-
-def test_a_token_in_the_daemons_error_is_not_passed_on(run, monkeypatch):
-    def call(method, params, *, config):
-        raise worker_server.ClientError(f"refused {params['auth']['token']}")
-
-    monkeypatch.setattr(worker_server, "call", call)
-    [response] = run(report(5, "x")).responses  # it checks for the token's text
-    assert_tool_error(response)
-
-
 # The command
+
+
+def test_a_stdout_that_cannot_be_written_ends_it(short_tmp):
+    class Closed(io.BytesIO):
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    server = worker_server.WorkerServer(load(short_tmp), ATTEMPT, FAKE_TOKEN)
+    with pytest.raises(BrokenPipeError):
+        server.serve(io.BytesIO(json.dumps(LIST).encode() + b"\n"), Closed())
 
 
 @pytest.mark.parametrize(
@@ -366,7 +433,9 @@ def test_a_server_name_is_required(capsys):
     assert exc.value.code == 2
 
 
-def test_the_process_answers_each_request_at_once_and_exits_0_when_stdin_closes(short_tmp):
+@pytest.fixture
+def process(short_tmp):
+    """The command, running in a process of its own."""
     env = os.environ | {
         "EVALWRIGHT_BRIDGE_TOKEN": FAKE_TOKEN,
         "EVALWRIGHT_ATTEMPT_ID": str(ATTEMPT),
@@ -379,16 +448,35 @@ def test_the_process_answers_each_request_at_once_and_exits_0_when_stdin_closes(
         env=env,
     )
     try:
-        for message in (INITIALIZE, LIST):
-            process.stdin.write(json.dumps(message).encode() + b"\n")
-            process.stdin.flush()
-            readable, _, _ = select.select([process.stdout], [], [], WAIT_SECONDS)
-            assert readable, "no answer while stdin is open"
-            response = json.loads(process.stdout.readline())
-            assert (response["jsonrpc"], response["id"]) == ("2.0", message["id"])
-            assert "result" in response
-        out, err = process.communicate(timeout=WAIT_SECONDS)  # it closes stdin
-        assert (process.returncode, out, err) == (0, b"", b"")
+        yield process
     finally:
         process.kill()
         process.communicate()
+
+
+def test_the_process_answers_each_request_at_once_and_exits_0_when_stdin_closes(process):
+    for message in (INITIALIZE, LIST):
+        process.stdin.write(json.dumps(message).encode() + b"\n")
+        process.stdin.flush()
+        readable, _, _ = select.select([process.stdout], [], [], WAIT_SECONDS)
+        assert readable, "no answer while stdin is open"
+        response = json.loads(process.stdout.readline())
+        assert (response["jsonrpc"], response["id"]) == ("2.0", message["id"])
+        assert "result" in response
+    out, err = process.communicate(timeout=WAIT_SECONDS)  # it closes stdin
+    assert (process.returncode, out, err) == (0, b"", b"")
+
+
+def test_the_process_exits_0_soon_after_stdin_closes_during_a_call(short_tmp, process):
+    ids = [1, 2, 3]  # one after the other, their calls would take 15 seconds
+    with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
+        for id_ in ids:
+            process.stdin.write(json.dumps(report(id_, "x")).encode() + b"\n")
+        process.stdin.flush()
+        assert daemon.asked.wait(WAIT_SECONDS), "the call was not made"
+        out, err = process.communicate(timeout=10)  # it closes stdin
+    assert (process.returncode, err) == (0, b"")
+    responses = [json.loads(line) for line in out.splitlines()]
+    assert [response["id"] for response in responses] == ids
+    for response in responses:
+        assert_tool_error(response)

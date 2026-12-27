@@ -7,6 +7,9 @@ is written nowhere except to the daemon's socket.
 """
 
 import json
+import queue
+import threading
+import time
 from collections.abc import Mapping
 from typing import BinaryIO
 
@@ -21,10 +24,22 @@ from evalwright.daemon.rpc import (
     PARSE_ERROR,
     read_line,
 )
+from evalwright.daemon.server import MAX_STATUS_CHARS
 
 PROTOCOL_VERSION = "2025-06-18"
 TOKEN_VARIABLE = "EVALWRIGHT_BRIDGE_TOKEN"
 ATTEMPT_VARIABLE = "EVALWRIGHT_ATTEMPT_ID"
+
+CALL_SECONDS = 5.0
+"""How long one call to the daemon may take."""
+
+DRAIN_SECONDS = 2.0
+"""How long after stdin ends a call that is still waiting its turn may start."""
+
+# What the harness's model reads when a status isn't reported. It reads nothing else about it: no
+# path, no command, no token and no text from the daemon.
+_TOO_LONG = f"The text is too long: the limit is {MAX_STATUS_CHARS} characters."
+_NOT_REPORTED = "The status could not be reported. Go on without it."
 
 _REPORT_STATUS = {
     "name": "report_status",
@@ -60,14 +75,37 @@ class WorkerServer:
         self._config = config
         self._attempt_id = attempt_id
         self._token = token
+        self._stdin_ended_at: float | None = None
 
     def serve(self, stdin: BinaryIO, stdout: BinaryIO) -> None:
-        """Answer one message at a time until ``stdin`` ends."""
-        while (line := read_line(stdin)) is not None:
-            response = self._answer(line)
-            if response is not None:
-                stdout.write(json.dumps(response, allow_nan=False).encode() + b"\n")
-                stdout.flush()
+        """Answer one message at a time until ``stdin`` ends and every request has its answer.
+
+        A second thread answers, so that the end of ``stdin`` is seen while a call waits for the
+        daemon. After it, no call starts later than ``DRAIN_SECONDS``: with a stuck daemon, each
+        of those still waiting would take its own ``CALL_SECONDS``.
+        """
+        lines: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        failures: list[BaseException] = []
+
+        def answer_all() -> None:
+            try:
+                while (line := lines.get()) is not None:
+                    response = self._answer(line)
+                    if response is not None:
+                        stdout.write(json.dumps(response, allow_nan=False).encode() + b"\n")
+                        stdout.flush()
+            except BaseException as error:  # raised again below, in the caller's thread
+                failures.append(error)
+
+        answering = threading.Thread(target=answer_all, daemon=True)
+        answering.start()
+        while not failures and (line := read_line(stdin)) is not None:
+            lines.put(line)
+        self._stdin_ended_at = time.monotonic()
+        lines.put(None)
+        answering.join()
+        if failures:
+            raise failures[0]
 
     def _answer(self, line: bytes) -> dict[str, object] | None:
         """The response to one line, or None for a notification."""
@@ -98,6 +136,8 @@ class WorkerServer:
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "evalwright", "version": __version__},
                 }
+            case "ping":
+                return {}
             case "tools/list":
                 return {"tools": [_REPORT_STATUS]}
             case "tools/call":
@@ -113,21 +153,20 @@ class WorkerServer:
         return self._report_status(arguments.get("text"))
 
     def _report_status(self, text: object) -> dict[str, object]:
-        """Send the status. The daemon checks ``text``, so it may be anything here."""
+        """Send the status. The daemon checks that ``text`` is a string: here it may be anything."""
+        if isinstance(text, str) and len(text) > MAX_STATUS_CHARS:
+            return _tool_error(_TOO_LONG)
+        ended_at = self._stdin_ended_at
+        if ended_at is not None and time.monotonic() - ended_at > DRAIN_SECONDS:
+            return _tool_error(_NOT_REPORTED)
         params = {"attempt_id": self._attempt_id, "text": text, "auth": {"token": self._token}}
         try:
-            result = call("worker.report_status", params, config=self._config)
-        except EvalwrightError as error:
-            return self._tool_error(f"{error.code.name}: {error.message}")
-        except ClientError as error:
-            return self._tool_error(str(error))
+            result = call("worker.report_status", params, config=self._config, timeout=CALL_SECONDS)
+        except (EvalwrightError, ClientError):
+            return _tool_error(_NOT_REPORTED)
         if result.get("ok") is not True:
-            return self._tool_error("the daemon did not confirm the status")
+            return _tool_error(_NOT_REPORTED)
         return _tool_result("status reported")
-
-    def _tool_error(self, text: str) -> dict[str, object]:
-        # The text can come from the daemon. It never sends a token back, but this makes sure.
-        return _tool_result(text.replace(self._token, "[token]")) | {"isError": True}
 
 
 def server_from_env(config: Config, env: Mapping[str, str]) -> WorkerServer:
@@ -146,6 +185,10 @@ def server_from_env(config: Config, env: Mapping[str, str]) -> WorkerServer:
 
 def _tool_result(text: str) -> dict[str, object]:
     return {"content": [{"type": "text", "text": text}]}
+
+
+def _tool_error(text: str) -> dict[str, object]:
+    return _tool_result(text) | {"isError": True}
 
 
 def _error(request_id: object, code: int, message: str) -> dict[str, object]:
