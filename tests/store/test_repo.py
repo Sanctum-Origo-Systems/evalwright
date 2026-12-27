@@ -15,7 +15,14 @@ import pytest
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.states import TRANSITIONS
-from evalwright.core.types import TERMINAL_STATES, AuditEvent, Task, TaskLabel, TaskState
+from evalwright.core.types import (
+    TERMINAL_STATES,
+    AuditEvent,
+    IdentityKind,
+    Task,
+    TaskLabel,
+    TaskState,
+)
 from evalwright.store import db
 from evalwright.store.repo import (
     AUDIT_ACTIONS,
@@ -461,6 +468,23 @@ def test_a_refused_move_leaves_the_callers_transaction_open(conn, store, refused
     assert _runs(conn) == [(3,)]  # this caller went on, so its own row is kept
     assert store.get_task(task_id) == before
     assert _events(conn) == []
+
+
+def test_identities_are_added_all_or_none(conn, store):
+    task_id = _insert(store)
+    conn.execute(
+        "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
+        "started_at, evidence_dir) "
+        "VALUES (41, 'uid-41', ?, 1, 'fake', 'fake', '1.0.0', 'running', 0, 'e')",
+        (task_id,),
+    )
+    conn.commit()
+    same = {IdentityKind.WORKER: "a" * 64, IdentityKind.WORKER_BRIDGE: "a" * 64}
+    with pytest.raises(sqlite3.IntegrityError):  # the second row breaks the unique index
+        store.add_worker_identities(
+            owner="user", task_id=task_id, attempt_id=41, token_hashes=same, at=0
+        )
+    assert conn.execute("SELECT * FROM identities").fetchall() == []
 
 
 def test_events_written_in_one_transaction_extend_the_chain(conn, store):

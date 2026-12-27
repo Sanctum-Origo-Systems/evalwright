@@ -1,4 +1,4 @@
-"""The SQLite store: tasks, their transitions and the hash-chained audit log.
+"""The SQLite store: tasks, their transitions, identities and the hash-chained audit log.
 
 SPEC.md#schema-audit declares the chain. An event's ``hash`` is the sha256 hex digest of its
 ``prev_hash`` followed by one canonical JSON object holding every other column, ``prev_hash``
@@ -8,14 +8,21 @@ included. ``meta`` is in that object as the string that is stored, not as a nest
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import fields, replace
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.states import check
-from evalwright.core.types import TERMINAL_STATES, Task, TaskLabel, TaskState
+from evalwright.core.types import (
+    TERMINAL_STATES,
+    Identity,
+    IdentityKind,
+    Task,
+    TaskLabel,
+    TaskState,
+)
 
 FIRST_PREV_HASH = "0" * 64
 
@@ -55,6 +62,7 @@ AUDIT_ACTIONS = frozenset(
 
 # In field order. ``class_`` is the ``class`` column.
 _TASK_COLUMNS = ", ".join(field.name.rstrip("_") for field in fields(Task))
+_IDENTITY_COLUMNS = ", ".join(field.name for field in fields(Identity))
 
 
 class SqliteStore:
@@ -129,6 +137,44 @@ class SqliteStore:
                 actor=actor,
                 action=action,
                 meta=meta,
+            )
+
+    def add_worker_identities(
+        self,
+        *,
+        owner: str,
+        task_id: int,
+        attempt_id: int,
+        token_hashes: Mapping[IdentityKind, str],
+        at: int,
+    ) -> None:
+        """See ``Store.add_worker_identities``. The task and the attempt must exist."""
+        with transaction(self._conn):
+            self._conn.executemany(
+                "INSERT INTO identities (kind, owner, task_id, attempt_id, token_hash, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (kind, owner, task_id, attempt_id, token_hash, at)
+                    for kind, token_hash in token_hashes.items()
+                ],
+            )
+
+    def identity_by_token_hash(self, token_hash: str) -> Identity | None:
+        """See ``Store.identity_by_token_hash``."""
+        row = self._conn.execute(
+            f"SELECT {_IDENTITY_COLUMNS} FROM identities WHERE token_hash = ?", (token_hash,)
+        ).fetchone()
+        if row is None:
+            return None
+        identity = Identity(*row)
+        return replace(identity, kind=IdentityKind(identity.kind))
+
+    def revoke_identities(self, attempt_id: int, *, at: int) -> None:
+        """See ``Store.revoke_identities``."""
+        with transaction(self._conn):
+            self._conn.execute(
+                "UPDATE identities SET revoked_at = ? WHERE attempt_id = ? AND revoked_at IS NULL",
+                (at, attempt_id),
             )
 
 
