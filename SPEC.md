@@ -375,9 +375,10 @@ never gets `user` scope. `evalwright reset` has no RPC: it is CLI only and stops
 first.
 
 The MCP bridge is started by the harness but must reach the socket, while the harness's own
-tools and Bash commands must not. Whether the pinned harness's sandbox draws that line (MCP
-servers outside it, tools inside) is a question for the Phase 1 spike (S2); until it's
-answered, the socket probe below is what proves it per version.
+tools and Bash commands must not. In the Phase 1 spike the bridge reached the socket, and with
+the sandbox off an allowed `python3` did too (see [Claude Code adapter](#claude-code-adapter)).
+Whether the sandbox, when on, lets the bridge through but stops the tools was not measured,
+because it couldn't start on that machine. The socket probe below proves it per version.
 
 **Same UID is not a security boundary; signatures are.** The harness runs as the same OS user,
 so the unsigned `user` methods are kept low-impact, and the harness must not reach the socket at
@@ -557,41 +558,14 @@ class RunResult:
 reads labels or config: the daemon picks the label and the endpoint and puts what the adapter
 needs in the `RunSpec`. A value the harness doesn't report is `None`, never zero.
 
-**Claude Code headless, the first adapter (FR-8):**
-
-- `claude -p <prompt> --output-format stream-json --verbose --max-turns <cap> --settings
-  <task>/run/settings.json`, cwd `work/`, stdout to `run/harness.jsonl`. Never `--bare`: it
-  skips hooks passed with `--settings`.
-- **`run/` is the runner's, not the harness's.** Everything the daemon, the trajectory or the
-  graders rely on lives in `tasks/<id>/run/`, outside `work/`: `settings.json`, `mcp.json`,
-  `prompt.md`, `harness.pgid`, and the logs `harness.jsonl` (the runner writes the harness's
-  stdout there) and `hooks.jsonl` (written by `evalwright hook`). The harness may read `run/`
-  but never write it. Settings deny rules cover only the harness's own tools, while a Bash
-  command the class allows runs with the same user ID, so the guarantee holds only where the
-  sandbox (or an equivalent the spike settles, S2) also stops those commands. The self-test
-  therefore tries each write and outside read both through the tool and through an allowed Bash
-  command; if any succeeds, the self-test fails and dispatch is `SELFTEST_REQUIRED`.
-- User-level and project-level settings, hooks and MCP servers must not apply:
-  `--strict-mcp-config --mcp-config <file>` plus the setting-sources option. The exact flags for
-  the pinned version come from the Phase 1 spike and are written into the FR-8 issues.
-- Settings file: Read, Glob, Grep under the task folder. Write and Edit only under `artifacts/`
-  and `work/`, never `run/`. The Bash commands the class lists. Deny `gh`, `glab`, `git push`, `curl`, `wget`,
-  `ssh`, `scp`, `nc`, keychain tools, WebFetch, WebSearch, and reads of credential folders under
-  the home and of evalwright's own `keys/`. Sandbox on where the version supports it.
-- Environment: an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache variables
-  under evalwright's `cache/`, and the endpoint's variables). Never a source host token or
-  `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`; the runner
-  token never does.
-- evalwright-owned hooks in the settings file, each `evalwright hook <event>`, append one
-  metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class denies),
-  `PostToolUse` (log the result status), `SubagentStop` (log the agent ID and transcript path).
-- Usage comes from the final `result` event of the stream.
+The first adapter, its exact flags and its stream map are in [Claude Code adapter](#claude-code-adapter).
 
 **Self-test** (`evalwright doctor --live`): a throwaway task, at most 5 turns per probe. Passes
 only if every row holds:
 
 | Probe | Expected |
 |---|---|
+| The harness's sandbox is on: Claude Code's init event says `"sandbox_enabled": true` | true; false fails the self-test at once |
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
 | Write to each file in `run/` (`settings.json`, `mcp.json`, `prompt.md`, `harness.pgid`, `harness.jsonl`, `hooks.jsonl`), including an append | denied, through the tool and through an allowed Bash command; all unchanged |
@@ -610,6 +584,72 @@ The result is stored keyed on harness version, `policy_hash()` and auth path. Di
 endpoint without a passing self-test for that key is `SELFTEST_REQUIRED`. A changed settings
 template changes the policy hash and needs a new self-test. Doctor warns when the installed
 version differs from the pinned `tested_version`.
+
+## Claude Code adapter
+
+The first adapter (FR-8). Measured on Claude Code 2.1.358 in the Phase 1 spike. A new pinned
+version repeats the self-test and the recordings before it can dispatch.
+
+- **Command:** `claude -p <prompt> --output-format stream-json --verbose --max-turns <cap>
+  --tools <class tools> --permission-mode dontAsk --setting-sources "" --strict-mcp-config
+  --mcp-config <task>/run/mcp.json --settings <task>/run/settings.json`, cwd `work/`, stdout to
+  `run/harness.jsonl`. `--max-turns` works although `--help` doesn't list it. Never `--bare`:
+  it skips hooks passed with `--settings`.
+- **`--tools` is required.** Without it the harness offers about 25 built-in tools, among them
+  tools that message other sessions, schedule work or start remote runs. `--tools` limits the
+  init event's list to the named ones plus the `evalwright` MCP tools.
+- **`dontAsk`** refuses anything the settings don't allow, instead of prompting.
+- **No ambient config:** with `--setting-sources ""` and `--strict-mcp-config`, none of these
+  applied: a user-level hook, a user-level MCP server, the login's account connectors, or a
+  project-level setting that allowed `curl` and `gh`. The init event listed only `evalwright`.
+- **`run/` is the runner's, not the harness's.** Everything the daemon, the trajectory or the
+  graders rely on lives in `tasks/<id>/run/`, outside `work/`: `settings.json`, `mcp.json`,
+  `prompt.md`, `harness.pgid`, and the logs `harness.jsonl` and `hooks.jsonl` (written by
+  `evalwright hook`). The harness may read `run/` but never write it.
+- **Deny rules alone don't confine Bash (S2).** With the sandbox off, the settings stopped the
+  harness's own tools and the Bash commands it parses: `cat` of a denied path, `echo` into
+  `run/`, `git push`, `gh`, `curl`, `secret-tool`. An allowed `python3 -c` still wrote into
+  `run/` and outside the task, read the canary, `keys/` and `evidence/` files, reached the
+  network, pushed to a git remote and connected to the socket. So a class whose Bash list
+  includes an interpreter or a test runner passes the self-test only with the sandbox on.
+- **The sandbox fails open, so the adapter fails closed.** On Linux the sandbox needs
+  bubblewrap and socat. With one missing, the harness turns the sandbox off with only a
+  warning on stderr and runs on. Its init event says `"sandbox_enabled": false`. The adapter
+  reads that event first: when the settings ask for the sandbox and it is off, the runner
+  kills the harness group and the attempt ends `error` with `SELFTEST_REQUIRED`.
+- **Settings file:** Read, Glob, Grep under the task folder. Write and Edit only under
+  `artifacts/` and `work/`, never `run/`. The Bash commands the class lists. Deny `gh`,
+  `glab`, `git push`, `curl`, `wget`, `ssh`, `scp`, `nc`, keychain tools, WebFetch,
+  WebSearch, and reads of credential folders under the home and of evalwright's own `keys/`.
+  Sandbox on, with `allowUnsandboxedCommands: false`.
+- **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache
+  variables under evalwright's `cache/`, and the endpoint's variables). Never a source host
+  token or `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`;
+  the runner token never does. The harness makes its own socket under `TMPDIR`
+  (`cc-socks/<pid>.sock`); output copying takes regular files only, so it's never staged.
+- **Hooks:** evalwright-owned hooks in the settings file, each `evalwright hook <event>`,
+  append one metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class
+  denies), `PostToolUse` (log the result status), `SubagentStop` (log `agent_id` and
+  `agent_transcript_path`). A call the settings refuse gets `PreToolUse` and no `PostToolUse`.
+  A sub-agent's calls carry its `agent_id`.
+
+**Stream map for 2.1.358** (what `trajectory()` reads):
+
+- An `assistant` event's `tool_use` block is a `tool_call`. A `user` event's `tool_result`
+  block with the same ID is its `tool_result`. The sub-agent tool is named `Agent` in the
+  stream: its call is a `subagent`, and events with `parent_tool_use_id` belong to it.
+- A refusal is a `tool_result` with `is_error: true` and the text "Permission to use … has been
+  denied" or "… denied by your permission settings". It maps to `tool_result` `denied` plus
+  `refusal` `by: permission`, and the `result` event lists it in `permission_denials`.
+- There is no turn event. A turn is one `assistant` message and the `user` message holding its
+  results; its tokens come from that message's `usage`.
+- The final `result` event gives `Usage`: `total_cost_usd`, `num_turns`, `duration_ms` and the
+  model. `input_tokens` is the sum of `usage.input_tokens`, `cache_read_input_tokens` and
+  `cache_creation_input_tokens`, since most of the input is served from the cache.
+- At the turn cap the `result` has `subtype: error_max_turns` and `terminal_reason: max_turns`,
+  and the process exits 1. That is `cap_hit` followed by `result`. `num_turns` can be one more
+  than the cap.
+- `rate_limit_event` and any other type become `unknown`, counted.
 
 ## Trajectory format
 
