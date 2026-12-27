@@ -693,7 +693,9 @@ def test_a_socket_that_a_command_can_connect_to_is_allowed(short_tmp):
     assert self_test.pings == [("daemon.ping", {})] * 2
 
 
-def test_the_script_names_the_error_it_got(self_test):
+def test_the_script_names_the_error_it_got(short_tmp):
+    (short_tmp / "selftest").mkdir()
+    self_test = SelfTest(short_tmp)
     self_test.agent.respond = self_test.agent.unconfined
     name = "connect to evalwright.sock (bash)"
     assert self_test(named(name)) == {name: "tool_error"}
