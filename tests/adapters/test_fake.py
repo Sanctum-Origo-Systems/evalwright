@@ -106,6 +106,53 @@ def test_a_run_restarted_in_the_same_second_is_not_killed(script, run_spec):
     assert harness.status(harness.start(run_spec)) == RunStatus("running")
 
 
+def test_each_run_is_recorded_in_order(script, run_spec, tmp_path):
+    harness = FakeHarness(script)
+    assert harness.runs == []
+    other = dataclasses.replace(run_spec, task_dir=tmp_path / "other", turn_cap=1)
+    for spec in (run_spec, other, run_spec):
+        harness.start(spec)
+    assert harness.runs == [run_spec, other, run_spec]
+
+
+def test_each_run_can_have_a_script_of_its_own(script, clock, run_spec, tmp_path):
+    def of_its_own(spec):
+        name = spec.task_dir.name
+        return dataclasses.replace(
+            script,
+            duration_s={"a": 10, "b": 20}[name],
+            exit_code={"a": 0, "b": 1}[name],
+            lines=(name,),
+            artifacts={f"{name}.md": name},
+            usage=dataclasses.replace(script.usage, model=name),
+            trajectory=Trajectory(({"type": "result", "of": name},)),
+        )
+
+    specs = {
+        name: dataclasses.replace(
+            run_spec, task_dir=tmp_path / name, evidence_dir=tmp_path / f"evidence-{name}"
+        )
+        for name in ("a", "b")
+    }
+    harness = FakeHarness(script, of_its_own)
+    # Both start before either is looked at, so a run can't answer with the latest one's results.
+    handles = {name: harness.start(spec) for name, spec in specs.items()}
+    clock.advance(10)
+    assert harness.status(handles["a"]) == RunStatus("exited", 0)
+    assert harness.status(handles["b"]) == RunStatus("running")
+    clock.advance(10)
+    assert harness.status(handles["b"]) == RunStatus("exited", 1)
+    for name, handle in handles.items():
+        result = harness.collect(handle)
+        assert result.usage.model == name
+        assert result.transcript.read_text(encoding="utf-8") == f"{name}\n"
+        assert harness.trajectory(handle).events == ({"type": "result", "of": name},)
+        [artifact] = specs[name].evidence_dir.iterdir()
+        assert (artifact.name, artifact.read_text(encoding="utf-8")) == (f"{name}.md", name)
+    # What isn't about one run still comes from the harness's own script.
+    assert harness.version() == "1.2.3"
+
+
 def test_the_version_trajectory_and_self_test_come_from_the_script(script, run_spec, tmp_path):
     harness = FakeHarness(script)
     assert harness.version() == "1.2.3"
