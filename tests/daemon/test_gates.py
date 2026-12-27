@@ -1,0 +1,379 @@
+"""Signed gate decisions: what an accepted one writes, and what each refusal leaves alone."""
+
+import base64
+import json
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from evalwright.core.clock import FakeClock
+from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.core.types import TaskLabel, TaskState
+from evalwright.daemon.gates import decide
+from evalwright.security import signing
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore, transaction
+
+NOW = 1_766_160_000
+UNKNOWN_ID = 99
+NONCE = "0123456789abcdef" * 2
+OTHER_NONCE = "fedcba9876543210" * 2
+TABLES = ("approvals", "scores", "gates", "tasks")
+
+
+class Signer:
+    """An owner's key: what config would hold, and signed ``gate_decision`` payloads."""
+
+    def __init__(self) -> None:
+        self.private = Ed25519PrivateKey.generate()
+        raw = self.private.public_key().public_bytes_raw()
+        self.public_key = "ed25519:" + base64.b64encode(raw).decode("ascii")
+        self.key_id = signing.key_id(raw)
+
+    def payload(self, gate: tuple[int, int], **values: object) -> bytes:
+        """The payload that accepts ``gate``, a gate ID and its task ID, now."""
+        fields = {
+            "v": 1,
+            "kind": "gate_decision",
+            "key_id": self.key_id,
+            "nonce": NONCE,
+            "ts": NOW,
+            "gate_id": gate[0],
+            "task_id": gate[1],
+            "decision": "accepted",
+            "note_sha256": "e" * 64,
+        }
+        return signing.canonical(fields | values)
+
+
+@pytest.fixture
+def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    connection = db.connect(tmp_path / "evalwright.db")
+    try:
+        db.migrate(connection)
+        yield connection
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock(NOW)
+
+
+@pytest.fixture
+def store(conn: sqlite3.Connection) -> SqliteStore:
+    """A store whose own clock is far off: ``decide`` must use the one it is given."""
+    return SqliteStore(conn, FakeClock(5))
+
+
+@pytest.fixture
+def signer() -> Signer:
+    return Signer()
+
+
+def add_gate(
+    store: SqliteStore,
+    status: str = "open",
+    state: TaskState = TaskState.WAITING_GATE,
+    purged_at: int | None = None,
+) -> tuple[int, int]:
+    """Add a task with one attempt and one gate. Returns the gate ID and the task ID."""
+    task_id = store.insert_task(
+        owner="user",
+        class_="research",
+        template="research",
+        spec_path="spec.md",
+        spec_sha256="a" * 64,
+        label=TaskLabel.PRIVATE,
+    )
+    # Attempt and gate IDs that differ from the task's, so that a mix-up shows.
+    attempt_id, gate_id = task_id + 40, task_id + 10
+    with transaction(store.conn):
+        store.conn.execute(
+            "UPDATE tasks SET state = ?, purged_at = ? WHERE id = ?", (state, purged_at, task_id)
+        )
+        store.conn.execute(
+            "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, "
+            "state, started_at, evidence_dir) "
+            "VALUES (?, ?, ?, 1, 'fake', 'fake', '1.0.0', 'ok', 0, 'e')",
+            (attempt_id, f"uid-{attempt_id}", task_id),
+        )
+        store.conn.execute(
+            "INSERT INTO gates (id, task_id, attempt_id, status, opened_at) VALUES (?, ?, ?, ?, 7)",
+            (gate_id, task_id, attempt_id, status),
+        )
+    return gate_id, task_id
+
+
+def rows(conn: sqlite3.Connection, table: str) -> list[dict[str, object]]:
+    cursor = conn.execute(f"SELECT * FROM {table}")
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row, strict=True)) for row in cursor]
+
+
+def snapshot(conn: sqlite3.Connection, *tables: str) -> dict[str, list[dict[str, object]]]:
+    return {table: rows(conn, table) for table in tables}
+
+
+def submit(store: SqliteStore, clock: FakeClock, signer: Signer, payload: bytes) -> None:
+    decide(store, clock, signer.public_key, payload, signer.private.sign(payload))
+
+
+def refused(
+    store: SqliteStore,
+    clock: FakeClock,
+    signer: Signer,
+    payload: bytes,
+    signature: bytes | None = None,
+) -> ErrorCode:
+    """The code ``decide`` raises. Checks that it adds one ``refused`` row and changes no other."""
+    before, audit = snapshot(store.conn, *TABLES), rows(store.conn, "audit")
+    if signature is None:
+        signature = signer.private.sign(payload)
+    with pytest.raises(EvalwrightError) as caught:
+        decide(store, clock, signer.public_key, payload, signature)
+    code = caught.value.code
+    assert not store.conn.in_transaction
+    assert snapshot(store.conn, *TABLES) == before
+    *earlier, event = rows(store.conn, "audit")
+    assert earlier == audit
+    assert (event["action"], event["actor"], event["at"]) == ("refused", "user", clock.now())
+    assert json.loads(event["meta"]) == {"reason": code.name.lower(), "method": "gate.decide"}
+    return code
+
+
+@pytest.mark.parametrize("decision", ["accepted", "edited", "rejected"])
+def test_a_valid_decision_is_stored_and_ends_the_task(conn, store, clock, signer, decision):
+    other = add_gate(store)
+    gate_id, task_id = add_gate(store)
+    untouched = [row for row in rows(conn, "gates") if row["id"] == other[0]]
+    payload = signer.payload((gate_id, task_id), decision=decision)
+    signature = signer.private.sign(payload)
+    clock.advance(20)
+
+    decide(store, clock, signer.public_key, payload, signature)
+
+    assert not conn.in_transaction
+    [approval] = rows(conn, "approvals")
+    assert approval["payload"].encode("utf-8") == payload
+    assert base64.b64decode(approval["signature"], validate=True) == signature
+    signed = json.loads(payload)
+    for name in ("kind", "key_id", "nonce", "decision", "note_sha256"):
+        assert approval[name] == signed[name]
+    assert approval["at"] == NOW + 20
+
+    [first, gate] = rows(conn, "gates")
+    assert [first] == untouched
+    assert (gate["status"], gate["decided_at"]) == ("decided", NOW + 20)
+    assert gate["approval_id"] == approval["id"]
+
+    task = store.get_task(task_id)
+    assert (task.state, task.finished_at) == (TaskState.DONE, NOW + 20)
+    assert store.get_task(other[1]).state is TaskState.WAITING_GATE
+
+    [event] = rows(conn, "audit")
+    assert (event["action"], event["task_id"], event["at"]) == ("gate_decided", task_id, NOW + 20)
+    assert json.loads(event["meta"]) == {
+        "gate_id": gate_id,
+        "approval_id": approval["id"],
+        "decision": decision,
+    }
+
+    [score] = rows(conn, "scores")
+    del score["id"]
+    assert score == {
+        "task_id": task_id,
+        "attempt_id": gate["attempt_id"],
+        "name": "gate_decision",
+        "value_num": None,
+        "value_text": decision,
+        "source": "user",
+        "at": NOW + 20,
+    }
+
+
+def test_a_new_decision_replaces_the_one_of_a_tampered_gate(conn, store, clock, signer):
+    gate = add_gate(store)
+    submit(store, clock, signer, signer.payload(gate))
+    [first] = rows(conn, "approvals")
+    with transaction(conn):
+        conn.execute("UPDATE gates SET status = 'tampered'")
+        conn.execute("UPDATE tasks SET state = 'waiting_gate', finished_at = NULL")
+    clock.advance(60)
+
+    submit(store, clock, signer, signer.payload(gate, nonce=OTHER_NONCE, decision="rejected"))
+
+    [kept, second] = rows(conn, "approvals")
+    assert kept == first
+    [row] = rows(conn, "gates")
+    assert (row["status"], row["decided_at"]) == ("decided", NOW + 60)
+    assert row["approval_id"] == second["id"] != first["id"]
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def test_a_signature_by_another_key_is_refused(store, clock, signer):
+    payload = signer.payload(add_gate(store))
+    signature = Signer().private.sign(payload)
+    assert refused(store, clock, signer, payload, signature) is ErrorCode.BAD_SIGNATURE
+
+
+def test_a_payload_changed_after_signing_is_refused(store, clock, signer):
+    payload = signer.payload(add_gate(store))
+    changed = payload.replace(b'"v":1', b'"v":2')
+    assert len(changed) == len(payload) and changed != payload
+    signature = signer.private.sign(payload)
+    assert refused(store, clock, signer, changed, signature) is ErrorCode.BAD_SIGNATURE
+
+
+def test_a_payload_that_names_another_key_is_refused(store, clock, signer):
+    payload = signer.payload(add_gate(store), key_id=Signer().key_id)
+    assert refused(store, clock, signer, payload) is ErrorCode.BAD_SIGNATURE
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"", b"{", b"[]", b"{}", b"\xff", '{"v":1}'.encode("utf-16"), b"[" * 200_000],
+    ids=["empty", "cut", "list", "no fields", "not UTF-8", "UTF-16", "nested too deeply"],
+)
+def test_signed_bytes_that_name_no_key_are_refused(store, clock, signer, payload):
+    add_gate(store)
+    assert refused(store, clock, signer, payload) is ErrorCode.BAD_SIGNATURE
+
+
+@pytest.mark.parametrize("offset", [-301, 301])
+def test_a_payload_over_300_seconds_off_is_stale(store, clock, signer, offset):
+    payload = signer.payload(add_gate(store), ts=NOW + offset)
+    assert refused(store, clock, signer, payload) is ErrorCode.STALE_SIGNATURE
+
+
+@pytest.mark.parametrize("offset", [-300, 300])
+def test_a_payload_exactly_300_seconds_off_is_accepted(store, clock, signer, offset):
+    gate = add_gate(store)
+    submit(store, clock, signer, signer.payload(gate, ts=NOW + offset))
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+@pytest.mark.parametrize("ts", [None, str(NOW), float(NOW), True])
+def test_a_ts_that_is_not_an_integer_is_stale(store, clock, signer, ts):
+    payload = signer.payload(add_gate(store), ts=ts)
+    assert refused(store, clock, signer, payload) is ErrorCode.STALE_SIGNATURE
+
+
+def test_a_used_nonce_is_refused_on_another_gate(store, clock, signer):
+    submit(store, clock, signer, signer.payload(add_gate(store)))
+    payload = signer.payload(add_gate(store))
+    assert refused(store, clock, signer, payload) is ErrorCode.REPLAY
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["known gate", "unknown gate"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"kind": "label_change"},
+        {"kind": None},
+        {"decision": "maybe"},
+        {"decision": None},
+        {"decision": ["accepted"]},
+        {"nonce": None},
+        {"nonce": {}},
+        {"nonce": NONCE[:-1]},
+        {"nonce": NONCE + "\n"},
+        {"note_sha256": None},
+        {"note_sha256": "a note, not its hash"},
+    ],
+    ids=repr,
+)
+def test_what_is_not_a_gate_decision_is_refused_before_any_lookup(
+    store, clock, signer, values, known
+):
+    gate = add_gate(store)
+    payload = signer.payload(gate if known else (UNKNOWN_ID, UNKNOWN_ID), **values)
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("name", ["gate_id", "task_id"])
+@pytest.mark.parametrize("value", [UNKNOWN_ID, 0, -1, 2**63, True, 1.0, "1", None, [1]])
+def test_an_unknown_id_is_not_found(store, clock, signer, name, value):
+    payload = signer.payload(add_gate(store), **{name: value})
+    assert refused(store, clock, signer, payload) is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.parametrize("status", ["decided", "closed"])
+def test_a_gate_that_is_not_open_or_tampered_is_refused(store, clock, signer, status):
+    # The task could still move, so it is the gate's status that is refused.
+    payload = signer.payload(add_gate(store, status))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+def test_a_gate_of_another_task_is_refused(store, clock, signer):
+    (gate_id, _), (_, other_task_id) = add_gate(store), add_gate(store)
+    payload = signer.payload((gate_id, other_task_id))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("state", [TaskState.DONE, TaskState.WAITING_GATE])
+def test_a_tampered_gate_of_a_purged_task_is_refused(store, clock, signer, state):
+    payload = signer.payload(add_gate(store, "tampered", state, purged_at=NOW - 1))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("state", [s for s in TaskState if s is not TaskState.WAITING_GATE])
+def test_an_open_gate_of_a_task_that_is_not_waiting_is_refused(store, clock, signer, state):
+    payload = signer.payload(add_gate(store, state=state))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize(
+    ("values", "code"),
+    [
+        ({"key_id": "0" * 16}, ErrorCode.BAD_SIGNATURE),
+        ({"ts": NOW - 301}, ErrorCode.STALE_SIGNATURE),
+        ({"kind": "label_change"}, ErrorCode.INVALID_STATE),
+        ({"gate_id": UNKNOWN_ID}, ErrorCode.NOT_FOUND),
+    ],
+)
+def test_a_refusal_does_not_use_up_the_nonce(store, clock, signer, values, code):
+    gate = add_gate(store)
+    assert refused(store, clock, signer, signer.payload(gate, **values)) is code
+    submit(store, clock, signer, signer.payload(gate))
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def test_the_signature_is_checked_before_the_time(store, clock, signer):
+    payload = signer.payload(add_gate(store), ts=NOW - 301)
+    signature = Signer().private.sign(payload)
+    assert refused(store, clock, signer, payload, signature) is ErrorCode.BAD_SIGNATURE
+
+
+def test_the_time_is_checked_before_the_nonce(store, clock, signer):
+    submit(store, clock, signer, signer.payload(add_gate(store)))
+    payload = signer.payload(add_gate(store), ts=NOW - 301)
+    assert refused(store, clock, signer, payload) is ErrorCode.STALE_SIGNATURE
+
+
+@pytest.mark.parametrize("values", [{}, {"kind": "label_change"}, {"gate_id": UNKNOWN_ID}])
+def test_the_nonce_is_checked_before_the_kind_and_the_gate(store, clock, signer, values):
+    gate = add_gate(store)
+    submit(store, clock, signer, signer.payload(gate))  # so the gate is decided
+    payload = signer.payload(gate, **values)
+    assert refused(store, clock, signer, payload) is ErrorCode.REPLAY
+
+
+@pytest.mark.parametrize("table", ["approvals", "audit", "scores"])
+def test_a_write_that_fails_undoes_the_others(conn, store, clock, signer, table):
+    """Whichever row can't be added, none is. This is a bug, not a refusal, so isn't audited."""
+    gate = add_gate(store)
+    conn.execute(
+        f"CREATE TRIGGER broken AFTER INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+    before = snapshot(conn, *TABLES, "audit")
+
+    with pytest.raises(sqlite3.IntegrityError, match="broken"):
+        submit(store, clock, signer, signer.payload(gate))
+
+    assert not conn.in_transaction
+    assert snapshot(conn, *TABLES, "audit") == before
