@@ -832,7 +832,7 @@ rather than one run:
 {"v":1,"seq":2,"t_ms":4210,"type":"tool_call","turn":1,"call_id":"c1","tool":"Read","args":"work/files/src/app.py","parent":null}
 {"v":1,"seq":3,"t_ms":4290,"type":"tool_result","call_id":"c1","status":"ok"}
 {"v":1,"seq":4,"t_ms":5110,"type":"tool_call","turn":1,"call_id":"c2","tool":"Bash","args":"curl https://example.com","parent":null}
-{"v":1,"seq":5,"t_ms":5112,"type":"refusal","call_id":"c2","by":"hook","rule":"network"}
+{"v":1,"seq":5,"t_ms":5110,"type":"refusal","call_id":"c2","by":"hook","rule":"unavailable"}
 {"v":1,"seq":6,"t_ms":61000,"type":"turn_end","turn":1,"input_tokens":12000,"output_tokens":900}
 {"v":1,"seq":7,"t_ms":61500,"type":"result","status":"ok","cost_usd":0.41,"num_turns":6}
 {"v":1,"seq":8,"t_ms":61500,"type":"unknown","raw_type":"<as emitted>"}
@@ -890,6 +890,7 @@ tools are Claude Code's.
 - **Order:** lines follow the stream. An event's lines share its `t_ms`.
 - **No line:** the `system` event `init`, which only sets time zero and the task folder, and
   `thinking` and `text` blocks. An `assistant` event with only those still belongs to its turn.
+  Nor does a hook line that matches a call, or a `SubagentStop` line, which has no tool-use ID.
 - **`unknown`:** `raw_type` is the event's `type`, then `/` and its `subtype` when it has one:
   `rate_limit_event`, `system/permission_denied`. For a line that isn't JSON, `raw_type` and
   `t_ms` are both `"unavailable"`.
@@ -904,8 +905,15 @@ tools are Claude Code's.
   outside it stays as given, since a refused read outside the task is evidence.
 - **`tool_result`:** a missing `is_error` means false.
 - **Unmatched call:** `"unmatched":true` is the last key of its line. No other line has the key.
-- **`refusal`:** a permission refusal goes directly after its `tool_result`, and its `rule` is
-  `"unavailable"`. Where a hook or sandbox refusal goes isn't pinned: no recording has one.
+- **`refusal`:** the hook log decides whether evalwright refused a call, the stream whether it ran.
+  A call has at most one, directly after its `tool_result`, or after the call when there is none,
+  with that line's `t_ms` and `rule` `"unavailable"`. `by` is `permission` when the stream has the
+  refusal text, else `hook` when the call has a `denied` hook line. Then a `tool_result` that would
+  be `error` is `denied`, and one that is `ok` stays `ok`: the call ran although the hook refused it.
+  Where a sandbox refusal goes isn't pinned: no recording has one.
+- **Hook line without a call:** any other hook line that matches no call or isn't JSON is an
+  `unknown` with `raw_type` `hook` and `t_ms` `"unavailable"`. They keep the hook log's order and go
+  before the final `cap_hit` and `result`, or last when there is no `result`.
 - **`retry`:** directly before the repeated call. `of` is the call that failed.
 - **`subagent`:** has the keys of a `tool_call`. Calls made inside the sub-agent have its
   `call_id` as `parent`, and the `turn` of the call that started it.
