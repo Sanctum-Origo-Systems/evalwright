@@ -59,7 +59,7 @@ class FakeClient:
     def __init__(self, clock: FakeClock) -> None:
         self._clock = clock
         self.calls: list[tuple[str, dict, int]] = []
-        self.replies: dict[str, list[dict | Exception]] = {}
+        self.replies: dict[str, list[dict | BaseException]] = {}
         self.outages: list[range] = []
         self.on_call: Callable[[str], object] = lambda method: None
 
@@ -71,7 +71,7 @@ class FakeClient:
             raise DaemonNotRunningError(f"no daemon at {elapsed} s")
         replies = self.replies.get(method)
         reply = replies.pop(0) if replies else OK
-        if isinstance(reply, Exception):
+        if isinstance(reply, BaseException):
             raise reply
         return reply
 
@@ -826,6 +826,97 @@ def test_any_other_error_to_a_later_heartbeat_is_raised(attempt):
         attempt.run_only()
     assert raised.value is INVALID_STATE
     assert attempt.client.params("worker.finish") == []
+    assert len(attempt.harness.cancels) == 1
+    assert not attempt.evidence_dir.exists()
+
+
+def assert_raised(attempt: Attempt, error: BaseException) -> None:
+    """Run an attempt that must raise exactly ``error`` and report nothing."""
+    with pytest.raises(type(error)) as raised:
+        attempt.run_only()
+    assert raised.value is error
+    assert not attempt.evidence_dir.exists()
+    assert attempt.client.params("worker.finish") == []
+
+
+def raise_once(call: Callable, error: BaseException) -> Callable:
+    """``call``, except that the first time ``error`` is raised instead."""
+    errors = [error]
+
+    def wrapped(*args):
+        if errors:
+            raise errors.pop()
+        return call(*args)
+
+    return wrapped
+
+
+def in_wait(attempt: Attempt, error: BaseException) -> None:
+    attempt.on_wait = raise_once(attempt.on_wait, error)
+
+
+def in_status(attempt: Attempt, error: BaseException) -> None:
+    attempt.harness.status = raise_once(attempt.harness.status, error)
+
+
+def in_a_later_heartbeat(attempt: Attempt, error: BaseException) -> None:
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.client.replies["worker.heartbeat"] = [OK, error]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("where", [in_wait, in_status, in_a_later_heartbeat])
+def test_an_interrupt_while_the_harness_runs_stops_it_and_is_raised(attempt, where, error):
+    interrupt = error()
+    where(attempt, interrupt)
+    assert_raised(attempt, interrupt)
+    assert len(attempt.harness.started) == 1
+    assert len(attempt.harness.cancels) == 1
+
+
+def test_an_interrupt_while_a_lost_lease_stops_the_harness_stops_it_again(attempt):
+    in_a_later_heartbeat(attempt, LEASE_LOST)
+    interrupt = KeyboardInterrupt()
+    cancel = raise_once(attempt.harness.cancel, interrupt)
+    calls = []
+
+    def logged(handle):
+        calls.append(handle)
+        cancel(handle)
+
+    attempt.harness.cancel = logged
+    assert_raised(attempt, interrupt)
+    assert len(calls) == 2
+    assert [handle for handle, _ in attempt.harness.cancels] == calls[1:]
+
+
+def in_the_first_heartbeat(attempt: Attempt, monkeypatch, error: BaseException) -> None:
+    attempt.client.replies["worker.heartbeat"] = [error]
+
+
+def in_version(attempt: Attempt, monkeypatch, error: BaseException) -> None:
+    attempt.harness.version = raise_once(attempt.harness.version, error)
+
+
+def in_the_preparation(attempt: Attempt, monkeypatch, error: BaseException) -> None:
+    prepare = raise_once(runner.prepare_harness_folders, error)
+    monkeypatch.setattr(runner, "prepare_harness_folders", prepare)
+
+
+def in_start(attempt: Attempt, monkeypatch, error: BaseException) -> None:
+    attempt.harness.start = raise_once(attempt.harness.start, error)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit, ValueError])
+@pytest.mark.parametrize(
+    "where", [in_the_first_heartbeat, in_version, in_the_preparation, in_start]
+)
+def test_an_error_before_the_harness_has_started_stops_nothing(attempt, monkeypatch, where, error):
+    early = error()
+    where(attempt, monkeypatch, early)
+    assert_raised(attempt, early)
+    assert attempt.harness.started == []
+    assert attempt.harness.cancels == []
 
 
 def normal(attempt: Attempt) -> None:

@@ -105,8 +105,9 @@ def run_attempt(
     the outcome is ``error``. Otherwise it's ``ok``: how the harness ended isn't judged here yet.
 
     If the lease is lost while the harness runs, the harness is stopped, and there is no evidence
-    and no finish. Any other error from the daemon, the harness or the staging is raised, and
-    then the lease runs out.
+    and no finish. An error or an interrupt while the harness runs stops the harness as well, and
+    is then raised. Any other error from the daemon, the harness or the staging is raised, and then
+    the lease runs out.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
@@ -138,9 +139,13 @@ def run_attempt(
         return
 
     handle = harness.start(ctx.run_spec)
-    if not _watch(ctx, harness, handle, daemon, clock, wait):
+    try:
+        if not _watch(ctx, harness, handle, daemon, clock, wait):
+            harness.cancel(handle)
+            return
+    except BaseException:  # an interrupt too: nobody else would stop the harness
         harness.cancel(handle)
-        return
+        raise
     scope = None
     if ctx.fixture:
         after = snapshot_scope(ctx.run_spec.task_dir)
