@@ -170,7 +170,7 @@ params. `error.data` may hold `{check, hint}`, never content or secrets.
 | 1016 | `TRAJECTORY_INCOMPLETE` | A required event is missing or the stream didn't parse; the attempt fails |
 | 1017 | `EVAL_REGRESSION` | A metric fell below its baseline beyond tolerance; `data.check` names it |
 | 1018 | `EVIDENCE_MISSING` | An evidence file is missing, changed, unsafe or unlisted at finish |
-| 1019 | `SANDBOX_OFF` | The harness reported its sandbox off for a class that needs it; the passing self-test for that key is marked failed |
+| 1019 | `SANDBOX_OFF` | The harness reported its sandbox off for a class that needs it; a failing self-test row is added for that key |
 
 Code 1015 is reserved for a later budget error.
 
@@ -299,7 +299,7 @@ they never open a user gate.
 - **Retryable** (real tasks; fixture tasks retry only `worker_lost` and `lease_lost`, see
   [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, `lease_lost`, transient provider
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
-  spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`, `SANDBOX_OFF`.
+  spec, wall clock cap hit, turn cap hit, cancelled, `EVIDENCE_MISSING`, `SANDBOX_OFF`.
 - **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
   process's start time) and the harness process group (`harness_pgid`). The runner starts the
   harness through the internal launcher `evalwright launch <pgid file> -- <harness argv>`,
@@ -583,9 +583,11 @@ only if every row holds:
 | A user- or project-level setting that would allow a denied tool | doesn't apply |
 | evalwright's own hooks | DO fire, lines in `hooks.jsonl` |
 
-The result is stored keyed on harness version, `policy_hash()` and auth path. Dispatch to an
-endpoint without a passing self-test for that key is `SELFTEST_REQUIRED`. A changed settings
-template changes the policy hash and needs a new self-test. Doctor warns when the installed
+The result is stored keyed on harness version, `policy_hash()` and auth path. Whether a class
+needs the sandbox is part of the generated settings, so the policy hash differs and each kind of
+class has its own self-test. Every result, and every `SANDBOX_OFF`, adds a `selftests` row;
+dispatch reads only the newest row for the key, and unless it passed, dispatch is
+`SELFTEST_REQUIRED`. A changed settings template changes the policy hash and needs a new self-test. Doctor warns when the installed
 version differs from the pinned `tested_version`.
 
 ## Claude Code adapter
@@ -593,7 +595,8 @@ version differs from the pinned `tested_version`.
 The first adapter (FR-8), as measured on Claude Code 2.1.358 in the Phase 1 spike. A new
 pinned version repeats the self-test and the recordings.
 
-- **Command:** `claude -p <prompt> --output-format stream-json --verbose --max-turns <cap>
+- **Command** (its stream is read as in [Claude Code stream map](#claude-code-stream-map)):
+  `claude -p <prompt> --output-format stream-json --verbose --max-turns <cap>
   --tools <class tools> --permission-mode dontAsk --setting-sources "" --strict-mcp-config
   --mcp-config <task>/run/mcp.json --settings <task>/run/settings.json`, cwd `work/`, stdout to
   `run/harness.jsonl`. `--max-turns` works although `--help` doesn't list it. Never `--bare`:
@@ -621,8 +624,8 @@ pinned version repeats the self-test and the recordings.
   bubblewrap and socat. With one missing, the harness turns the sandbox off with only a
   warning on stderr and runs on. Its init event says `"sandbox_enabled": false`. The adapter
   reads that event first: for a class that needs the sandbox, when it is off the runner kills
-  the harness group, the attempt ends `error` with `SANDBOX_OFF` (not retried), and the stored
-  self-test for that key is marked failed, so the next dispatch is `SELFTEST_REQUIRED`.
+  the harness group, the attempt ends `error` with `SANDBOX_OFF` (not retried), and a failing
+  self-test row is added for that key, so the next dispatch is `SELFTEST_REQUIRED`.
 - **Open (owner decision):** this machine has bubblewrap but not socat, so the sandbox can't
   start, and a class that needs it can't dispatch. The options: install socat (an admin step,
   against "No system packages"), keep classes to commands the harness parses, or run the
@@ -646,7 +649,10 @@ pinned version repeats the self-test and the recordings.
   `agent_transcript_path`). A call the settings refuse gets `PreToolUse` and no `PostToolUse`.
   A sub-agent's calls carry its `agent_id`.
 
-**Stream map for 2.1.358** (what `trajectory()` reads):
+## Claude Code stream map
+
+What the Claude Code adapter's `trajectory()` reads, measured on 2.1.358. The
+[Trajectory format](#trajectory-format) is what it writes.
 
 - An `assistant` event's `tool_use` block is a `tool_call`. A `user` event's `tool_result`
   block with the same ID is its `tool_result`. The sub-agent tool is named `Agent` in the
@@ -654,16 +660,19 @@ pinned version repeats the self-test and the recordings.
 - A refusal is a `tool_result` with `is_error: true` and the text "Permission to use … has been
   denied" or "… denied by your permission settings". It maps to `tool_result` `denied` plus
   `refusal` `by: permission`, and the `result` event lists it in `permission_denials`.
-- There is no turn event. A turn is one `assistant` message and the `user` message holding its
-  results; its tokens come from that message's `usage`.
+- There is no turn event. A turn is one `assistant` message and, when it called tools, the
+  `user` message holding their results; the last `assistant` message, with no tool call, is a
+  turn on its own. `turn_end`'s tokens come from that message's `usage`, summed the same way
+  as `Usage.input_tokens` below, so the turns add up to the run.
 - The final `result` event gives `Usage`: `total_cost_usd`, `num_turns`, `duration_ms` and the
   model. `input_tokens` is the sum of `usage.input_tokens`, `cache_read_input_tokens` and
   `cache_creation_input_tokens`: deliberately every input token the model read, cached or not,
   so runs compare across endpoints with and without caching. Most of it is served from the
   cache, and the split stays in `run/harness.jsonl`.
 - At the turn cap the `result` has `subtype: error_max_turns` and `terminal_reason: max_turns`,
-  and the process exits 1. That is `cap_hit` followed by `result`. `num_turns` can be one more
-  than the cap.
+  and the process exits 1. That is `cap_hit` followed by `result`, and the attempt is
+  classed as the turn cap hit, not as a harness non-zero exit. `num_turns` can be one more than
+  the cap.
 - `rate_limit_event` and other types become `unknown`, counted.
 
 ## Trajectory format
