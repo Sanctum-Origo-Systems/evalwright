@@ -11,6 +11,8 @@ from pathlib import Path
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.cli.init import InitError, init_home
 from evalwright.core.errors import EvalwrightError, exit_code
+from evalwright.security.keystore import KeyStoreError
+from evalwright.security.tty import NoTerminalError
 
 
 def _versions() -> dict[str, object]:
@@ -44,7 +46,9 @@ def _failure(error: Exception) -> tuple[int, str]:
     """The exit code for an error, and what to print: what failed, then a hint."""
     if isinstance(error, EvalwrightError):
         return exit_code(error.code), error.message
-    if isinstance(error, InitError):
+    if isinstance(error, NoTerminalError):
+        return 5, str(error)
+    if isinstance(error, (InitError, KeyStoreError)):
         return 1, str(error)
     if isinstance(error, OSError) and error.filename is not None:
         return 1, f"{error.filename}: {error.strerror}: check that path and its permissions"
