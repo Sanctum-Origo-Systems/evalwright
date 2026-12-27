@@ -1,0 +1,108 @@
+"""The harness seam of SPEC.md#harness-adapter-contract: the protocol and the types it uses."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Protocol
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """Everything an adapter needs for one run. It never reads labels or config."""
+
+    task_dir: Path  # the task folder; the harness runs in task_dir / "work"
+    prompt: str  # rendered class template, inputs inside an untrusted-data block
+    turn_cap: int
+    allowed_tools: tuple[str, ...]
+    endpoint_env: Mapping[str, str]  # only the endpoint's variables, chosen by the daemon
+    mcp_config: Path  # run/mcp.json, the MCP bridge config (holds only the bridge token)
+    sandbox: bool  # the class needs the sandbox; set by the daemon from the class and config
+    evidence_dir: Path
+
+
+@dataclass(frozen=True)
+class Usage:
+    """What a run used. A value the harness doesn't report is ``None``, never zero."""
+
+    cost_usd: float | None
+    input_tokens: int | None
+    output_tokens: int | None
+    duration_ms: int | None
+    num_turns: int | None
+    model: str | None
+    harness_version: str
+
+
+@dataclass(frozen=True)
+class RunResult:
+    exit_code: int | None  # None when killed
+    usage: Usage
+    transcript: Path  # run/harness.jsonl
+
+
+@dataclass(frozen=True)
+class RunHandle:
+    """A started run. Its files, ``run/harness.pgid`` included, are found from ``task_dir``."""
+
+    task_dir: Path
+    started_at: int  # Unix seconds
+
+
+@dataclass(frozen=True)
+class RunStatus:
+    state: Literal["running", "exited", "killed"]
+    exit_code: int | None = None  # set only when exited
+
+
+@dataclass(frozen=True)
+class Trajectory:
+    """The lines of ``trajectory.jsonl`` as objects, in order (SPEC.md#trajectory-format)."""
+
+    events: tuple[Mapping[str, object], ...]
+
+
+@dataclass(frozen=True)
+class SelfTestReport:
+    """What the ``selftests`` row needs from a self-test. The caller hashes ``report``."""
+
+    passed: bool
+    report: str  # one line of JSON
+    cost_usd: float | None
+
+
+class Harness(Protocol):
+    """An agent harness behind one small contract."""
+
+    name: str
+
+    def start(self, run: RunSpec) -> RunHandle:
+        """Start the harness and return without waiting for it."""
+        ...
+
+    def status(self, h: RunHandle) -> RunStatus:
+        """Whether the run is still going, exited with a code, or was killed."""
+        ...
+
+    def collect(self, h: RunHandle) -> RunResult:
+        """The exit code, usage and transcript of a run that has ended."""
+        ...
+
+    def trajectory(self, h: RunHandle) -> Trajectory:
+        """The run's events. A completed run's last event is its ``result``."""
+        ...
+
+    def cancel(self, h: RunHandle, grace_s: int = 10) -> None:
+        """Send TERM to the run's process group, then KILL after ``grace_s`` seconds."""
+        ...
+
+    def self_test(self, home: Path, tools: tuple[str, ...], sandbox: bool) -> SelfTestReport:
+        """Check that the confinement policy for these tools holds."""
+        ...
+
+    def version(self) -> str:
+        """The installed harness's version."""
+        ...
+
+    def policy_hash(self, tools: tuple[str, ...], sandbox: bool) -> str:
+        """A hash of the settings and flags the harness would run with."""
+        ...
