@@ -186,6 +186,22 @@ def test_signed_payload_example_is_canonical():
     assert one_line == json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
+def test_socket_path_limits_add_up():
+    config = _sections(SPEC.read_text())["Config"]
+    rule = re.search(
+        r"at most (\d+)\s+bytes on macOS and (\d+) on Linux.*?plus `(/[^`]+)` \((\d+) bytes\)"
+        r".*?up to\s+(\d+) bytes on macOS and (\d+) on Linux",
+        config,
+        re.S,
+    )
+    assert rule, "the Config section no longer states the socket path limits"
+    mac, linux, suffix, suffix_len, mac_home, linux_home = rule.groups()
+    assert (int(mac), int(linux)) == (103, 107)  # sun_path is 104 and 108, with the NUL
+    assert len(suffix.encode()) == int(suffix_len)
+    assert int(mac_home) == int(mac) - int(suffix_len)
+    assert int(linux_home) == int(linux) - int(suffix_len)
+
+
 def test_section_anchors_are_unique():
     headings = re.findall(r"(?m)^##+ (.+)$", SPEC.read_text())
     slugs = [_slug(heading) for heading in headings]

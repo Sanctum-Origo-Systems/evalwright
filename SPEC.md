@@ -761,6 +761,15 @@ same names. An endpoint may add `env` (the provider variables it passes to the h
 `classes`.
 Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
 
+**Socket path length.** A Unix socket path must fit the platform's `sun_path`: at most 103
+bytes on macOS and 107 on Linux, encoded, plus the terminating NUL. The default socket is the
+home folder plus `/evalwright/evalwright.sock` (27 bytes), so it fits for a home folder of up to
+76 bytes on macOS and 80 on Linux. A longer path, from `socket:` or `--home`, is a config error,
+checked before anything binds or connects: `evalwright init`, `daemon`, `doctor` and every
+command that needs the daemon fail with exit 1 and one line naming the path, its length and the
+limit, with the hint to set `socket:` in `config.yaml` to a shorter path. Doctor reports it as
+the `socket_path` check. Never a raw `OSError`.
+
 ## Store schema
 
 FR-4 turns this into `store/migrations/0001_init.sql`. Pragmas on every connect:
