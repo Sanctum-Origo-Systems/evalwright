@@ -3,6 +3,7 @@
 Nothing here waits: the fake ``wait`` moves the fake clock on.
 """
 
+import copy
 import dataclasses
 import hashlib
 import json
@@ -17,10 +18,12 @@ import pytest
 
 from evalwright.adapters.base import RunSpec, RunStatus, SelfTestReport, Trajectory, Usage
 from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.cli.client import ClientError, DaemonNotRunningError
 from evalwright.cli.launch import process_start_time
 from evalwright.cli.main import build_parser
 from evalwright.config.load import Config
 from evalwright.core.clock import FakeClock
+from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.mcp.worker_server import server_from_env
 from evalwright.worker import runner
 from evalwright.worker.runner import AttemptContext, run_attempt
@@ -36,18 +39,41 @@ EVENTS = ({"v": 1, "seq": 1, "t_ms": 0, "type": "result", "status": "ok"},)
 SUMMARY = {"schema": 1, "source": "claude_stream", "complete": 1, "turns": 6, "caps_hit": None}
 GRADES = [{"grader": "schema", "version": 1, "passed": True, "value": 1.0, "detail": "café"}]
 LEFTOVERS = ("harness.pgid", "harness.jsonl", "hooks.jsonl")
+FIRST_HEARTBEAT = {"attempt_id": 41, "auth": {"token": RUNNER_TOKEN}}
+OK = {"ok": True}
+CANCELLED = {"ok": True, "cancelled": True}
+DOWN = DaemonNotRunningError("no daemon is running")
+BAD_TOKEN = EvalwrightError(ErrorCode.BAD_TOKEN)
+LEASE_LOST = EvalwrightError(ErrorCode.LEASE_LOST)
+INVALID_STATE = EvalwrightError(ErrorCode.INVALID_STATE)
+FOREVER = 1_000_000
 
 
 class FakeClient:
-    """Records each call to the daemon, with the time it was made."""
+    """Records each call to the daemon, with the time it was made.
+
+    A call gets the next of its method's ``replies``, where an exception is raised, and ``OK``
+    once they are used up. During an outage, in seconds since the start, no call gets a reply.
+    """
 
     def __init__(self, clock: FakeClock) -> None:
         self._clock = clock
         self.calls: list[tuple[str, dict, int]] = []
+        self.replies: dict[str, list[dict | Exception]] = {}
+        self.outages: list[range] = []
+        self.on_call: Callable[[str], object] = lambda method: None
 
     def call(self, method, params):
-        self.calls.append((method, params, self._clock.now()))
-        return {"ok": True}
+        self.calls.append((method, copy.deepcopy(params), self._clock.now()))
+        elapsed = self._clock.now() - START
+        self.on_call(method)
+        if any(elapsed in outage for outage in self.outages):
+            raise DaemonNotRunningError(f"no daemon at {elapsed} s")
+        replies = self.replies.get(method)
+        reply = replies.pop(0) if replies else OK
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
     def params(self, method: str) -> list[dict]:
         return [params for name, params, _ in self.calls if name == method]
@@ -80,6 +106,18 @@ class WritingHarness(FakeHarness):
     def trajectory(self, h):
         self.read.append("trajectory")
         return super().trajectory(h)
+
+
+class UseLog:
+    """Passes everything on to a harness, and records which of its attributes were used."""
+
+    def __init__(self, harness: FakeHarness) -> None:
+        self._harness = harness
+        self.used: list[str] = []
+
+    def __getattr__(self, name):
+        self.used.append(name)
+        return getattr(self._harness, name)
 
 
 class Attempt:
@@ -156,10 +194,20 @@ class Attempt:
         self.groups[pgid] = started_at
         (self.task_dir / "run/harness.pgid").write_text(f"{pgid} {started_at}")
 
+    def leave_files(self) -> None:
+        """What an earlier attempt leaves behind."""
+        for name in LEFTOVERS:
+            (self.task_dir / "run" / name).write_text(f"{OLD_GROUP} 5")
+        (self.task_dir / "artifacts/review.md").write_text("from attempt 1")
+
+    def run_only(self, graders=None) -> None:
+        """Run the attempt, whatever it sends."""
+        run_attempt(self.ctx, self.harness, self.client, self.clock, self.wait, graders)
+
     def run(self, graders=None) -> dict:
         """Run the attempt and return the params of its one ``worker.finish``, the last call."""
         done = len(self.client.params("worker.finish"))
-        run_attempt(self.ctx, self.harness, self.client, self.clock, self.wait, graders)
+        self.run_only(graders)
         finishes = self.client.params("worker.finish")
         assert len(finishes) == done + 1
         assert self.client.calls[-1][0] == "worker.finish"
@@ -192,6 +240,14 @@ def listed(finish: dict) -> list[str]:
 
 def read_json(path: Path) -> object:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def tree(folder: Path) -> dict[str, bytes | None]:
+    """Every entry below a folder, with a file's bytes."""
+    return {
+        str(path.relative_to(folder)): path.read_bytes() if path.is_file() else None
+        for path in folder.rglob("*")
+    }
 
 
 def test_a_normal_run_starts_once_and_sends_one_finish(attempt):
@@ -274,7 +330,8 @@ def test_what_an_earlier_attempt_left_in_run_is_gone_before_the_start(attempt):
     attempt.on_wait = on_wait
     attempt.run()
     assert left == []
-    assert [beat["harness_pgid"] for beat in attempt.client.params("worker.heartbeat")] == [GROUP]
+    beats = attempt.client.params("worker.heartbeat")
+    assert [beat.get("harness_pgid") for beat in beats] == [None, GROUP]
 
 
 def assert_not_started(attempt: Attempt, finish: dict) -> None:
@@ -373,7 +430,7 @@ def test_a_second_attempt_has_nothing_of_the_first(attempt, tmp_path, leave):
 
 def test_no_heartbeat_is_sent_without_a_process_group(attempt):
     attempt.run()
-    assert attempt.client.params("worker.heartbeat") == []
+    assert attempt.client.params("worker.heartbeat") == [FIRST_HEARTBEAT]
 
 
 def test_the_first_heartbeat_comes_when_the_group_is_on_disk_and_names_it(attempt):
@@ -386,17 +443,20 @@ def test_the_first_heartbeat_comes_when_the_group_is_on_disk_and_names_it(attemp
     attempt.on_wait = on_wait
     attempt.run()
     assert attempt.client.params("worker.heartbeat") == [
+        FIRST_HEARTBEAT,
         {
             "attempt_id": 41,
             "auth": {"token": RUNNER_TOKEN},
             "harness_pgid": GROUP,
             "harness_started_at": GROUP_STARTED_AT,
-        }
+        },
     ]
-    assert attempt.client.times("worker.heartbeat") == [7]
+    assert attempt.client.times("worker.heartbeat") == [0, 7]
 
 
-@pytest.mark.parametrize(("heartbeat_s", "times"), [(13, [0, 13, 26, 39, 52]), (25, [0, 25, 50])])
+@pytest.mark.parametrize(
+    ("heartbeat_s", "times"), [(13, [0, 0, 13, 26, 39, 52]), (25, [0, 0, 25, 50])]
+)
 def test_heartbeats_are_as_far_apart_as_the_context_says(attempt, heartbeat_s, times):
     attempt.change(heartbeat_s=heartbeat_s)
     attempt.harness.on_start = lambda task: attempt.write_group()
@@ -610,3 +670,238 @@ def test_a_killed_run_is_over_too(attempt, monkeypatch):
     monkeypatch.setattr(attempt.harness, "status", lambda handle: RunStatus("killed"))
     attempt.run()
     assert attempt.client.times("worker.finish") == [0]
+
+
+def test_the_daemon_is_asked_before_anything_is_touched(attempt):
+    attempt.leave_files()
+    attempt.harness = UseLog(attempt.harness)
+    before = tree(attempt.home)
+    seen = []
+    attempt.client.on_call = lambda method: seen.append(
+        (method, list(attempt.harness.used), tree(attempt.home) == before)
+    )
+    attempt.run()
+    assert seen[0] == ("worker.heartbeat", [], True)
+    assert attempt.client.params("worker.heartbeat")[0] == FIRST_HEARTBEAT
+
+
+@pytest.mark.parametrize(
+    ("replies", "times"), [([DOWN, DOWN], [0, 5, 10]), ([BAD_TOKEN], [0, 5]), ([OK], [0])]
+)
+def test_the_run_starts_once_a_first_heartbeat_is_accepted(attempt, replies, times):
+    attempt.client.replies["worker.heartbeat"] = list(replies)
+    assert attempt.run()["outcome"] == "ok"
+    assert attempt.client.times("worker.heartbeat") == times
+    assert attempt.client.times("worker.finish") == [times[-1] + DURATION_S]
+
+
+def assert_refused(attempt: Attempt, error: type[Exception]) -> Exception:
+    """Run an attempt that must raise before it has touched anything."""
+    attempt.leave_files()
+    attempt.harness = UseLog(attempt.harness)
+    before = tree(attempt.home)
+    with pytest.raises(error) as raised:
+        attempt.run_only()
+    assert attempt.harness.used == []
+    assert tree(attempt.home) == before  # and so there is no evidence folder
+    assert attempt.client.params("worker.finish") == []
+    return raised.value
+
+
+@pytest.mark.parametrize(
+    ("replies", "times"),
+    [
+        ([BAD_TOKEN, BAD_TOKEN], [0, 5]),
+        ([BAD_TOKEN, DOWN, BAD_TOKEN], [0, 5, 10]),
+        ([DOWN, BAD_TOKEN, BAD_TOKEN], [0, 5, 10]),
+        ([BAD_TOKEN, LEASE_LOST], [0, 5]),
+        ([LEASE_LOST], [0]),
+        ([INVALID_STATE], [0]),
+    ],
+)
+def test_a_refused_first_heartbeat_is_raised_and_nothing_has_changed(attempt, replies, times):
+    attempt.client.replies["worker.heartbeat"] = list(replies)
+    assert assert_refused(attempt, EvalwrightError) is replies[-1]
+    assert attempt.client.times("worker.heartbeat") == times
+
+
+@pytest.mark.parametrize(("lease_ttl_s", "last"), [(1500, 1500), (12, 10)])
+def test_the_runner_gives_up_when_no_first_heartbeat_gets_a_reply(attempt, lease_ttl_s, last):
+    attempt.change(lease_ttl_s=lease_ttl_s)
+    attempt.client.outages = [range(FOREVER)]
+    error = assert_refused(attempt, ClientError)
+    assert str(error) == f"no daemon at {last} s"
+    assert attempt.client.times("worker.heartbeat") == list(range(0, last + 1, 5))
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+def test_a_task_cancelled_before_the_start_is_only_reported(attempt, fixture):
+    attempt.change(fixture=fixture)
+    attempt.leave_files()
+    before = tree(attempt.task_dir)
+    attempt.client.replies["worker.heartbeat"] = [CANCELLED]
+    finish = attempt.run()
+    assert attempt.harness.started == []
+    assert tree(attempt.task_dir) == before
+    assert finish["outcome"] == "cancelled"
+    assert finish["error_code"] is None
+    assert finish["trajectory"]["complete"] == 0
+    assert finish["usage"]["harness_version"] == "1.2.3"
+    assert "gate" not in finish
+    assert finish.get("grades") == ([] if fixture else None)
+    assert listed(finish) == ["run.json", "scores.json", "trajectory.jsonl"]
+    assert read_json(attempt.evidence_dir / "run.json")["outcome"] == "cancelled"
+
+
+def assert_lease_lost(attempt: Attempt, at: int) -> None:
+    """Run an attempt that must stop its harness at ``at`` seconds and report nothing."""
+    attempt.run_only()
+    assert attempt.clock.now() - START == at
+    assert len(attempt.harness.cancels) == 1
+    assert attempt.harness.read == []
+    assert not attempt.evidence_dir.exists()
+    assert attempt.client.params("worker.finish") == []
+
+
+@pytest.mark.parametrize("error", [LEASE_LOST, BAD_TOKEN])
+@pytest.mark.parametrize(("accepted", "at"), [(1, 0), (2, 13), (4, 39)])
+def test_a_heartbeat_that_says_the_lease_is_lost_stops_the_harness(attempt, error, accepted, at):
+    attempt.change(heartbeat_s=13)
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.client.replies["worker.heartbeat"] = [OK] * accepted + [error]
+    assert_lease_lost(attempt, at)
+    assert len(attempt.client.params("worker.heartbeat")) == accepted + 1
+
+
+@pytest.mark.parametrize("has_group", [True, False])
+@pytest.mark.parametrize("lease_ttl_s", [30, DURATION_S - 1])
+def test_an_outage_longer_than_the_lease_stops_the_harness(attempt, lease_ttl_s, has_group):
+    """With 59 s, the harness exits by itself in the same second."""
+    attempt.change(heartbeat_s=13, lease_ttl_s=lease_ttl_s)
+    if has_group:
+        attempt.harness.on_start = lambda task: attempt.write_group()
+        attempt.on_wait = lambda elapsed: attempt.groups.clear() if elapsed == DURATION_S else None
+    attempt.client.outages = [range(1, FOREVER)]
+    assert_lease_lost(attempt, lease_ttl_s + 1)
+
+
+def test_no_heartbeat_is_sent_once_the_lease_has_run_out(attempt):
+    """One wait takes far too long, so a heartbeat is due as well."""
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.on_wait = lambda elapsed: attempt.clock.advance(2000)
+    assert_lease_lost(attempt, 2001)
+    assert attempt.client.times("worker.heartbeat") == [0, 0]
+
+
+def test_the_lease_counts_from_when_the_heartbeat_was_sent(attempt):
+    """The daemon may have extended it then, long before the reply was here."""
+    attempt.change(lease_ttl_s=30)
+    attempt.client.on_call = lambda method: attempt.clock.advance(10)
+    assert_lease_lost(attempt, 31)
+
+
+@pytest.mark.parametrize(
+    ("outages", "accepted"),
+    [
+        ([range(5, 30)], [0, 0, 30, 40, 50, 60]),
+        ([range(5, 30), range(31, 60)], [0, 0, 30, 60]),  # 54 s together
+    ],
+)
+def test_outages_shorter_than_the_lease_do_not_stop_the_harness(attempt, outages, accepted):
+    attempt.change(heartbeat_s=10, lease_ttl_s=35)
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.on_wait = lambda elapsed: attempt.groups.clear() if elapsed == DURATION_S else None
+    attempt.client.outages = outages
+    assert attempt.run()["outcome"] == "ok"
+    assert attempt.harness.cancels == []
+    times = attempt.client.times("worker.heartbeat")
+    assert times == [0, 0, 10, 20, 30, 40, 50, 60]
+    assert [at for at in times if not any(at in outage for outage in outages)] == accepted
+
+
+def test_any_other_error_to_a_later_heartbeat_is_raised(attempt):
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.client.replies["worker.heartbeat"] = [OK, INVALID_STATE]
+    with pytest.raises(EvalwrightError) as raised:
+        attempt.run_only()
+    assert raised.value is INVALID_STATE
+    assert attempt.client.params("worker.finish") == []
+
+
+def normal(attempt: Attempt) -> None:
+    pass
+
+
+def not_ready(attempt: Attempt) -> None:
+    (attempt.task_dir / "run/harness.pgid").mkdir()
+
+
+def cancelled(attempt: Attempt) -> None:
+    attempt.client.replies["worker.heartbeat"] = [CANCELLED]
+
+
+@pytest.mark.parametrize(
+    ("make", "outcome", "first"),
+    [(normal, "ok", DURATION_S), (not_ready, "error", 0), (cancelled, "cancelled", 0)],
+)
+def test_only_the_call_is_repeated_when_a_finish_gets_no_reply(
+    attempt, monkeypatch, make, outcome, first
+):
+    make(attempt)
+    attempt.client.replies["worker.finish"] = [DOWN, DOWN]
+    steps = []
+
+    def log(name, step):
+        def logged(*args):
+            steps.append(name)
+            return step(*args)
+
+        return logged
+
+    for name in ["stage_evidence", "seal_evidence"]:
+        monkeypatch.setattr(runner, name, log(name, getattr(runner, name)))
+    attempt.run_only(graders=log("graders", lambda evidence_dir, trajectory: GRADES))
+    assert steps == ["stage_evidence", "graders", "seal_evidence"]
+    assert [method for method, _, _ in attempt.client.calls[-3:]] == ["worker.finish"] * 3
+    assert attempt.client.times("worker.finish") == [first, first + 5, first + 10]
+    one, two, three = attempt.client.params("worker.finish")
+    assert one == two == three
+    assert one["outcome"] == outcome
+
+
+def test_the_runner_gives_up_when_no_finish_gets_a_reply(attempt):
+    attempt.change(lease_ttl_s=72)
+    attempt.client.outages = [range(1, FOREVER)]
+    sent = []
+    attempt.client.on_call = lambda method: sent.append(tree(attempt.home / "evidence"))
+    with pytest.raises(ClientError, match="no daemon at 70 s"):
+        attempt.run_only()
+    assert attempt.client.times("worker.heartbeat") == [0]
+    assert attempt.client.times("worker.finish") == [60, 65, 70]
+    assert "uid-1/run.json" in sent[1]
+    assert tree(attempt.home / "evidence") == sent[1]
+
+
+def test_the_first_finish_is_sent_even_when_the_lease_has_run_out(attempt):
+    attempt.client.outages = [range(1, FOREVER)]
+    with pytest.raises(ClientError):
+        attempt.run_only(graders=lambda evidence_dir, trajectory: attempt.clock.advance(2000) or [])
+    assert attempt.client.times("worker.finish") == [DURATION_S + 2000]
+    assert attempt.clock.now() - START == DURATION_S + 2000  # and there was no wait after it
+
+
+@pytest.mark.parametrize("error", [LEASE_LOST, BAD_TOKEN])
+@pytest.mark.parametrize("unanswered", [0, 1])
+def test_a_finish_after_the_lease_was_lost_is_dropped(attempt, error, unanswered):
+    attempt.client.replies["worker.finish"] = [DOWN] * unanswered + [error]
+    attempt.run_only()
+    assert len(attempt.client.params("worker.finish")) == unanswered + 1
+    assert (attempt.evidence_dir / "run.json").exists()
+
+
+def test_any_other_error_to_a_finish_is_raised_at_once(attempt):
+    attempt.client.replies["worker.finish"] = [INVALID_STATE]
+    with pytest.raises(EvalwrightError) as raised:
+        attempt.run_only()
+    assert raised.value is INVALID_STATE
+    assert len(attempt.client.params("worker.finish")) == 1
