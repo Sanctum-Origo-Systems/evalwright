@@ -736,7 +736,9 @@ What the Claude Code adapter's `trajectory()` reads, measured on 2.1.358. The
 Each adapter's `trajectory()` reads `run/harness.jsonl` and `run/hooks.jsonl` and builds
 `trajectory.jsonl`, which the runner writes into the evidence folder and then copies to
 `artifacts/` by the staging step in [finalize](#finalize). One JSON object per line, metadata only: argument summaries
-truncated to 200 characters and redacted, file contents never copied. Schema version 1:
+redacted, then truncated to 200 characters, file contents never copied. [Trajectory
+lines](#trajectory-lines) pins each line's exact form. Schema version 1, one example per form
+rather than one run:
 
 ```json
 {"v":1,"seq":1,"t_ms":0,"type":"turn_start","turn":1}
@@ -750,18 +752,20 @@ truncated to 200 characters and redacted, file contents never copied. Schema ver
 ```
 
 Types: `turn_start`, `turn_end`, `tool_call`, `tool_result` (`status`: `ok`, `error`,
-`denied`), `refusal` (`by`: `hook`, `permission`, `sandbox`), `retry`, `subagent` (with `parent`
-linking to the call that started it), `cap_hit`, `result`, `unknown`.
+`denied`), `refusal` (`by`: `hook`, `permission`, `sandbox`), `retry`, `subagent` (in place of the
+`tool_call` that starts a sub-agent), `cap_hit`, `result`, `unknown`.
 
 Normalization:
 
 1. Parse line by line. A line that isn't JSON, or a type the pinned version's map doesn't know,
-   becomes `unknown` with `raw_type` and is counted. Never dropped.
+   becomes `unknown` with `raw_type` and is counted. Never dropped: the only known input that
+   writes no line is named in [Trajectory lines](#trajectory-lines).
 2. Join hook lines to stream blocks by tool-use ID; a `tool_call` without a `tool_result` is
    marked unmatched.
 3. Counters: tool errors, refusals, retries (the same call after an error), repeated reads (the
    same path read again with no write between), loops (the same tool and arguments 3 or more
-   times in a row), caps hit, sub-agents with their parent call.
+   times in a row), caps hit, sub-agents with their parent call. "The same call" compares the
+   full input, never the `args` summary.
 4. `tests_before_done`: true when a test command the class lists ran after the last write and
    before the final `result`; NULL when the class lists none.
 5. Required: the final `result` event. Missing means `complete = 0` and `TRAJECTORY_INCOMPLETE`.
@@ -770,8 +774,9 @@ Normalization:
    it is `null`/NULL. The one exception is `tests_before_done`, where NULL means the class lists
    no test command: when the class lists one, the value is always computed, 1 or 0.
 7. Contract test per pinned harness version: three sanitized recordings,
-   `tests/fixtures/streams/<harness>-<version>-{normal,multitool,termination}.jsonl`, give their
-   golden `trajectory.jsonl`. A new harness version needs new recordings and a passing contract
+   `tests/fixtures/streams/<harness>-<version>-{normal,multitool,termination}.jsonl`, with an
+   empty hooks file, give their golden trajectory, the `<same name>.trajectory.jsonl` beside
+   each. A new harness version needs new recordings and a passing contract
    test before it can dispatch.
 
 **Recordings are sanitized before they're committed.** A recorded stream carries the working
@@ -781,6 +786,56 @@ the test fails on a planted home path, user name or session ID.
 
 The trajectory can't show the model's reasoning, context compaction, the harness's system
 prompt or retries inside one turn. Graders don't assume them, and every eval report says so.
+
+## Trajectory lines
+
+The exact form of each line in `trajectory.jsonl`, so that one stream gives one file, byte for
+byte. Decided by the maintainer; the owner may overrule. The rules that name events, blocks or
+tools are Claude Code's.
+
+- **Bytes:** UTF-8, one object per line, `\n` after every line, the last included. No spaces
+  outside strings, and only the escapes JSON requires. Keys come in the order shown in
+  [Trajectory format](#trajectory-format) and here. `cost_usd` is the shortest decimal that
+  reads back as the same number.
+- **`t_ms`:** whole milliseconds from the init event's `written_at` to the event's `timestamp`,
+  or its `written_at` when it has none. Earlier than init is 0. With neither, it is
+  `"unavailable"`.
+- **Order:** lines follow the stream. An event's lines share its `t_ms`.
+- **No line:** the `system` event `init`, which only sets time zero and the task folder, and
+  `thinking` and `text` blocks. An `assistant` event with only those still belongs to its turn.
+- **`unknown`:** `raw_type` is the event's `type`, then `/` and its `subtype` when it has one:
+  `rate_limit_event`, `system/permission_denied`. For a line that isn't JSON, `raw_type` and
+  `t_ms` are both `"unavailable"`.
+- **Turns:** `turn_start` goes directly before the lines of the turn's first event. `turn_end`
+  goes directly after the lines of its last event (its last tool result, or else its last
+  `assistant` event), with that event's `t_ms`.
+- **`call_id`** is the stream's tool-use ID, unchanged.
+- **`args`:** `file_path` for Read, Write and Edit, `command` for Bash, `pattern` for Glob and
+  Grep, `query` for ToolSearch, `description` for Agent. For any other tool, the names of its
+  inputs in stream order, joined with `,`, and never their values. A `file_path` inside the task
+  folder, which is the parent of init's `cwd`, is written relative to it: `work/notes.txt`. One
+  outside it stays as given, since a refused read outside the task is evidence.
+- **`tool_result`:** a missing `is_error` means false.
+- **Unmatched call:** `"unmatched":true` is the last key of its line. No other line has the key.
+- **`refusal`:** a permission refusal goes directly after its `tool_result`, and its `rule` is
+  `"unavailable"`. Where a hook or sandbox refusal goes isn't pinned: no recording has one.
+- **`retry`:** directly before the repeated call. `of` is the call that failed.
+- **`subagent`:** has the keys of a `tool_call`. Calls made inside the sub-agent have its
+  `call_id` as `parent`, and the `turn` of the call that started it.
+- **`cap_hit`:** directly before `result`.
+- **`result`:** `status` is `error` when `is_error` is true, else `ok`.
+
+The end of one run, in order:
+
+```json
+{"v":1,"seq":9,"t_ms":900,"type":"retry","call_id":"toolu_4","of":"toolu_3"}
+{"v":1,"seq":10,"t_ms":900,"type":"subagent","turn":2,"call_id":"toolu_4","tool":"Agent","args":"find the brown fox","parent":null}
+{"v":1,"seq":11,"t_ms":950,"type":"tool_call","turn":2,"call_id":"toolu_5","tool":"Read","args":"work/notes.txt","parent":"toolu_4","unmatched":true}
+{"v":1,"seq":12,"t_ms":980,"type":"tool_result","call_id":"toolu_4","status":"ok"}
+{"v":1,"seq":13,"t_ms":980,"type":"turn_end","turn":2,"input_tokens":12000,"output_tokens":17}
+{"v":1,"seq":14,"t_ms":990,"type":"cap_hit","cap":"turns"}
+{"v":1,"seq":15,"t_ms":990,"type":"result","status":"error","cost_usd":0.41,"num_turns":3}
+```
 
 ## Labels and endpoints
 

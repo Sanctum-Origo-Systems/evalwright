@@ -272,3 +272,40 @@ def test_fixture_and_grader_examples_parse_and_agree():
         for start in range(len(said))
     ), "the example comment must contain a keyword; severity never counts"
     assert examples["meta.v1"]["source"] == review["source"]
+
+
+def test_trajectory_examples_follow_their_own_byte_rules():
+    keys: dict[str, list[str]] = {}
+    count = 0
+    for heading in ("Trajectory format", "Trajectory lines"):
+        section = _sections(SPEC.read_text())[heading]
+        for line in re.search(r"```json\n(.*?)```", section, re.S)[1].splitlines():
+            entry = json.loads(line)
+            assert line == json.dumps(entry, separators=(",", ":"), ensure_ascii=False)
+            names = list(entry)
+            assert names[:4] == ["v", "seq", "t_ms", "type"], line
+            if names[-1] == "unmatched":
+                assert names.pop() and entry["unmatched"] is True
+            assert keys.setdefault(entry["type"], names) == names, line
+            count += 1
+    assert count == 15
+    types = {"turn_start", "turn_end", "tool_call", "tool_result", "refusal", "retry"}
+    assert set(keys) == types | {"subagent", "cap_hit", "result", "unknown"}
+    assert keys["subagent"] == keys["tool_call"]
+
+
+def test_the_trajectory_lines_example_is_one_consistent_run():
+    section = _sections(SPEC.read_text())["Trajectory lines"]
+    block = re.search(r"```json\n(.*?)```", section, re.S)[1]
+    run = [json.loads(line) for line in block.splitlines()]
+    assert [e["seq"] for e in run] == list(range(run[0]["seq"], run[0]["seq"] + len(run)))
+    assert [e["t_ms"] for e in run] == sorted(e["t_ms"] for e in run)
+    results = {e["call_id"] for e in run if e["type"] == "tool_result"}
+    calls = [e for e in run if e["type"] in ("tool_call", "subagent")]
+    for call in calls:
+        assert (call["call_id"] in results) != ("unmatched" in call), call
+    ids = [c["call_id"] for c in calls]
+    assert all(c["parent"] is None or c["parent"] in ids[: ids.index(c["call_id"])] for c in calls)
+    types = [e["type"] for e in run]
+    assert run[types.index("retry") + 1]["call_id"] == run[types.index("retry")]["call_id"]
+    assert types[-3:] == ["turn_end", "cap_hit", "result"]
