@@ -737,7 +737,8 @@ Each adapter's `trajectory()` reads `run/harness.jsonl` and `run/hooks.jsonl` an
 `trajectory.jsonl`, which the runner writes into the evidence folder and then copies to
 `artifacts/` by the staging step in [finalize](#finalize). One JSON object per line, metadata only: argument summaries
 redacted, then truncated to 200 characters, file contents never copied. [Trajectory
-lines](#trajectory-lines) pins each line's exact form. Schema version 1:
+lines](#trajectory-lines) pins each line's exact form. Schema version 1, one example per form
+rather than one run:
 
 ```json
 {"v":1,"seq":1,"t_ms":0,"type":"turn_start","turn":1}
@@ -803,7 +804,8 @@ tools are Claude Code's.
 - **No line:** the `system` event `init`, which only sets time zero and the task folder, and
   `thinking` and `text` blocks. An `assistant` event with only those still belongs to its turn.
 - **`unknown`:** `raw_type` is the event's `type`, then `/` and its `subtype` when it has one:
-  `rate_limit_event`, `system/permission_denied`.
+  `rate_limit_event`, `system/permission_denied`. For a line that isn't JSON, `raw_type` and
+  `t_ms` are both `"unavailable"`.
 - **Turns:** `turn_start` goes directly before the lines of the turn's first event. `turn_end`
   goes directly after the lines of its last event (its last tool result, or else its last
   `assistant` event), with that event's `t_ms`.
@@ -815,20 +817,24 @@ tools are Claude Code's.
   outside it stays as given, since a refused read outside the task is evidence.
 - **`tool_result`:** a missing `is_error` means false.
 - **Unmatched call:** `"unmatched":true` is the last key of its line. No other line has the key.
-- **`refusal`:** directly after its `tool_result`. A permission refusal's `rule` is
-  `"unavailable"`.
+- **`refusal`:** a permission refusal goes directly after its `tool_result`, and its `rule` is
+  `"unavailable"`. Where a hook or sandbox refusal goes isn't pinned: no recording has one.
 - **`retry`:** directly before the repeated call. `of` is the call that failed.
 - **`subagent`:** has the keys of a `tool_call`. Calls made inside the sub-agent have its
   `call_id` as `parent`, and the `turn` of the call that started it.
 - **`cap_hit`:** directly before `result`.
 - **`result`:** `status` is `error` when `is_error` is true, else `ok`.
 
+The end of one run, in order:
+
 ```json
 {"v":1,"seq":9,"t_ms":900,"type":"retry","call_id":"toolu_4","of":"toolu_3"}
 {"v":1,"seq":10,"t_ms":900,"type":"subagent","turn":2,"call_id":"toolu_4","tool":"Agent","args":"find the brown fox","parent":null}
 {"v":1,"seq":11,"t_ms":950,"type":"tool_call","turn":2,"call_id":"toolu_5","tool":"Read","args":"work/notes.txt","parent":"toolu_4","unmatched":true}
-{"v":1,"seq":12,"t_ms":990,"type":"cap_hit","cap":"turns"}
-{"v":1,"seq":13,"t_ms":990,"type":"result","status":"error","cost_usd":0.41,"num_turns":4}
+{"v":1,"seq":12,"t_ms":980,"type":"tool_result","call_id":"toolu_4","status":"ok"}
+{"v":1,"seq":13,"t_ms":980,"type":"turn_end","turn":2,"input_tokens":12000,"output_tokens":17}
+{"v":1,"seq":14,"t_ms":990,"type":"cap_hit","cap":"turns"}
+{"v":1,"seq":15,"t_ms":990,"type":"result","status":"error","cost_usd":0.41,"num_turns":3}
 ```
 
 ## Labels and endpoints
