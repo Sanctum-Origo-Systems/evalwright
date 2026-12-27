@@ -1,0 +1,191 @@
+"""scripts/sanitize_stream.py: recorded streams lose every machine detail before commit."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_PATH = Path(__file__).resolve().parents[2] / "scripts" / "sanitize_stream.py"
+_spec = importlib.util.spec_from_file_location("sanitize_stream", _PATH)
+san = importlib.util.module_from_spec(_spec)
+sys.modules["sanitize_stream"] = san  # dataclasses look their module up while it loads
+_spec.loader.exec_module(san)
+
+HOME = "/home/jordan"
+USER = "jordan"
+SESSION = "3f2b9c1e-7a4d-4e8b-9c2a-1b5d6e7f8a90"
+
+# A fictitious stream in the shape the harness writes: init, a tool call, its result, the end.
+RECORDING = [
+    {
+        "type": "system",
+        "subtype": "init",
+        "cwd": f"{HOME}/evalwright/tasks/7/work",
+        "session_id": SESSION,
+        "tools": ["Read", "Bash", "mcp__evalwright__report_status", "mcp__notes__search"],
+        "mcp_servers": [
+            {"name": "evalwright", "status": "connected"},
+            {"name": "notes", "status": "connected"},
+        ],
+        "slash_commands": ["standup"],
+        "agents": ["helper"],
+        "model": "example-model",
+    },
+    {
+        "type": "assistant",
+        "session_id": SESSION,
+        "message": {
+            "id": "msg_01AbCdEfGhIjKlMn",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01",
+                    "name": "Read",
+                    "input": {"file_path": f"{HOME}/evalwright/tasks/7/work/clone/app.py"},
+                }
+            ],
+        },
+    },
+    {
+        "type": "user",
+        "session_id": SESSION,
+        "uuid": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_01",
+                    "content": f"The quick brown fox. Owner: {USER}, see {HOME}/notes.txt",
+                }
+            ]
+        },
+    },
+    {"type": "result", "subtype": "success", "session_id": SESSION, "num_turns": 2},
+]
+
+
+def _lines(events) -> list[str]:
+    return [json.dumps(event) for event in events]
+
+
+def _sanitize(events=RECORDING):
+    out, sanitizer = san.sanitize_lines(_lines(events), HOME, USER)
+    return out, sanitizer
+
+
+def test_the_raw_recording_fails_the_check():
+    found = list(san.leftovers(_lines(RECORDING), HOME, USER))
+    kinds = {finding.split(": ", 1)[1] for finding in found}
+    assert {
+        "home path",
+        "user name",
+        "session or message UUID",
+        "message ID",
+        "tool list",
+        "MCP server list",
+        "setup list",
+    } <= kinds
+
+
+def test_the_sanitized_recording_passes_and_keeps_every_event():
+    out, _ = _sanitize()
+    assert list(san.leftovers(out, HOME, USER)) == []
+    assert [json.loads(line)["type"] for line in out] == [e["type"] for e in RECORDING]
+
+
+def test_paths_and_the_user_name_are_replaced():
+    out, _ = _sanitize()
+    init = json.loads(out[0])
+    assert init["cwd"] == "/home/example/evalwright/tasks/7/work"
+    result = json.loads(out[2])["message"]["content"][0]["content"]
+    assert result == "The quick brown fox. Owner: example, see /home/example/notes.txt"
+
+
+def test_one_session_id_maps_to_one_fake_everywhere():
+    out, sanitizer = _sanitize()
+    sessions = {json.loads(line)["session_id"] for line in out}
+    assert sessions == {"00000000-0000-4000-8000-000000000001"}
+    assert SESSION not in "\n".join(out)
+    assert len(sanitizer.ids) == 2
+
+
+def test_tool_use_ids_are_kept_so_calls_still_join_their_results():
+    out, _ = _sanitize()
+    call = json.loads(out[1])["message"]["content"][0]["id"]
+    result = json.loads(out[2])["message"]["content"][0]["tool_use_id"]
+    assert call == result == "toolu_01"
+
+
+def test_only_built_in_tools_and_the_own_mcp_server_stay():
+    out, sanitizer = _sanitize()
+    init = json.loads(out[0])
+    assert init["tools"] == ["Read", "Bash", "mcp__evalwright__report_status"]
+    assert init["mcp_servers"] == [{"name": "evalwright", "status": "connected"}]
+    assert init["slash_commands"] == [] and init["agents"] == []
+    assert sanitizer.dropped == 4
+
+
+def test_a_line_that_is_not_json_is_kept_and_rewritten():
+    out, _ = san.sanitize_lines([f"warning: cache at {HOME}/.cache"], HOME, USER)
+    assert out == ["warning: cache at /home/example/.cache"]
+
+
+def test_the_user_name_inside_a_longer_word_is_left_alone():
+    out, _ = san.sanitize_lines([json.dumps({"type": "x", "text": "jordanian"})], HOME, USER)
+    assert json.loads(out[0])["text"] == "jordanian"
+
+
+def test_an_email_address_fails_the_check():
+    line = json.dumps({"type": "x", "text": "mail sam@example.org"})
+    assert list(san.leftovers([line], HOME, USER)) == ["line 1: e-mail address"]
+
+
+def test_cli_writes_sanitized_output(tmp_path, capsys):
+    recording = tmp_path / "raw.jsonl"
+    recording.write_text("\n".join(_lines(RECORDING)) + "\n")
+    out = tmp_path / "clean.jsonl"
+    assert san.main([str(recording), str(out), "--home", HOME, "--user", USER]) == 0
+    assert list(san.leftovers(out.read_text().splitlines(), HOME, USER)) == []
+
+
+def test_cli_refuses_and_writes_nothing_when_something_is_left(tmp_path, monkeypatch):
+    recording = tmp_path / "raw.jsonl"
+    recording.write_text("\n".join(_lines(RECORDING)) + "\n")
+    out = tmp_path / "clean.jsonl"
+    monkeypatch.setattr(san.Sanitizer, "text", lambda self, value: value)
+    assert san.main([str(recording), str(out), "--home", HOME, "--user", USER]) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("home", "user"), [("/", USER), (HOME, "jo")])
+def test_cli_rejects_a_home_or_user_too_vague_to_sanitize(tmp_path, home, user):
+    recording = tmp_path / "raw.jsonl"
+    recording.write_text("{}\n")
+    with pytest.raises(SystemExit) as exc:
+        san.main([str(recording), str(tmp_path / "o"), "--home", home, "--user", user])
+    assert exc.value.code == 2
+
+
+def test_a_home_that_does_not_contain_the_user_name_is_replaced():
+    line = json.dumps({"type": "x", "cwd": "/srv/u1001/evalwright/tasks/1/work"})
+    out, _ = san.sanitize_lines([line], "/srv/u1001", USER)
+    assert json.loads(out[0])["cwd"] == "/home/example/evalwright/tasks/1/work"
+    assert list(san.leftovers([line], "/srv/u1001", USER)) == ["line 1: home path"]
+
+
+def test_a_uuid_in_free_text_is_replaced_like_the_session_id():
+    text = f"transcript at sessions/{SESSION}.jsonl"
+    lines = [json.dumps({"type": "x", "session_id": SESSION}), json.dumps({"type": "y", "t": text})]
+    out, _ = san.sanitize_lines(lines, HOME, USER)
+    assert (
+        json.loads(out[1])["t"]
+        == "transcript at sessions/00000000-0000-4000-8000-000000000001.jsonl"
+    )
+
+
+def test_an_id_key_that_is_not_a_uuid_is_mapped_too():
+    line = json.dumps({"type": "x", "request_id": "req_011CExample"})
+    out, _ = san.sanitize_lines([line], HOME, USER)
+    assert json.loads(out[0])["request_id"] == "00000000-0000-4000-8000-000000000001"
