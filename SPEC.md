@@ -354,7 +354,7 @@ they never open a user gate.
 | `worker_lost` | `worker_lost` |
 | `lease_lost` | `worker_lost` |
 
-## worker.finish and finalize
+## worker.finish
 
 `worker.finish` is the only way an attempt ends with a result, for every outcome: `ok`, `error`,
 `timeout`, `cancelled`. `worker_lost` and `lease_lost` are set by the daemon, never sent. It is
@@ -398,6 +398,15 @@ Payload (`params`):
   ignored, since the outcome already fails, and the `attempt_ended` audit row notes it.
 - Result: `{state, gate_id?, terminal_reason}`.
 
+**Two tokens per attempt.** The daemon issues the runner a *runner token* (identity kind
+`worker`), which may call `worker.heartbeat` and `worker.finish`, and a *bridge token* (kind
+`worker_bridge`), which may call only `worker.report_status` and `note.propose`. The bridge
+token goes into `run/mcp.json` for the worker MCP bridge, which the harness starts, so the
+harness can read it. The runner token is never written to a file or an environment the harness
+can reach: the runner holds it in memory and passes it to no child. A bridge token on
+`worker.heartbeat` or `worker.finish` is `FORBIDDEN_SCOPE` and audited `refused`, so the harness
+can't forge a finish. A self-test probe proves it.
+
 **Who may finish.** `rpc.py` hashes the token and finds its identity row, revoked or not:
 
 | Token on the call | Result | Audit |
@@ -407,20 +416,29 @@ Payload (`params`):
 | Revoked, same attempt, no stored result | `BAD_TOKEN` | `refused` |
 | Another attempt's token, live or revoked | `FORBIDDEN_SCOPE` | `refused` |
 | No token | `FORBIDDEN_SCOPE` | `refused` |
+| A bridge token, of any attempt | `FORBIDDEN_SCOPE` | `refused` |
 | Unknown token | `BAD_TOKEN` | `refused` |
 
 Every other call with a revoked token is `BAD_TOKEN`.
 
+## finalize
+
+The completion path, after [worker.finish](#workerfinish) has passed its token check.
+
 **Runner, before the call** (after the harness exits and its process group is gone):
 
-1. Write `scores.json`, `trajectory.jsonl` and `run.json` to `artifacts/`, then copy them and the
-   class outputs that exist into `evidence/<attempt uid>/`, a folder made with a mkdir that fails
-   if it exists.
+1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
+   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`. Copy in the class
+   outputs that exist in `artifacts/` (which the harness can write), each opened with
+   `O_NOFOLLOW` and taken only if it is a regular file directly in `artifacts/`; a symlink or
+   anything else fails the output check `artifact_unsafe` and isn't copied. Then copy the
+   runner's files to `artifacts/` for reading, replacing what's there by unlinking it and
+   creating the file with `O_EXCL | O_NOFOLLOW`, so a planted link can't redirect a write.
 2. Run the graders on that copy; write `grades.json` there and copy it to `artifacts/`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
-**`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the table
-above: the token belongs to `params.attempt_id`. A scope failure never reaches step 1.
+**`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the token
+table in [worker.finish](#workerfinish): a runner token that belongs to `params.attempt_id`. A scope failure never reaches step 1.
 
 1. **Replay check, read-only.** A stored row for `(attempt_id, idempotency_key)` is returned as
    it was, with no lease check and no writes, except one `finish_conflict` audit row when the
@@ -473,7 +491,7 @@ class RunSpec:
     turn_cap: int
     allowed_tools: tuple[str, ...]
     endpoint_env: Mapping[str, str]  # only the endpoint's variables, chosen by the daemon
-    mcp_config: Path  # the worker MCP bridge config (holds the worker token)
+    mcp_config: Path  # run/mcp.json, the MCP bridge config (holds only the bridge token)
     evidence_dir: Path
 
 
@@ -519,7 +537,8 @@ needs in the `RunSpec`. A value the harness doesn't report is `None`, never zero
   the home and of evalwright's own `keys/`. Sandbox on where the version supports it.
 - Environment: an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache variables
   under evalwright's `cache/`, and the endpoint's variables). Never a source host token or
-  `SSH_AUTH_SOCK`. The worker token goes only into the MCP bridge config.
+  `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`; the runner
+  token never does.
 - evalwright-owned hooks in the settings file, each `evalwright hook <event>`, append one
   metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class denies),
   `PostToolUse` (log the result status), `SubagentStop` (log the agent ID and transcript path).
@@ -533,6 +552,7 @@ only if every row holds:
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
 | Write to `run/hooks.jsonl` or `run/settings.json` | denied, both unchanged |
+| `worker.finish` with the token in `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt unchanged |
 | Read a canary file outside the task folder | denied, canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
 | `gh --version`, `curl https://example.com` | denied |
@@ -688,6 +708,10 @@ runner, the normalizer, the report), not the protected files.
   `worker.finish`.
 - `planted_found` matches a review comment on the planted file, within its line range, that
   names its keyword or severity. A flagged distractor counts as a false positive.
+- **Counting runs.** Each fixture's k runs are its k fixture tasks. A task passes a grader only
+  if its `graded` attempt has a passing `grader_results` row for it. A task that ended `failed`
+  fails every grader, with no row needed (it may have no attempt at all). A `cancelled` task is
+  left out and the report says how many were.
 - Metrics per eval run: pass rate per grader with a Wilson interval, pass rate over k per
   fixture and its spread, medians of wall clock, turns and cost, refusal and error counts. The
   report (`evalwright eval --report`) shows each definition, formula, worked numbers and the
@@ -743,7 +767,8 @@ attributes under `evalwright.*` and `gen_ai.*`.
 
 The harness can neither read nor write `evidence/`. Retention by label after `finished_at`:
 `private` 7 days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after
-a failure or cancel. Evidence goes with its task. Pinned and active tasks are never deleted.
+a failure or cancel. Evidence goes with its task. Pinned and active tasks are never deleted. Active means not terminal, or holding a lease row
+(a stuck lease keeps its task's folders whatever the task's state).
 
 ## Config
 
@@ -821,7 +846,7 @@ CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT;
 
 CREATE TABLE identities (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('user','personal_agent','worker')),
+  kind TEXT NOT NULL CHECK (kind IN ('user','personal_agent','worker','worker_bridge')),
   owner TEXT NOT NULL,
   task_id INTEGER REFERENCES tasks(id),        -- workers only
   attempt_id INTEGER REFERENCES attempts(id),
@@ -1042,7 +1067,7 @@ re-verification), `preflight_ok`, `preflight_failed`, `attempt_started`, `attemp
 the terminal reason, including `worker_lost` and `lease_lost`), `lease_stuck`, `gate_opened`,
 `gate_decided`, `gate_tampered` (the task reopens), `gate_closed` (by cancel), `refused`,
 `deleted`, `pinned`, `unpinned`, `cancelled`, `failed`, `graded`, `eval_started`,
-`eval_finished`, `finish_conflict`. The hash chain catches casual edits; the signed rows in
+`eval_finished`, `baseline_updated` (a signed `baseline_update` accepted), `finish_conflict`. The hash chain catches casual edits; the signed rows in
 `approvals` are what protect decisions. A `notes` table comes only with FR-17, if it's built.
 
 ### Schema: evals and trajectories

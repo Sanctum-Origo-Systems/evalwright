@@ -122,7 +122,7 @@ def test_task_states_in_the_schema_match_the_lifecycle():
 
 
 def test_terminal_reasons_match_the_finish_outcomes():
-    finish = _sections(SPEC.read_text())["worker.finish and finalize"]
+    finish = _sections(SPEC.read_text())["worker.finish"]
     sent = re.search(
         r"for every outcome: (.*?)\. `worker_lost` and `lease_lost` are set", finish, re.S
     )
