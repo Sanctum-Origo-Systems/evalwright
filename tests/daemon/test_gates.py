@@ -244,6 +244,120 @@ def test_signed_bytes_that_name_no_key_are_refused(store, clock, signer, payload
     assert refused(store, clock, signer, payload) is ErrorCode.BAD_SIGNATURE
 
 
+def refused_until_corrected(
+    store: SqliteStore, clock: FakeClock, signer: Signer, gate: tuple[int, int], payload: bytes
+) -> ErrorCode:
+    """The code ``payload`` is refused with. Checks that the correct one is then accepted, so
+    nothing else about the gate, the task or the nonce was the reason."""
+    code = refused(store, clock, signer, payload)
+    submit(store, clock, signer, signer.payload(gate))
+    assert store.get_task(gate[1]).state is TaskState.DONE
+    return code
+
+
+# Each field, and the code for a value of the wrong type.
+FIELD_CODES = {
+    "v": ErrorCode.BAD_SIGNATURE,
+    "kind": ErrorCode.INVALID_STATE,
+    "key_id": ErrorCode.BAD_SIGNATURE,
+    "nonce": ErrorCode.INVALID_STATE,
+    "ts": ErrorCode.STALE_SIGNATURE,
+    "gate_id": ErrorCode.NOT_FOUND,
+    "task_id": ErrorCode.NOT_FOUND,
+    "decision": ErrorCode.INVALID_STATE,
+    "note_sha256": ErrorCode.INVALID_STATE,
+}
+
+
+@pytest.mark.parametrize("name", FIELD_CODES)
+def test_a_signed_payload_without_a_field_is_refused(store, clock, signer, name):
+    gate = add_gate(store)
+    fields = json.loads(signer.payload(gate))
+    del fields[name]
+    payload = signing.canonical(fields)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.BAD_SIGNATURE
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        lambda right: None,
+        lambda right: True,
+        lambda right: float(right) if isinstance(right, int) else 1.5,
+        lambda right: str(right) if isinstance(right, int) else 1,
+        lambda right: [right],
+        lambda right: 2**64,
+    ],
+    ids=["null", "boolean", "float", "string or number", "list", "over 64 bits"],
+)
+@pytest.mark.parametrize("name", FIELD_CODES)
+def test_a_signed_field_of_the_wrong_type_is_refused(store, clock, signer, name, wrong):
+    gate = add_gate(store)
+    right = json.loads(signer.payload(gate))[name]
+    payload = signer.payload(gate, **{name: wrong(right)})
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is FIELD_CODES[name]
+
+
+def unsorted(payload: bytes) -> bytes:
+    fields = dict(reversed(json.loads(payload).items()))
+    return json.dumps(fields, separators=(",", ":")).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda payload: json.dumps(json.loads(payload), sort_keys=True).encode("utf-8"),
+        lambda payload: payload + b"\n",
+        unsorted,
+        lambda payload: payload.replace(b'"decision":', b'"decision":"rejected","decision":'),
+        lambda payload: payload.replace(b'"v":1', b'"v":1,"v":1'),
+        lambda payload: payload.replace(b'"accepted"', b'"\\u0061ccepted"'),
+    ],
+    ids=["spaces", "newline", "unsorted", "doubled key", "doubled pair", "escaped letter"],
+)
+def test_a_signed_payload_that_is_not_canonical_is_refused(store, clock, signer, change):
+    gate = add_gate(store)
+    right = signer.payload(gate)
+    payload = change(right)
+    # Other bytes, but json.loads() reads the same fields.
+    assert payload != right and json.loads(payload) == json.loads(right)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.BAD_SIGNATURE
+
+
+@pytest.mark.parametrize(
+    "value",
+    [b"NaN", b"1e999", b'"\\ud800"', *(b"[" * n + b"]" * n for n in (500, 5_000, 200_000))],
+    ids=["NaN", "infinity", "lone surrogate", "nested 500", "nested 5000", "nested 200000"],
+)
+def test_a_signed_value_that_has_no_canonical_form_is_refused(store, clock, signer, value):
+    gate = add_gate(store)
+    payload = signer.payload(gate).replace(b'"v":1', b'"v":' + value)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.BAD_SIGNATURE
+
+
+@pytest.mark.parametrize("values", [{"note": "The quick brown fox"}, {"v": 0}, {"v": 2}], ids=repr)
+def test_an_extra_field_or_another_version_is_refused(store, clock, signer, values):
+    gate = add_gate(store)
+    payload = signer.payload(gate, **values)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.BAD_SIGNATURE
+
+
+def test_a_signed_action_of_another_kind_is_not_a_gate_decision(store, clock, signer):
+    """It is canonical and has the fields of its own kind, so its signature isn't the problem."""
+    gate = add_gate(store)
+    fields = json.loads(signer.payload(gate, kind="label_change", to="public"))
+    for name in ("gate_id", "decision", "note_sha256"):
+        del fields[name]
+    payload = signing.canonical(fields | {"from": "private"})
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.INVALID_STATE
+
+
 @pytest.mark.parametrize("offset", [-301, 301])
 def test_a_payload_over_300_seconds_off_is_stale(store, clock, signer, offset):
     payload = signer.payload(add_gate(store), ts=NOW + offset)

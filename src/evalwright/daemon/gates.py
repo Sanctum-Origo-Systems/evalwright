@@ -15,6 +15,8 @@ MAX_AGE_SECONDS = 300
 """How far a payload's ``ts`` may be from now, in either direction."""
 
 _KIND = "gate_decision"
+_COMMON_FIELDS = {"v", "kind", "key_id", "nonce", "ts"}  # every kind has these
+_FIELDS = _COMMON_FIELDS | {"gate_id", "task_id", "decision", "note_sha256"}
 _DECISIONS = ("accepted", "edited", "rejected")
 _DECIDABLE = ("open", "tampered")
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
@@ -31,7 +33,8 @@ def decide(
     The checks run in this order. A refusal writes one ``refused`` audit row and nothing else, so
     its nonce can still be used.
 
-    1. ``BAD_SIGNATURE``: not signed by this key, or the payload names another one.
+    1. ``BAD_SIGNATURE``: not signed by this key, the payload names another one, or it isn't
+       canonical JSON with ``v`` 1 and exactly the fields of its kind.
     2. ``STALE_SIGNATURE``: ``ts`` is more than ``MAX_AGE_SECONDS`` from now.
     3. ``REPLAY``: the nonce belongs to a stored approval.
     4. ``INVALID_STATE``: not a gate decision, or a malformed one.
@@ -61,17 +64,31 @@ def decide(
 
 
 def _verified_fields(public_key: str, payload: bytes, signature: bytes) -> dict[str, object]:
-    """The payload's fields, whatever they hold, once it is known to be signed by the key."""
+    """The payload's fields, once it is known to be canonical and signed by the key.
+
+    A ``gate_decision`` has all of its fields, but only ``v`` and ``key_id`` have been checked for
+    what they hold. Another kind, which check 4 refuses, is only sure to have the common fields.
+    """
     if not signing.verify(public_key, payload, signature):
         raise EvalwrightError(ErrorCode.BAD_SIGNATURE, "the signature is not valid for this key")
     try:
         # Decoded here because json.loads() would also take UTF-16 and UTF-32 bytes.
         fields = json.loads(payload.decode("utf-8"))
+        is_canonical = isinstance(fields, dict) and signing.canonical(fields) == payload
     except (ValueError, RecursionError):  # RecursionError: nested too deeply
-        fields = None
+        is_canonical = False
+    if not is_canonical:
+        raise EvalwrightError(ErrorCode.BAD_SIGNATURE, "the payload is not canonical JSON")
     raw_key = base64.b64decode(public_key.removeprefix("ed25519:"))
-    if not isinstance(fields, dict) or fields.get("key_id") != signing.key_id(raw_key):
+    if fields.get("key_id") != signing.key_id(raw_key):
         raise EvalwrightError(ErrorCode.BAD_SIGNATURE, "the payload does not name this key")
+    version = fields.get("v")
+    if type(version) is not int or version != 1:  # True and 1.0 equal 1 too
+        raise EvalwrightError(ErrorCode.BAD_SIGNATURE, "the payload's v is not 1")
+    names = fields.keys()
+    if not names >= _COMMON_FIELDS or (fields["kind"] == _KIND and names != _FIELDS):
+        message = "the payload does not have exactly the fields of its kind"
+        raise EvalwrightError(ErrorCode.BAD_SIGNATURE, message)
     return fields
 
 
