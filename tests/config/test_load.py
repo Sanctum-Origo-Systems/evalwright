@@ -55,22 +55,22 @@ def test_a_file_with_no_content_adds_no_overrides(tmp_path, text):
 def test_later_layers_win(tmp_path):
     _write(
         tmp_path,
-        "scheduler: {workers: 2, retries: 5}\nnotes: {enabled: true}",
+        "scheduler: {workers: 2, retries: 2}\nnotes: {enabled: true}",
         "scheduler: {workers: 4}",
     )
     data = load(tmp_path).data
     assert data["scheduler"]["workers"] == 4  # both files
-    assert data["scheduler"]["retries"] == 5  # config.yaml only
+    assert data["scheduler"]["retries"] == 2  # config.yaml only
     assert data["notes"]["enabled"] is True
 
 
 @pytest.mark.parametrize("name", FILES)
 def test_a_partial_mapping_keeps_its_siblings(tmp_path, name):
     (tmp_path / name).write_text(
-        "scheduler: {retries: 7}\nretention: {artifacts_days: {public: 9}}", encoding="utf-8"
+        "scheduler: {retries: 2}\nretention: {artifacts_days: {public: 9}}", encoding="utf-8"
     )
     expected = yaml.safe_load(DEFAULTS)
-    expected["scheduler"]["retries"] = 7
+    expected["scheduler"]["retries"] = 2
     expected["retention"]["artifacts_days"]["public"] = 9
     assert _plain(load(tmp_path).data) == expected
 
@@ -79,7 +79,7 @@ def test_a_list_replaces_the_lower_one_whole(tmp_path):
     _write(
         tmp_path,
         "scheduler: {backoff_minutes: [2, 4, 6, 8]}",
-        "scheduler: {backoff_minutes: [9]}\n"
+        "scheduler: {backoff_minutes: [9], retries: 1}\n"
         "labels: {rules: [{id: team, match: {host: git.example.com}, label: public}]}",
     )
     data = _plain(load(tmp_path).data)
