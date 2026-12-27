@@ -74,8 +74,8 @@ src/evalwright/
   config/     defaults.yaml, schema.py, load.py
   store/      db.py, migrations/0001_init.sql, repo.py
   daemon/     server.py, rpc.py, scheduler.py, leases.py, preflight.py
-  security/   signing.py, keystore_macos.py, keystore_linux.py, labels.py, tty.py,
-              redact.py, secrets.py
+  security/   signing.py, keystore.py (KeyStore, FakeKeyStore), keystore_macos.py,
+              keystore_linux.py, labels.py, tty.py, redact.py, secrets.py
   worker/     runner.py, folders.py, env.py
   adapters/   base.py (Harness), claude_code.py, fake.py, claude_settings.json.tmpl
   drivers/    base.py (SourceDriver), fixture.py, github.py, gitlab.py, fake.py
@@ -94,8 +94,8 @@ tests/        fixtures/streams/ (protected), mirrors src/
 Rules:
 
 - `core` imports nothing else in the package.
-- A protocol lives in a `base.py` (or `core`) with its fake next to it. Every fake passes the same
-  contract test as the real implementation.
+- A protocol lives in a `base.py` (or `core`, or `security/keystore.py`) with its fake next to it.
+  Every fake passes the same contract test as the real implementation.
 - **Runtime dependencies:** the standard library, `cryptography` (Ed25519 and AES-GCM) and
   `PyYAML` (`safe_load` only). Nothing else without a change to this section.
 - **Dev dependencies:** pytest, ruff.
@@ -631,8 +631,11 @@ pinned version repeats the self-test and the recordings.
 - **Settings file:** Read, Glob, Grep under the task folder. Write and Edit only under
   `artifacts/` and `work/`, never `run/`. The Bash commands the class lists. Deny `gh`,
   `glab`, `git push`, `curl`, `wget`, `ssh`, `scp`, `nc`, keychain tools, WebFetch,
-  WebSearch, and reads of credential folders under the home and of evalwright's own `keys/`.
-  When `RunSpec.sandbox` is true, the sandbox is on with `allowUnsandboxedCommands: false`.
+  WebSearch, edits of `run/`, and reads of credential folders under the home and of evalwright's
+  own `keys/`. Path rules are written only as `Read(...)`, which covers Glob and Grep, and
+  `Edit(...)`, which covers Write: the harness accepts a path in a Glob, Grep or Write rule but
+  never matches it. When `RunSpec.sandbox` is true, the sandbox is on with
+  `allowUnsandboxedCommands: false` and `autoAllowBashIfSandboxed: false`.
   The daemon sets that field: config `harness.claude_code.sandbox: auto` (the default) makes it
   true for a class that needs the sandbox.
 - **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache
@@ -1166,10 +1169,11 @@ FR-4 turns this into `store/migrations/0001_init.sql`. An issue citing a table s
 
 ### Schema: rules
 
-Pragmas on every connect:
-`journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`. Tables are `STRICT`; start fails with
-`SCHEMA_MISMATCH` on SQLite older than 3.37. Migrations are forward only, numbered, idempotent,
-one transaction each, run on start. Metadata only: no spec text, diff, prompt or draft.
+Pragmas on every connect: `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000` and
+`recursive_triggers=ON` (or `INSERT OR REPLACE` could overwrite an `audit` row). Tables are
+`STRICT`; start fails with `SCHEMA_MISMATCH` on SQLite older than 3.37. Migrations are forward
+only, numbered, idempotent, one transaction each, run on start. Metadata only: no spec text, diff,
+prompt or draft.
 
 The tables are split by area in the subsections below, so an issue can cite the part it needs.
 Together they are `store/migrations/0001_init.sql`, in this order.
