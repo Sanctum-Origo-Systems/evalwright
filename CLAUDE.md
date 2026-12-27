@@ -30,7 +30,8 @@ pull request, never a side effect of a feature: if a task seems to need one, sto
   config.
 
 ## Protected: don't edit
-evals/, tests/fixtures/, scripts/verify.sh, scripts/eval-live.sh, .github/, .claude/, autoloop.toml.
+SPEC.md, evals/, tests/fixtures/, scripts/verify.sh, scripts/eval-live.sh, .github/, .claude/,
+autoloop.toml.
 If a task needs one changed, stop and say so in the PR description.
 
 ## Commits

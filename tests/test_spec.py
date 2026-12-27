@@ -178,7 +178,9 @@ def test_internal_links_resolve():
 
 def test_signed_payload_example_is_canonical():
     signed = _sections(SPEC.read_text())["Signed actions"]
-    example = re.search(r"```json\n(.*?)```", signed, re.S).group(1)
+    block = re.search(r"```json\n(.*?)```", signed, re.S)
+    assert block, "the Signed actions section has no payload example"
+    example = block.group(1)
     payload = json.loads(example)
     one_line = "".join(line.strip() for line in example.splitlines())
     assert one_line == json.dumps(payload, sort_keys=True, separators=(",", ":"))

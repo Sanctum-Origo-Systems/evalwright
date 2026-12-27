@@ -283,7 +283,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | every 10 min (`worker.heartbeat`); extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?}` every 10 min, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
@@ -295,17 +295,22 @@ they never open a user gate.
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
   spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
 - **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
-  process's start time) and the harness process group (`harness_pgid`, which the runner sends
-  in its first `worker.heartbeat` after starting the harness). The runner is "alive" only if a
+  process's start time) and the harness process group (`harness_pgid`). The runner spawns the
+  harness in a new session and sends its pgid in a `worker.heartbeat` at once, before it waits
+  on the harness for anything. The runner is "alive" only if a
   process with that PID exists and has that start time, so a reused PID never counts. The
   harness group is "gone" when `os.killpg(pgid, 0)` fails with `ESRCH`.
 - **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired,
   in one transaction (check and update), so a second daemon start can't end it twice. It
-  revokes the token and sets the terminal reason: `lease_lost` if the runner is alive,
-  `worker_lost` if not. Then it stops what's left: SIGTERM to a live runner and to the harness
-  group, and after 30 s SIGKILL to both. The lease row **stays** until the runner is not alive
-  and the harness group is gone; only then is it deleted and the retry rule applied, on a later
-  tick. If they still exist 60 s after SIGKILL, the task ends `failed` with `fail_code`
+  revokes the token, sets the terminal reason (`lease_lost` if the runner is alive,
+  `worker_lost` if not) and records `leases.stop_started_at`. Then it stops what's left: SIGTERM
+  to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`.
+  The timing comes from that column, so a daemon restart mid-way picks up where it was. The
+  lease row **stays** until the runner is not alive and the harness group is gone; only then is
+  it deleted and the retry rule applied, on a later tick. A lease whose `harness_pgid` is still
+  NULL when its runner is gone can't prove the harness stopped: it goes straight to the stuck
+  case below. If anything still exists 90 s after `stop_started_at`, the task ends `failed` with
+  `fail_code`
   `LEASE_LOST`, no retry, the lease row is deleted (so its `source_key` lock is freed) and the
   stuck PID and group go into the `lease_stuck` audit row, which doctor reports.
   A task already `cancelled` stays `cancelled` either way; nothing is retried.
@@ -773,7 +778,7 @@ CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT;
 
 CREATE TABLE identities (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('user','personal-agent','worker')),
+  kind TEXT NOT NULL CHECK (kind IN ('user','personal_agent','worker')),
   owner TEXT NOT NULL,
   task_id INTEGER REFERENCES tasks(id),        -- workers only
   attempt_id INTEGER REFERENCES attempts(id),
@@ -894,7 +899,8 @@ CREATE TABLE leases (
   source_key TEXT,
   holder_pid INTEGER NOT NULL,                 -- the runner
   holder_started_at INTEGER NOT NULL,          -- its process start time: a reused PID won't match
-  harness_pgid INTEGER,                        -- the harness process group, from the first heartbeat
+  harness_pgid INTEGER,                        -- the harness process group, sent right after spawn
+  stop_started_at INTEGER,                     -- set when expiry starts stopping the attempt
   expires_at INTEGER NOT NULL,
   heartbeat_at INTEGER NOT NULL
 ) STRICT;
