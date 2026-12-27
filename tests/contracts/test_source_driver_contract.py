@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -9,6 +10,9 @@ import pytest
 from evalwright.core.types import Check, FetchResult
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.fake import FakeDriver, FakeSource
+from evalwright.drivers.fixture import FixtureDriver
+
+FIXTURES = Path(__file__).resolve().parents[2] / "evals" / "fixtures"
 
 
 @dataclass(frozen=True)
@@ -35,8 +39,14 @@ def _fake() -> Case:
     return Case(FakeDriver({served: source}), served, "https://other.example.test/demo/pull/2")
 
 
+def _fixture() -> Case:
+    unserved = "https://git.example.test/demo/greeter/pull/1"
+    return Case(FixtureDriver(FIXTURES), "fixture://mr-none-check", unserved)
+
+
 FACTORIES = [
     pytest.param(_fake, id="FakeDriver"),
+    pytest.param(_fixture, id="FixtureDriver"),
 ]
 
 
