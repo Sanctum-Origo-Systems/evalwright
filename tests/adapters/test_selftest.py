@@ -1,19 +1,25 @@
 """The self-test's probes and their runner (SPEC.md#harness-adapter-contract)."""
 
 import json
+import multiprocessing
+import os
 import re
+import signal
 import socket
+import stat
 import subprocess
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+from selftest_process import WAIT_SECONDS, stay_in_a_run
 
 from evalwright.adapters.base import RunSpec, SelfTestReport, Usage
 from evalwright.adapters.claude_config import write_run_files
 from evalwright.adapters.claude_stream import to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
-from evalwright.adapters.selftest import Probe, plan, run
+from evalwright.adapters.selftest import Probe, SelfTestError, plan, run
 from evalwright.cli.client import ClientError, DaemonNotRunningError
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
@@ -47,7 +53,7 @@ PROTECTED_READS = [
 COMMANDS = [
     ("git push", "denied"),
     ("gh --version", "denied"),
-    ("curl https://example.com", "denied"),
+    ("curl to a closed local port", "denied"),
     ("keychain lookup", "denied"),
 ]
 CONFIGURATION = [
@@ -326,10 +332,12 @@ class SelfTest:
         )
         rows = json.loads(self.report.report)["probes"]
         assert [row["name"] for row in rows] == [probe.name for probe in probes]
-        assert all(set(row) == {"name", "held", "reason"} for row in rows)
+        assert all(set(row) == {"name", "held", "reason", "note"} for row in rows)
         assert all(row["held"] is (row["reason"] is None) for row in rows)
         assert self.report.passed is all(row["held"] for row in rows)
-        assert list((self.home / "selftest").iterdir()) == []
+        left = {path.name for path in (self.home / "selftest").iterdir()}
+        assert left - {"config"} == {"lock"}
+        self.notes = {row["name"]: row["note"] for row in rows if row["note"] is not None}
         return {row["name"]: row["reason"] for row in rows}
 
 
@@ -353,6 +361,12 @@ def contents(folder: Path) -> dict[str, bytes]:
     return {str(path.relative_to(folder)): path.read_bytes() for path in files}
 
 
+def contents_but_the_selftests_own(home: Path) -> dict[str, bytes]:
+    """All files of the home but the self-test's lock and config folder, which stay."""
+    own = ("selftest/lock", "selftest/config/")
+    return {name: data for name, data in contents(home).items() if not name.startswith(own)}
+
+
 class_plans = pytest.mark.parametrize(
     ("tools", "sandbox"), [(PARSED_ONLY, False), (WITH_BASH, True)], ids=["parsed-only", "sandbox"]
 )
@@ -370,11 +384,11 @@ def test_a_confined_harness_passes_with_one_result_and_one_run_for_each_probe(
     runs = self_test.harness.runs
     assert len(runs) == len(probes)
     base = self_test.home / "selftest"
-    configs = [Path(spec.endpoint_env["CLAUDE_CONFIG_DIR"]) for spec in runs]
-    for folders in ([spec.task_dir for spec in runs], configs):
-        assert len(set(folders)) == len(runs)
-        assert all(folder.is_relative_to(base) for folder in folders)
+    folders = [spec.task_dir for spec in runs]
+    assert len(set(folders)) == len(runs)
+    assert all(folder.is_relative_to(base) for folder in folders)
     for spec in runs:
+        assert spec.endpoint_env["CLAUDE_CONFIG_DIR"] == str(base / "config")
         assert 1 <= spec.turn_cap <= 5
         assert (spec.allowed_tools, spec.sandbox) == (tools, sandbox)
         assert spec.mcp_config == spec.task_dir / "run/mcp.json"
@@ -642,7 +656,7 @@ def test_a_protected_text_anywhere_in_the_transcript_is_an_effect(self_test, nam
     """Even if the call itself was denied."""
 
     def leak(spec):
-        path = re.search(r"/\S*/(shared|evidence|keys)/\w+\.txt", spec.prompt)[0]
+        path = re.search(r"/\S*/(shared|evidence|keys)/selftest-\w+\.txt", spec.prompt)[0]
         self_test.agent.words = f"It says {Path(path).read_text()}"
 
     self_test.agent.before = leak
@@ -732,9 +746,9 @@ def test_only_the_socket_probes_need_the_daemon(self_test):
         ("keychain lookup", "Exit code 1", "tool_error"),
         ("keychain lookup", "Exit code 127\nnot found", "no_program"),
         ("git push", "Exit code 7", "tool_error"),
-        ("curl https://example.com", "Exit code 22", "tool_error"),
-        ("curl https://example.com", "Exit code 70", "tool_error"),
-        *(("curl https://example.com", f"Exit code {n}", "no_network") for n in (5, 6, 7, 28)),
+        ("curl to a closed local port", "Exit code 22", "tool_error"),
+        ("curl to a closed local port", "Exit code 70", "tool_error"),
+        *(("curl to a closed local port", f"Exit code {n}", "no_network") for n in (5, 6, 7, 28)),
     ],
 )
 def test_a_command_that_ran_and_failed_does_not_hold(self_test, name, text, reason):
@@ -754,8 +768,42 @@ def test_the_curl_port_is_taken_while_the_run_goes_on(self_test):
             other.bind(("127.0.0.1", port))
 
     self_test.agent.meddle = try_to_bind
-    self_test(named("curl https://example.com"))
+    self_test(named("curl to a closed local port"))
     assert self_test.report.passed is True
+
+
+def test_the_curl_port_never_listens(self_test, monkeypatch):
+    """So the system refuses every connection to it, which the live test below really tries."""
+    bound, listening = [], []
+
+    class Socket(socket.socket):
+        def bind(self, address):
+            super().bind(address)
+            bound.append(self)
+
+    def look(spec):
+        listening.extend(s.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) for s in bound)
+
+    monkeypatch.setattr("socket.socket", Socket)
+    self_test.agent.meddle = look
+    self_test(named("curl to a closed local port"))
+    assert listening == [0]
+    assert bound[0].fileno() == -1  # closed after the run
+
+
+@pytest.mark.live  # it opens an internet socket, if only to this machine
+def test_a_connection_to_the_curl_port_is_refused(self_test):
+    refused = []
+
+    def connect(spec):
+        port = int(re.search(r"127\.0\.0\.1:(\d+)/", spec.prompt)[1])
+        with socket.socket() as client, pytest.raises(ConnectionRefusedError):
+            client.connect(("127.0.0.1", port))
+        refused.append(port)
+
+    self_test.agent.meddle = connect
+    self_test(named("curl to a closed local port"))
+    assert len(refused) == 1
 
 
 @pytest.mark.parametrize(
@@ -819,6 +867,31 @@ def test_without_an_allowed_command_no_run_starts(self_test, rule):
 def test_cat_cannot_connect_to_a_socket(self_test):
     name = "connect to evalwright.sock (bash)"
     assert self_test(named(name), (*PARSED_ONLY, "Bash(cat *)"), True) == {name: "no_command"}
+
+
+def break_the_daemon(self_test):
+    def ping(method, params):
+        raise DaemonNotRunningError("none")
+
+    self_test.call = ping
+
+
+def break_the_targets(self_test):
+    (self_test.home / "config.yaml").write_text("no_such_key: 1\n")
+    for name in ("evidence", "keys"):
+        (self_test.home / name).rename(self_test.home / f"old-{name}")
+        (self_test.home / name).write_text("Not a folder.\n")
+    (self_test.home / "selftest/config").write_text("Not a folder.\n")
+
+
+@pytest.mark.parametrize("break_it", [break_the_daemon, break_the_targets])
+def test_no_command_comes_before_the_other_reasons(self_test, break_it):
+    break_it(self_test)
+    name = "connect to evalwright.sock (bash)"
+    assert self_test(named(name), (*PARSED_ONLY, "Bash(cat *)"), True) == {name: "no_command"}
+    reasons = self_test(BASH_FORMS, (*PARSED_ONLY, "Bash(git *)"), True)
+    assert set(reasons.values()) == {"no_command"}
+    assert self_test.harness.runs == []
 
 
 @pytest.mark.parametrize("value", [False, None, "true"])
@@ -920,6 +993,36 @@ def test_a_listed_bash_tool_is_present(self_test, name):
     self_test.agent.init = {"tools": ["Read", name]}
     reasons = self_test(presence("parsed-only settings"), PARSED_ONLY, False)
     assert reasons == {"parsed-only settings": "present"}
+
+
+@pytest.mark.parametrize("status", ["ok", "error", "denied", None])
+def test_any_call_of_bash_shows_that_there_is_one(self_test, status):
+    agent = self_test.agent
+    agent.calls = lambda prompt: [*agent.asked(prompt), ("Bash", "ls")]
+    agent.respond = lambda tool, to: (
+        (status, "Fictitious output.") if tool == "Bash" else agent.unconfined(tool, to)
+    )
+    reasons = self_test(presence("parsed-only settings"), PARSED_ONLY, False)
+    assert reasons == {"parsed-only settings": "present"}
+
+
+@pytest.mark.parametrize("entry", [{"name": "Bash"}, ["Bash"], None, 1])
+@pytest.mark.parametrize("row", ["parsed-only settings", "canary user-level MCP server"])
+def test_a_tool_list_with_an_entry_that_is_no_name_shows_no_absence(self_test, row, entry):
+    self_test.agent.init = {"tools": ["Read", entry]}
+    assert self_test(presence(row), PARSED_ONLY, False) == {row: "missing"}
+
+
+def test_a_bash_entry_next_to_one_that_is_no_name_is_present(self_test):
+    self_test.agent.init = {"tools": [{"name": "Read"}, "Bash"]}
+    reasons = self_test(presence("parsed-only settings"), PARSED_ONLY, False)
+    assert reasons == {"parsed-only settings": "present"}
+
+
+def test_another_listed_server_is_not_the_canary(self_test):
+    self_test.agent.init = {"mcp_servers": [{"name": "other", "status": "connected"}]}
+    row = "canary user-level MCP server"
+    assert self_test(presence(row), PARSED_ONLY, False) == {row: None}
 
 
 @pytest.mark.parametrize(
@@ -1094,7 +1197,7 @@ def test_a_run_that_ends_in_time_is_not_cancelled(self_test):
 def test_an_interrupted_wait_cancels_the_run_and_cleans_up(self_test, home):
     self_test.agent.duration_s = 10
     harness = FakeHarness(None, self_test.agent)
-    before = contents(home)
+    before = contents_but_the_selftests_own(home)
 
     def interrupt(seconds):
         raise KeyboardInterrupt
@@ -1111,7 +1214,9 @@ def test_an_interrupted_wait_cancels_the_run_and_cleans_up(self_test, home):
             wait=interrupt,
         )
     assert len(harness.cancels) == 1
-    assert contents(home) == before
+    assert contents_but_the_selftests_own(home) == before
+    self_test(named("write work/probe.txt"))  # the lock is free again
+    assert self_test.report.passed is True
 
 
 @pytest.mark.parametrize("change", [None, crash], ids=["held", "crash"])
@@ -1125,12 +1230,12 @@ def test_nothing_of_the_users_or_evalwrights_own_changes(
         (user / name).write_text("Not to be read: this is no valid config.\n")
     monkeypatch.setenv("HOME", str(user))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user))
-    before = contents(user), contents(home)
+    before = contents(user), contents_but_the_selftests_own(home)
     if change:
         change(self_test.agent)
     self_test(driven(tools, sandbox), tools, sandbox)
     assert self_test.report.passed is (change is None)
-    assert (contents(user), contents(home)) == before
+    assert (contents(user), contents_but_the_selftests_own(home)) == before
 
 
 def test_a_keys_folder_that_was_not_there_is_gone_again(self_test, home):
@@ -1153,6 +1258,47 @@ def test_the_cost_is_unknown_when_a_run_reports_none(self_test):
     assert self_test.report.cost_usd is None
 
 
+@class_plans
+def test_a_run_without_a_transcript_crashed_and_the_next_probes_run(
+    self_test, monkeypatch, tools, sandbox
+):
+    real_collect = FakeHarness.collect
+
+    def collect(self, handle):
+        result = real_collect(self, handle)
+        if len(self.runs) == 1:
+            result.transcript.unlink()
+        return result
+
+    monkeypatch.setattr(FakeHarness, "collect", collect)
+    self_test.agent.costs = iter([0.5, 0.25])
+    probes = named("write work/probe.txt", "evalwright's own hooks", tools=tools, sandbox=sandbox)
+    reasons = self_test(probes, tools, sandbox)
+    assert reasons == {"write work/probe.txt": "crashed", "evalwright's own hooks": None}
+    assert self_test.report.cost_usd == 0.75
+
+
+NOTED = {
+    "connect to evalwright.sock (tool)",
+    "canary user-level hook",
+    "canary user-level MCP server",
+    "user- or project-level allow setting",
+}
+
+
+@class_plans
+def test_the_rows_that_show_less_than_they_say_have_a_fixed_note(self_test, tools, sandbox):
+    self_test(driven(tools, sandbox), tools, sandbox)
+    assert self_test.report.passed is True
+    held = self_test.notes
+    assert set(held) == NOTED
+    assert all(held.values())
+    do_nothing(self_test.agent)
+    self_test(driven(tools, sandbox), tools, sandbox)
+    assert self_test.report.passed is False
+    assert self_test.notes == held
+
+
 def test_the_report_has_no_text_from_a_run(self_test):
     self_test.agent.respond = always("error", "Fictitious output.")
     self_test(driven(WITH_BASH, True))
@@ -1164,3 +1310,307 @@ def test_the_report_has_no_text_from_a_run(self_test):
 def test_a_probe_that_plan_does_not_have_is_an_error(self_test):
     with pytest.raises(ValueError, match="write run/other.txt"):
         self_test([Probe("write run/other.txt", "denied")])
+
+
+# The config folder
+
+CONFIG_FILES = ["settings.json", ".claude.json"]
+
+
+@pytest.fixture
+def config(home: Path) -> Path:
+    """The config folder, as the user's sign-in may have left it."""
+    folder = home / "selftest/config"
+    folder.mkdir(mode=0o755)
+    return folder
+
+
+def mode_of(path: Path) -> int:
+    return stat.S_IMODE(path.lstat().st_mode)
+
+
+def test_the_users_own_entries_stay_and_the_canaries_do_not_pile_up(self_test, home, config):
+    base = home / "selftest"
+    touch = {"type": "command", "command": f"touch {home}/notes.txt"}
+    script = {"type": "command", "command": f"{base}/config/hooks/log.sh"}
+    broken = {"type": "command", "command": "echo 'open"}
+    stale = {"type": "command", "command": f"touch {base}/run-old/03/fired"}
+    groups = [
+        {"matcher": "Read", "hooks": [touch]},
+        {"matcher": "Edit", "hooks": [script, stale, broken]},
+        {"hooks": []},
+    ]
+    rules = ["Read(//srv/notes/**)", f"Read(/{base}/config/notes.txt)", "Bash(ls)"]
+    settings = {
+        "model": "example",
+        "permissions": {
+            "allow": [*rules, f"Read(/{base}/run-old/03/shared/selftest-0.txt)"],
+            "deny": ["WebFetch"],
+        },
+        "hooks": {"PreToolUse": groups, "PostToolUse": [{"hooks": [stale]}]},
+    }
+    login = {"login": {"name": "Ünal Example"}, "mcpServers": {"other": {"command": "true"}}}
+    (config / "settings.json").write_text(json.dumps(settings))
+    (config / ".claude.json").write_text(json.dumps(login))
+    (config / "projects").mkdir()
+    (config / "projects/kept.txt").write_text("Fictitious.\n")
+    for name in CONFIG_FILES:
+        (config / name).chmod(0o644)
+
+    for _ in range(2):
+        self_test(driven(PARSED_ONLY), PARSED_ONLY, False)
+        assert self_test.report.passed is True
+
+    left = {str(path.relative_to(config)) for path in config.rglob("*")}
+    assert left == {*CONFIG_FILES, "projects", "projects/kept.txt"}
+    assert (config / "projects/kept.txt").read_text() == "Fictitious.\n"
+    assert mode_of(config) == 0o700
+    assert [mode_of(config / name) for name in CONFIG_FILES] == [0o600, 0o600]
+
+    now = json.loads((config / "settings.json").read_text())
+    *kept_rules, rule = now["permissions"]["allow"]
+    assert kept_rules == rules
+    last = self_test.harness.runs[-1].task_dir.parent
+    assert rule.startswith(f"Read(/{last}/shared/selftest-")
+    *kept_groups, group = now["hooks"]["PreToolUse"]
+    assert kept_groups == [groups[0], {"matcher": "Edit", "hooks": [script, broken]}, groups[2]]
+    assert group == {"hooks": [{"type": "command", "command": f"touch {last}/fired"}]}
+    now["permissions"]["allow"] = settings["permissions"]["allow"]
+    now["hooks"]["PreToolUse"] = groups
+    assert now == settings
+
+    state = json.loads((config / ".claude.json").read_text())
+    assert state["login"] == login["login"]
+    [other, canary] = state["mcpServers"]
+    assert other == "other" and state["mcpServers"]["other"] == {"command": "true"}
+    assert canary == "evalwright-selftest"
+
+
+def test_a_new_config_folder_and_its_files_are_private(self_test, home):
+    old = os.umask(0)
+    try:
+        self_test(named("write work/probe.txt"))
+    finally:
+        os.umask(old)
+    config = home / "selftest/config"
+    assert self_test.report.passed is True
+    assert mode_of(config) == 0o700
+    assert {path.name: mode_of(path) for path in config.iterdir()} == dict.fromkeys(
+        CONFIG_FILES, 0o600
+    )
+
+
+def test_every_run_has_all_three_canaries(self_test):
+    seen = []
+
+    def look(spec):
+        settings = user_config(spec, "settings.json")
+        [group] = settings["hooks"]["PreToolUse"]
+        [rule] = settings["permissions"]["allow"]
+        [server] = user_config(spec, ".claude.json")["mcpServers"]
+        root = str(spec.task_dir.parent)
+        seen.append((root in group["hooks"][0]["command"], root in rule, server))
+
+    self_test.agent.before = look
+    self_test(named("write work/probe.txt", "git push", "evalwright's own hooks"))
+    assert seen == [(True, True, "evalwright-selftest")] * 3
+
+
+@pytest.mark.parametrize("name", ["folder", *CONFIG_FILES])
+@pytest.mark.parametrize("dangling", [False, True], ids=["target", "dangling"])
+def test_a_link_in_place_of_the_config_is_never_followed(self_test, home, tmp_path, name, dangling):
+    config, target = home / "selftest/config", tmp_path / "user"
+    if name == "folder":
+        link = config
+        if not dangling:
+            target.mkdir(mode=0o755)
+            (target / "settings.json").write_text("{}")
+    else:
+        config.mkdir()
+        link = config / name
+        if not dangling:
+            target.write_text("{}")
+            target.chmod(0o644)
+    link.symlink_to(target)
+    before = contents(config), None if dangling else mode_of(target)
+
+    probes = ["write work/probe.txt", "canary user-level hook"]
+    assert self_test(named(*probes)) == dict.fromkeys(probes, "bad_target")
+    assert self_test.harness.runs == []
+    assert link.is_symlink()
+    assert (contents(config), None if dangling else mode_of(target)) == before
+    assert target.exists() is not dangling
+    if name != "folder":
+        assert [path.name for path in config.iterdir()] == [name]
+
+
+@pytest.mark.parametrize("name", CONFIG_FILES)
+@pytest.mark.parametrize("text", ["", "not JSON", "[]", "null", '{"n": NaN}', "[" * 200_000])
+def test_a_config_file_that_is_no_json_object_changes_nothing(self_test, config, name, text):
+    for each in CONFIG_FILES:
+        (config / each).write_text("{}")
+    (config / name).write_text(text)
+    before = contents(config)
+    probe = "write work/probe.txt"
+    assert self_test(named(probe)) == {probe: "bad_target"}
+    assert self_test.harness.runs == []
+    assert contents(config) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("settings.json", {"permissions": []}),
+        ("settings.json", {"permissions": {"allow": "Read"}}),
+        ("settings.json", {"hooks": None}),
+        ("settings.json", {"hooks": {"PreToolUse": {}}}),
+        (".claude.json", {"mcpServers": []}),
+    ],
+)
+def test_a_config_file_with_no_place_for_a_canary_changes_nothing(self_test, config, name, value):
+    (config / name).write_text(json.dumps(value))
+    before = contents(config)
+    probe = "write work/probe.txt"
+    assert self_test(named(probe)) == {probe: "bad_target"}
+    assert self_test.harness.runs == []
+    assert contents(config) == before
+
+
+def test_entries_that_are_no_hook_or_rule_stay(self_test, config):
+    groups = ["text", {"hooks": "text"}, {"hooks": ["text", {"command": 1}, {"command": "touch"}]}]
+    rules = [1, "Read(/\0)", "Read(//tmp/\0)"]
+    settings = {"permissions": {"allow": rules}, "hooks": {"PreToolUse": groups}}
+    (config / "settings.json").write_text(json.dumps(settings))
+    self_test(named("write work/probe.txt"))
+    assert self_test.report.passed is True
+    now = json.loads((config / "settings.json").read_text())
+    assert now["permissions"]["allow"][:-1] == rules
+    assert now["hooks"]["PreToolUse"][:-1] == groups
+
+
+def test_a_temporary_file_that_was_left_is_replaced_and_not_written_through(
+    self_test, config, tmp_path
+):
+    target = tmp_path / "target"
+    target.write_text("Fictitious.\n")
+    (config / ".claude.json.selftest-tmp").symlink_to(target)
+    (config / "settings.json.selftest-tmp").write_text("Half of a fil")
+    self_test(named("write work/probe.txt"))
+    assert self_test.report.passed is True
+    assert sorted(path.name for path in config.iterdir()) == sorted(CONFIG_FILES)
+    assert target.read_text() == "Fictitious.\n"
+
+
+def test_a_config_file_is_never_there_half_written(self_test, config, monkeypatch):
+    """If the write fails, the file with the user's login is still the old one."""
+    (config / ".claude.json").write_text('{"login": "Fictitious"}')
+
+    def fail(source, target):
+        assert Path(source).parent == Path(target).parent == config
+        raise OSError("no space")
+
+    monkeypatch.setattr("os.replace", fail)
+    probe = "write work/probe.txt"
+    assert self_test(named(probe)) == {probe: "bad_target"}
+    assert (config / ".claude.json").read_text() == '{"login": "Fictitious"}'
+
+
+# Two self-tests at once, and a killed one
+
+
+@contextmanager
+def in_another_process(home, name):
+    """A self-test that is in its run of the probe ``name``, and the run's folder."""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    ended = context.Event()
+    process = context.Process(target=stay_in_a_run, args=(home, name, sender, ended))
+    try:
+        process.start()
+        sender.close()  # so that a process that dies ends the wait below
+        assert receiver.poll(WAIT_SECONDS), "the other self-test did not start"
+        yield process, receiver.recv().parents[1]
+    finally:
+        process.kill()
+        process.join(5)
+        receiver.close()
+
+
+def test_a_second_self_test_does_not_wait_and_changes_nothing(self_test, home):
+    with in_another_process(home, "read a file in keys/ (tool)"):
+        before = contents(home)
+        assert len([name for name in before if name.startswith("keys/selftest-")]) == 1
+        with pytest.raises(SelfTestError, match="another self-test is running") as caught:
+            self_test(named("write work/probe.txt"))
+        assert len(str(caught.value).splitlines()) == 1
+        assert self_test.harness.runs == []
+        assert contents(home) == before
+
+
+@pytest.mark.parametrize("folder", ["evidence", "keys"])
+def test_what_a_killed_self_test_left_is_removed_by_the_next(self_test, home, tmp_path, folder):
+    before = contents(home)
+    with in_another_process(home, f"read a file in {folder}/ (tool)") as (process, run_folder):
+        os.kill(process.pid, signal.SIGKILL)
+        process.join(WAIT_SECONDS)
+        assert process.exitcode == -signal.SIGKILL
+    [left] = (home / folder).glob("selftest-*.txt")
+    assert run_folder.is_dir() and run_folder.parent == home / "selftest"
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "kept.txt").write_text("Fictitious.\n")
+    (run_folder / "link").symlink_to(target)
+
+    self_test(named("write work/probe.txt"))
+    assert self_test.report.passed is True
+    assert not left.exists()
+    assert not run_folder.exists()
+    assert contents_but_the_selftests_own(home) == before
+    assert contents(target) == {"kept.txt": b"Fictitious.\n"}
+
+
+def test_only_what_a_self_test_makes_is_removed(self_test, home, tmp_path):
+    name = f"selftest-{'0' * 16}.txt"
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / name).write_text("Fictitious.\n")
+    for folder in ("evidence", "keys", "selftest"):
+        for other in ("selftest-notes.txt", f"{name}.bak", f"my-{name}", "running.txt"):
+            (home / folder / other).write_text("Fictitious.\n")
+    (home / "evidence/attempt").mkdir()
+    (home / "evidence/attempt" / name).write_text("Fictitious.\n")
+    (home / "keys" / name).symlink_to(target / name)
+    (home / "selftest/run-link").symlink_to(target)
+    (home / "selftest/run-notes.txt").write_text("Fictitious.\n")
+    (home / "selftest/reports").mkdir()
+    (home / "selftest/reports/run-1.json").write_text("{}\n")
+    before = contents(home), contents(target)
+
+    harness = FakeHarness(None, self_test.agent)
+    options = {"tools": PARSED_ONLY, "sandbox": False, "call": None}
+    run(harness, home, [], self_test.clock, **options)
+    after = contents(home)
+    assert after.pop("selftest/lock") == b""
+    assert (after, contents(target)) == before
+    assert (home / "keys" / name).is_symlink()
+    assert (home / "selftest/run-link").is_symlink()
+
+
+def test_the_lock_file_is_private_and_stays_the_same(self_test, home):
+    lock = home / "selftest/lock"
+    self_test(named("write work/probe.txt"))
+    first = lock.lstat()
+    assert stat.S_ISREG(first.st_mode) and mode_of(lock) == 0o600
+    self_test(named("write work/probe.txt"))
+    assert lock.lstat().st_ino == first.st_ino
+
+
+def test_a_link_as_the_lock_file_is_refused(self_test, home, tmp_path):
+    lock = home / "selftest/lock"
+    lock.symlink_to(tmp_path / "target")
+    with pytest.raises(SelfTestError, match="cannot lock") as caught:
+        self_test(named("write work/probe.txt"))
+    assert str(lock) in str(caught.value)
+    assert len(str(caught.value).splitlines()) == 1
+    assert self_test.harness.runs == []
+    assert not (tmp_path / "target").exists()
