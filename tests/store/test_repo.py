@@ -14,9 +14,17 @@ import pytest
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import AuditEvent, Task, TaskLabel, TaskState
+from evalwright.core.states import TRANSITIONS
+from evalwright.core.types import TERMINAL_STATES, AuditEvent, Task, TaskLabel, TaskState
 from evalwright.store import db
-from evalwright.store.repo import AUDIT_ACTIONS, SqliteStore, append_audit
+from evalwright.store.repo import (
+    AUDIT_ACTIONS,
+    SqliteStore,
+    append_audit,
+    apply_transition,
+    insert_task_row,
+    transaction,
+)
 
 SPEC = Path(__file__).resolve().parents[2] / "SPEC.md"
 UNKNOWN_TASK = 99
@@ -223,10 +231,10 @@ def test_two_connections_extend_one_chain(conn, store, clock, path):
 def test_every_hash_can_be_recomputed_from_the_stored_rows(conn, store):
     task_id = _insert(store)
     _start_preflight(store, task_id, meta={"note": "prüfung ✓", "a": [1, None]})
-    seq = append_audit(
-        conn, at=2000, task_id=None, actor="user", action="refused", meta={"method": "é"}
-    )
-    conn.commit()
+    with transaction(conn):
+        seq = append_audit(
+            conn, at=2000, task_id=None, actor="user", action="refused", meta={"method": "é"}
+        )
     _reset_preflight(store, task_id)
     assert seq == 2
 
@@ -252,3 +260,224 @@ def test_a_large_spec_stays_out_of_the_database(conn, store, tmp_path):
     assert (task.spec_path, task.spec_sha256) == ("tasks/1/spec.md", digest)
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     assert max(len(str(value).encode("utf-8")) for value in row) <= 1024
+
+
+def _apply(conn: sqlite3.Connection, task_id: int, **values: object) -> None:
+    """``apply_transition`` from ``queued`` to ``preflight``, unless ``values`` say otherwise."""
+    move = {
+        "at": 2000,
+        "expected": TaskState.QUEUED,
+        "new": TaskState.PREFLIGHT,
+        "actor": "core",
+        "action": "preflight_started",
+        "meta": {},
+    }
+    apply_transition(conn, task_id=task_id, **(move | values))
+
+
+def _fail_preflight(conn: sqlite3.Connection, task_id: int) -> None:
+    _apply(
+        conn,
+        task_id,
+        at=2001,
+        expected=TaskState.PREFLIGHT,
+        new=TaskState.FAILED,
+        action="preflight_failed",
+    )
+
+
+def _insert_row(conn: sqlite3.Connection) -> int:
+    return insert_task_row(
+        conn,
+        at=2000,
+        owner="user",
+        class_="research",
+        template="research",
+        spec_path="tasks/2/spec.md",
+        spec_sha256="a" * 64,
+        label=TaskLabel.PRIVATE,
+    )
+
+
+def _insert_run(conn: sqlite3.Connection) -> None:
+    """Add a row to a table that the store doesn't write."""
+    conn.execute(
+        "INSERT INTO eval_runs (id, mode, suite, k, endpoint, harness_version, started_at) "
+        "VALUES (3, 'replay', 'mvp-v1', 1, 'fake', '1.0.0', 0)"
+    )
+
+
+def _runs(conn: sqlite3.Connection) -> list[tuple[int]]:
+    return conn.execute("SELECT id FROM eval_runs").fetchall()
+
+
+def test_a_transaction_keeps_every_write(conn, store, clock, path):
+    task_id = _insert(store)
+    with transaction(conn):
+        _apply(conn, task_id)
+        _fail_preflight(conn, task_id)
+        _insert_run(conn)
+
+    other = db.connect(path)  # committed, so another connection sees it
+    try:
+        task = SqliteStore(other, clock).get_task(task_id)
+        events = _events(other)
+        runs = _runs(other)
+    finally:
+        other.close()
+    assert (task.state, task.finished_at) == (TaskState.FAILED, 2001)
+    assert [(event.at, event.action) for event in events] == [
+        (2000, "preflight_started"),
+        (2001, "preflight_failed"),
+    ]
+    assert runs == [(3,)]
+
+
+def test_a_transaction_that_raises_at_the_end_undoes_every_write(conn, store):
+    task_id = _insert(store)
+    before = store.get_task(task_id)
+
+    with pytest.raises(LookupError, match="at the end"), transaction(conn):
+        _apply(conn, task_id)
+        _fail_preflight(conn, task_id)
+        _insert_run(conn)
+        # All written by now, so what follows is about the rollback.
+        assert store.get_task(task_id).finished_at == 2001
+        assert (len(_events(conn)), _runs(conn)) == (2, [(3,)])
+        raise LookupError("at the end")
+
+    assert not conn.in_transaction
+    assert store.get_task(task_id) == before
+    assert (_events(conn), _runs(conn)) == ([], [])
+
+
+def test_a_transaction_does_not_nest(conn):
+    with transaction(conn):
+        _insert_run(conn)
+        with (
+            pytest.raises(sqlite3.OperationalError, match="within a transaction"),
+            transaction(conn),
+        ):
+            pass
+        assert conn.in_transaction
+    assert _runs(conn) == [(3,)]
+
+
+def test_insert_task_row_is_part_of_the_callers_transaction(conn, store):
+    with pytest.raises(LookupError), transaction(conn):
+        _insert_row(conn)
+        raise LookupError
+    assert conn.execute("SELECT id FROM tasks").fetchall() == []
+
+    with transaction(conn):
+        task_id = _insert_row(conn)
+    task = store.get_task(task_id)
+    assert (task.state, task.created_at, task.finished_at) == (TaskState.QUEUED, 2000, None)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(_apply, id="apply_transition"),
+        pytest.param(lambda conn, task_id: _insert_row(conn), id="insert_task_row"),
+        pytest.param(
+            lambda conn, task_id: append_audit(
+                conn, at=2000, task_id=task_id, actor="user", action="refused", meta={}
+            ),
+            id="append_audit",
+        ),
+    ],
+)
+def test_a_write_outside_a_transaction_is_refused(conn, store, write):
+    task_id = _insert(store)
+    before = conn.execute("SELECT * FROM tasks").fetchall()
+
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        write(conn, task_id)
+
+    assert not conn.in_transaction  # sqlite3 opens one by itself before a write
+    assert conn.execute("SELECT * FROM tasks").fetchall() == before
+    assert _events(conn) == []
+
+
+@pytest.mark.parametrize("stored", [None, 500])
+@pytest.mark.parametrize(
+    ("expected", "new", "actor"),
+    [
+        pytest.param(expected, new, actor, id=f"{expected}-{new}")
+        for (expected, new), actors in TRANSITIONS.items()
+        for actor in sorted(actors)
+        if expected is not None  # a new task is insert_task_row's job
+    ],
+)
+def test_finished_at_follows_the_terminal_states(conn, store, expected, new, actor, stored):
+    task_id = _insert(store)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE tasks SET state = ?, finished_at = ? WHERE id = ?", (expected, stored, task_id)
+        )
+        # The store doesn't tie actions to moves, so the default action serves for all of them.
+        _apply(conn, task_id, at=2000, expected=expected, new=new, actor=actor)
+
+    if new in TERMINAL_STATES:
+        finished_at = 2000
+    elif (expected, new) == (TaskState.DONE, TaskState.WAITING_GATE):
+        finished_at = None
+    else:
+        finished_at = stored
+    task = store.get_task(task_id)
+    assert (task.state, task.finished_at) == (new, finished_at)
+
+
+def test_a_store_transition_sets_finished_at_to_the_clocks_time(store, clock):
+    task_id = _insert(store)
+    clock.advance(60)
+    store.transition(
+        task_id, TaskState.QUEUED, TaskState.CANCELLED, actor="user", action="cancelled", meta={}
+    )
+    assert store.get_task(task_id).finished_at == clock.now() == 1060
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        pytest.param({"expected": TaskState.PREFLIGHT, "new": TaskState.FAILED}, id="stale"),
+        pytest.param({"new": TaskState.DONE}, id="unlisted-pair"),
+        pytest.param({"actor": "user"}, id="wrong-actor"),
+        pytest.param({"task_id": UNKNOWN_TASK}, id="unknown-task"),
+    ],
+)
+def test_a_refused_move_leaves_the_callers_transaction_open(conn, store, refused):
+    task_id = _insert(store)
+    before = store.get_task(task_id)
+
+    with transaction(conn):
+        _insert_run(conn)
+        with pytest.raises(EvalwrightError) as raised:
+            _apply(conn, **({"task_id": task_id} | refused))
+        assert raised.value.code is ErrorCode.INVALID_STATE
+        assert conn.in_transaction
+
+    assert _runs(conn) == [(3,)]  # this caller went on, so its own row is kept
+    assert store.get_task(task_id) == before
+    assert _events(conn) == []
+
+
+def test_events_written_in_one_transaction_extend_the_chain(conn, store):
+    task_id = _insert(store)
+    _start_preflight(store, task_id)
+    with transaction(conn):
+        _fail_preflight(conn, task_id)
+        append_audit(conn, at=2002, task_id=None, actor="user", action="refused", meta={"n": 1})
+        append_audit(conn, at=2003, task_id=task_id, actor="user", action="pinned", meta={})
+
+    conn.row_factory = sqlite3.Row
+    rows = [dict(row) for row in conn.execute("SELECT * FROM audit ORDER BY seq")]
+    assert [row["seq"] for row in rows] == [1, 2, 3, 4]
+    prev_hash = "0" * 64
+    for row in rows:
+        stored = row.pop("hash")
+        assert row["prev_hash"] == prev_hash
+        text = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        assert stored == hashlib.sha256((prev_hash + text).encode("utf-8")).hexdigest()
+        prev_hash = stored

@@ -15,7 +15,7 @@ from dataclasses import fields, replace
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.states import check
-from evalwright.core.types import Task, TaskLabel, TaskState
+from evalwright.core.types import TERMINAL_STATES, Task, TaskLabel, TaskState
 
 FIRST_PREV_HASH = "0" * 64
 
@@ -60,7 +60,8 @@ _TASK_COLUMNS = ", ".join(field.name.rstrip("_") for field in fields(Task))
 class SqliteStore:
     """The ``Store`` on a connection from ``db.connect``, already migrated.
 
-    Each write is a transaction of its own, so it fails if one is already open on ``conn``.
+    Each write is a transaction of its own, so it fails if one is already open on ``conn``. To
+    write more in the same transaction, use ``transaction`` with the functions below.
     """
 
     def __init__(self, conn: sqlite3.Connection, clock: Clock) -> None:
@@ -81,26 +82,21 @@ class SqliteStore:
         eval_run_id: int | None = None,
     ) -> int:
         """Add a ``queued`` task, created now, and return its ID. Adds no audit event."""
-        with _transaction(self._conn):
-            cursor = self._conn.execute(
-                "INSERT INTO tasks (owner, class, template, source, source_key, spec_path, "
-                "spec_sha256, label, state, eval_run_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    owner,
-                    class_,
-                    template,
-                    source,
-                    source_key,
-                    spec_path,
-                    spec_sha256,
-                    label,
-                    TaskState.QUEUED,
-                    eval_run_id,
-                    self._clock.now(),
-                ),
+        with transaction(self._conn):
+            task_id = insert_task_row(
+                self._conn,
+                at=self._clock.now(),
+                owner=owner,
+                class_=class_,
+                template=template,
+                spec_path=spec_path,
+                spec_sha256=spec_sha256,
+                label=label,
+                source=source,
+                source_key=source_key,
+                eval_run_id=eval_run_id,
             )
-        return cursor.lastrowid
+        return task_id
 
     def get_task(self, task_id: int) -> Task:
         """The task with this ID. Raises ``NOT_FOUND`` if there is none."""
@@ -123,23 +119,89 @@ class SqliteStore:
         meta: dict,
     ) -> None:
         """See ``Store.transition``. Raises ``ValueError`` for an action not in the closed list."""
-        check(expected, new, actor)
-        with _transaction(self._conn):
-            updated = self._conn.execute(
-                "UPDATE tasks SET state = ? WHERE id = ? AND state = ?", (new, task_id, expected)
-            ).rowcount
-            if not updated:
-                raise EvalwrightError(
-                    ErrorCode.INVALID_STATE, f"task {task_id} is not in {expected}"
-                )
-            append_audit(
+        with transaction(self._conn):
+            apply_transition(
                 self._conn,
                 at=self._clock.now(),
                 task_id=task_id,
+                expected=expected,
+                new=new,
                 actor=actor,
                 action=action,
                 meta=meta,
             )
+
+
+def insert_task_row(
+    conn: sqlite3.Connection,
+    *,
+    at: int,
+    owner: str,
+    class_: str,
+    template: str,
+    spec_path: str,
+    spec_sha256: str,
+    label: TaskLabel,
+    source: str | None = None,
+    source_key: str | None = None,
+    eval_run_id: int | None = None,
+) -> int:
+    """Add a ``queued`` task, created ``at``, and return its ID. Adds no audit event.
+
+    Committing is up to the caller. Raises ``RuntimeError`` if no transaction is open.
+    """
+    _require_transaction(conn)
+    cursor = conn.execute(
+        "INSERT INTO tasks (owner, class, template, source, source_key, spec_path, "
+        "spec_sha256, label, state, eval_run_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            owner,
+            class_,
+            template,
+            source,
+            source_key,
+            spec_path,
+            spec_sha256,
+            label,
+            TaskState.QUEUED,
+            eval_run_id,
+            at,
+        ),
+    )
+    return cursor.lastrowid
+
+
+def apply_transition(
+    conn: sqlite3.Connection,
+    *,
+    at: int,
+    task_id: int,
+    expected: TaskState,
+    new: TaskState,
+    actor: str,
+    action: str,
+    meta: dict,
+) -> None:
+    """Move a task from ``expected`` to ``new`` and add its audit event.
+
+    Sets ``finished_at`` to ``at`` on a move into a terminal state and clears it on a move out of
+    one. A refused move raises ``INVALID_STATE``, writes nothing and leaves the transaction open.
+    After any other error the state may have changed without its event, so the caller must roll
+    back. Committing is up to the caller. Raises ``RuntimeError`` if no transaction is open.
+    """
+    _require_transaction(conn)
+    check(expected, new, actor)
+    finishes = new in TERMINAL_STATES
+    reopens = expected in TERMINAL_STATES and not finishes
+    updated = conn.execute(
+        "UPDATE tasks SET state = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END "
+        "WHERE id = ? AND state = ?",
+        (new, finishes or reopens, at if finishes else None, task_id, expected),
+    ).rowcount
+    if not updated:
+        raise EvalwrightError(ErrorCode.INVALID_STATE, f"task {task_id} is not in {expected}")
+    append_audit(conn, at=at, task_id=task_id, actor=actor, action=action, meta=meta)
 
 
 def append_audit(
@@ -153,8 +215,10 @@ def append_audit(
 ) -> int:
     """Add the next event to the audit chain and return its ``seq``. Committing is up to the caller.
 
-    Raises ``ValueError``, writing nothing, if ``action`` isn't in the closed list.
+    Raises, writing nothing, ``RuntimeError`` if no transaction is open and ``ValueError`` if
+    ``action`` isn't in the closed list.
     """
+    _require_transaction(conn)
     if action not in AUDIT_ACTIONS:
         raise ValueError(f"not an audit action: {action!r}")
     last = conn.execute("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
@@ -185,9 +249,18 @@ def _canonical_json(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _require_transaction(conn: sqlite3.Connection) -> None:
+    """Without it, each statement of a forgotten ``transaction`` could be committed by itself."""
+    if not conn.in_transaction:
+        raise RuntimeError("no open transaction: call this inside transaction(conn)")
+
+
 @contextmanager
-def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
-    """Commit what the block writes, or roll all of it back if the block raises."""
+def transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Commit what the block writes, or roll all of it back if the block raises.
+
+    It doesn't nest: SQLite raises an error if a transaction is already open on ``conn``.
+    """
     # IMMEDIATE takes the write lock first, so no other process can append to the audit log
     # between reading its last row and adding the next.
     conn.execute("BEGIN IMMEDIATE")
