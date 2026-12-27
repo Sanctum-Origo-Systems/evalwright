@@ -501,9 +501,8 @@ most one gate.
 class Harness(Protocol):
     name: str
 
-    def start(
-        self, run: RunSpec
-    ) -> RunHandle: ...  # spawns the launcher; the pgid is read from run/harness.pgid
+    # start spawns the launcher; the pgid comes from run/harness.pgid once it's written.
+    def start(self, run: RunSpec) -> RunHandle: ...
     def status(self, h: RunHandle) -> RunStatus: ...  # running | exited(code) | killed
     def collect(self, h: RunHandle) -> RunResult: ...
     def trajectory(self, h: RunHandle) -> Trajectory: ...
