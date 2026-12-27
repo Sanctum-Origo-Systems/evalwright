@@ -1,0 +1,510 @@
+"""Lease expiry: ending, stopping and releasing an attempt (SPEC.md#leases-retries-and-caps)."""
+
+import json
+import os
+import signal
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from evalwright.config.load import load
+from evalwright.core.clock import FakeClock
+from evalwright.core.types import TaskLabel, TaskState
+from evalwright.daemon.identities import issue_tokens, resolve
+from evalwright.daemon.leases import FakeSpawner, Leases
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore, transaction
+
+NOW = 5000  # when the lease expires
+ATTEMPT = 41
+RUNNER, RUNNER_STARTED = 1001, 7
+GROUP, GROUP_STARTED = 500, 77
+OTHER_GROUP = 600
+# The test process's own group stands in for the daemon's. Its start time is up to the fake.
+NEVER_SIGNALLED = [0, 1, os.getpgrp()]
+NEVER_SIGNALLED_IDS = ["zero", "one", "own"]
+
+TERM, KILL = signal.SIGTERM, signal.SIGKILL
+
+
+class Spawner(FakeSpawner):
+    """A ``FakeSpawner`` that also records each group ``group_gone`` is asked about."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.group_checks = []
+
+    def group_gone(self, pgid):
+        self.group_checks.append(pgid)
+        return super().group_gone(pgid)
+
+
+class Daemon:
+    """One running attempt whose lease expires at ``NOW``, and the daemon's view of it.
+
+    Runner and harness group are alive and the lease names both, until a test changes that.
+    """
+
+    def __init__(self, home):
+        self.home = home
+        self.clock = FakeClock(NOW)
+        self.spawner = Spawner(self.clock)
+        self.spawner.processes |= {RUNNER: RUNNER_STARTED, GROUP: GROUP_STARTED}
+        self.restart()
+        db.migrate(self.conn)
+        self.task_id = self.store.insert_task(
+            owner="user",
+            class_="research",
+            template="research",
+            spec_path="spec.md",
+            spec_sha256="a" * 64,
+            label=TaskLabel.PRIVATE,
+        )
+        self.move(TaskState.QUEUED, TaskState.PREFLIGHT, "preflight_started")
+        self.move(TaskState.PREFLIGHT, TaskState.RUNNING, "attempt_started")
+        self.write(
+            "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
+            "started_at, evidence_dir) VALUES (?, 'uid', ?, 1, 'fake', 'fake', '1', 'running', 0, "
+            "'e')",
+            ATTEMPT,
+            self.task_id,
+        )
+        self.insert_lease(ATTEMPT)
+        self.tokens = issue_tokens(self.store, self.task_id, ATTEMPT, self.clock)
+
+    def restart(self):
+        """New objects over the same database file, as after a daemon restart."""
+        if hasattr(self, "conn"):
+            self.conn.close()
+        self.conn = db.connect(self.home / "evalwright.db")
+        self.store = SqliteStore(self.conn, self.clock)
+        self.leases = Leases(self.conn, self.clock, load(self.home))
+
+    def write(self, sql, *values):
+        with transaction(self.conn):
+            self.conn.execute(sql, values)
+
+    def insert_lease(self, attempt_id):
+        self.write(
+            "INSERT INTO leases (attempt_id, task_id, holder_pid, holder_started_at, harness_pgid, "
+            "harness_started_at, expires_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            *(attempt_id, self.task_id, RUNNER, RUNNER_STARTED, GROUP, GROUP_STARTED, NOW),
+        )
+
+    def move(self, expected, new, action, actor="core"):
+        self.store.transition(self.task_id, expected, new, actor=actor, action=action, meta={})
+
+    def cancel(self):
+        self.move(TaskState.RUNNING, TaskState.CANCELLED, "cancelled", actor="user")
+
+    def name_group(self, pgid, started_at):
+        """Put this harness group on the lease."""
+        self.write("UPDATE leases SET harness_pgid = ?, harness_started_at = ?", pgid, started_at)
+
+    def write_pgid_file(self, text):
+        run = self.home / "tasks" / str(self.task_id) / "run"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "harness.pgid").write_text(text)
+
+    def end_runner(self):
+        del self.spawner.processes[RUNNER]
+
+    def end_group(self, pgid=GROUP):
+        self.spawner.processes.pop(pgid, None)
+        self.spawner.groups_gone[pgid] = True
+
+    def expire(self, after=0):
+        """Call ``expire`` at ``NOW + after`` and return the signals it sent."""
+        self.clock.advance(NOW + after - self.clock.now())
+        before = len(self.spawner.signals)
+        self.leases.expire(self.clock.now(), self.spawner)
+        assert not self.conn.in_transaction
+        return self.spawner.signals[before:]
+
+    @property
+    def task(self):
+        return self.store.get_task(self.task_id)
+
+    def attempt(self):
+        return self.conn.execute(
+            "SELECT terminal_reason, state, ended_at FROM attempts WHERE id = ?", (ATTEMPT,)
+        ).fetchone()
+
+    def lease(self):
+        """``(stop_started_at, harness_gone_at)``, or None if the row is deleted."""
+        return self.conn.execute("SELECT stop_started_at, harness_gone_at FROM leases").fetchone()
+
+    def revoked_at(self):
+        return [resolve(self.store, token).revoked_at for token in self.tokens]
+
+    def events(self, action):
+        rows = self.conn.execute(
+            "SELECT at, task_id, actor, meta FROM audit WHERE action = ?", (action,)
+        )
+        return [(*row, json.loads(meta)) for *row, meta in rows]
+
+    def contents(self):
+        tables = ("leases", "attempts", "tasks", "identities", "audit")
+        return [self.conn.execute(f"SELECT * FROM {table}").fetchall() for table in tables]
+
+
+@pytest.fixture
+def daemon(tmp_path):
+    daemon = Daemon(tmp_path)
+    yield daemon
+    daemon.conn.close()
+
+
+def _both(sig):
+    return [(RUNNER, sig, False), (GROUP, sig, True)]
+
+
+# Ending the attempt
+
+
+def test_an_expired_lease_ends_the_attempt_and_stops_runner_and_group(daemon):
+    assert daemon.expire() == _both(TERM)
+    assert daemon.attempt() == ("lease_lost", "worker_lost", NOW)
+    assert daemon.revoked_at() == [NOW, NOW]
+    assert daemon.lease() == (NOW, None)
+    assert daemon.task.state is TaskState.RUNNING
+    meta = {"attempt": 1, "terminal_reason": "lease_lost"}
+    assert daemon.events("attempt_ended") == [(NOW, daemon.task_id, "core", meta)]
+
+
+def test_a_lease_that_has_not_expired_is_left_alone(daemon):
+    before = daemon.contents()
+    assert daemon.expire(-1) == []
+    assert daemon.contents() == before
+
+
+@pytest.mark.parametrize("started_at", [None, RUNNER_STARTED + 1], ids=["absent", "reused"])
+def test_a_dead_runner_is_worker_lost_and_its_pid_is_never_signalled(daemon, started_at):
+    daemon.end_runner()
+    if started_at is not None:
+        daemon.spawner.processes[RUNNER] = started_at
+    assert daemon.expire() == [(GROUP, TERM, True)]
+    assert daemon.attempt() == ("worker_lost", "worker_lost", NOW)
+    assert daemon.expire(30) == [(GROUP, KILL, True)]
+
+
+def test_a_failure_after_the_revocation_undoes_the_whole_expiry(daemon):
+    daemon.write(
+        "CREATE TRIGGER fail_late BEFORE UPDATE ON attempts "
+        "WHEN (SELECT count(*) FROM identities WHERE revoked_at IS NOT NULL) = 2 "
+        "BEGIN SELECT RAISE(ABORT, 'both are revoked'); END"
+    )
+    before = daemon.contents()
+    with pytest.raises(sqlite3.IntegrityError, match="both are revoked"):
+        daemon.expire()
+    assert daemon.contents() == before
+    assert daemon.revoked_at() == [None, None]
+    assert daemon.lease() == (None, None)
+    assert daemon.attempt() == (None, "running", None)
+    assert daemon.spawner.signals == []
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_an_attempt_is_ended_only_once(daemon, restart):
+    daemon.expire()
+    before = daemon.contents()
+    daemon.end_runner()  # would make it worker_lost if it were ended again
+    for after in (1, 29, 30, 89):
+        if restart:
+            daemon.restart()
+        daemon.expire(after)
+        assert daemon.contents() == before
+
+
+def test_a_heartbeat_that_comes_first_keeps_the_lease(daemon):
+    """The lease is extended after ``expire`` has read it, before it takes the write lock."""
+
+    def extend_first(pid, started_at):
+        with closing(db.connect(daemon.home / "evalwright.db")) as conn, transaction(conn):
+            conn.execute("UPDATE leases SET expires_at = ?", (NOW + 1500,))
+        return True
+
+    daemon.spawner.process_alive = extend_first
+    assert daemon.expire() == []
+    assert daemon.lease() == (None, None)
+    assert daemon.attempt() == (None, "running", None)
+    assert daemon.revoked_at() == [None, None]
+
+
+# Stopping
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_sigkill_comes_30_seconds_after_the_stop_started(daemon, restart):
+    daemon.expire()
+    for after, sig in [(29, TERM), (30, KILL), (60, KILL)]:
+        if restart:
+            daemon.restart()
+        assert daemon.expire(after) == _both(sig)
+
+
+def test_a_process_that_exits_before_its_signal_does_not_end_the_call(daemon):
+    record = daemon.spawner.signal
+
+    def exit_first(target, sig, group):
+        record(target, sig, group)
+        raise ProcessLookupError
+
+    daemon.spawner.signal = exit_first
+    assert daemon.expire() == _both(TERM)
+
+
+def test_a_group_without_its_leader_is_signalled_until_it_is_gone(daemon):
+    del daemon.spawner.processes[GROUP]
+    daemon.spawner.groups_gone[GROUP] = False
+    assert daemon.expire() == _both(TERM)
+    assert daemon.expire(30) == _both(KILL)
+    daemon.end_group()
+    assert daemon.expire(31) == [(RUNNER, KILL, False)]
+    assert daemon.lease() == (NOW, NOW + 31)
+
+
+def test_a_group_seen_gone_is_never_looked_at_again(daemon):
+    daemon.end_group()
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    assert daemon.lease() == (NOW, NOW)
+    assert daemon.spawner.group_checks == [GROUP]
+
+    daemon.spawner.processes[GROUP] = GROUP_STARTED
+    daemon.spawner.groups_gone[GROUP] = False
+    daemon.write_pgid_file(f"{GROUP} {GROUP_STARTED}")
+    for after, sig in [(1, TERM), (30, KILL), (90, KILL)]:
+        daemon.restart()
+        assert daemon.expire(after) == [(RUNNER, sig, False)]
+    assert daemon.lease() == (NOW, NOW)
+    assert daemon.spawner.group_checks == [GROUP]
+
+
+# Release
+
+
+@pytest.mark.parametrize("last", ["runner", "group"])
+def test_the_lease_is_released_once_both_are_gone(daemon, last):
+    first, second = daemon.end_group, daemon.end_runner
+    if last == "group":
+        first, second = second, first
+    daemon.expire()
+    first()
+    daemon.expire(10)
+    assert daemon.lease() is not None
+    assert daemon.task.state is TaskState.RUNNING
+    daemon.write(
+        "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
+        "started_at, evidence_dir) VALUES (42, 'uid-2', ?, 2, 'fake', 'fake', '1', 'ok', 0, 'e')",
+        daemon.task_id,
+    )
+    with pytest.raises(sqlite3.IntegrityError, match=r"leases\.task_id"):
+        daemon.insert_lease(42)
+    daemon.write("DELETE FROM attempts WHERE id = 42")
+
+    second()
+    assert daemon.expire(20) == []
+    assert daemon.lease() is None
+    task = daemon.task
+    assert (task.state, task.not_before) == (TaskState.QUEUED, NOW + 20 + 60)
+    meta = {"attempt": 1, "reason": "lease_lost"}
+    assert daemon.events("requeued") == [(NOW + 20, daemon.task_id, "core", meta)]
+
+    after = daemon.contents()
+    assert daemon.expire(200) == []
+    assert daemon.contents() == after
+
+
+def test_a_failed_retry_rule_keeps_the_lease(daemon):
+    daemon.expire()
+    daemon.end_runner()
+    daemon.end_group()
+    daemon.write(
+        "CREATE TRIGGER fail_late BEFORE UPDATE ON tasks "
+        "BEGIN SELECT RAISE(ABORT, 'no requeue'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="no requeue"):
+        daemon.expire(10)
+    assert daemon.lease() is not None
+    daemon.write("DROP TRIGGER fail_late")
+    daemon.expire(20)
+    assert (daemon.lease(), daemon.task.state) == (None, TaskState.QUEUED)
+
+
+def test_a_cancelled_task_is_stopped_and_stays_cancelled(daemon):
+    daemon.cancel()
+    cancelled = daemon.task
+    assert daemon.expire() == _both(TERM)
+    assert daemon.expire(30) == _both(KILL)
+    assert daemon.revoked_at() == [NOW, NOW]
+    daemon.end_runner()
+    daemon.end_group()
+    daemon.expire(60)
+    assert daemon.lease() is None
+    assert daemon.task == cancelled
+
+
+# Stuck
+
+
+@pytest.mark.parametrize(
+    ("survivor", "pid", "pgid"),
+    [("both", RUNNER, GROUP), ("runner", RUNNER, None), ("group", None, GROUP)],
+)
+def test_a_stuck_lease_fails_the_task_and_is_recorded_once(daemon, survivor, pid, pgid):
+    daemon.expire()
+    if survivor == "runner":
+        daemon.end_group()
+    if survivor == "group":
+        daemon.end_runner()
+    daemon.expire(89)
+    assert daemon.task.state is TaskState.RUNNING
+    assert daemon.events("lease_stuck") == []
+
+    for after in (90, 91, 500):
+        daemon.restart()
+        assert {sig for _, sig, _ in daemon.expire(after)} == {KILL}
+        task = daemon.task
+        assert (task.state, task.fail_code) == (TaskState.FAILED, "LEASE_LOST")
+        assert (task.finished_at, task.not_before) == (NOW + 90, 0)
+        meta = {"attempt": 1, "pid": pid, "pgid": pgid}
+        assert daemon.events("lease_stuck") == [(NOW + 90, daemon.task_id, "core", meta)]
+        assert daemon.lease() is not None
+
+    failed = daemon.task
+    daemon.spawner.processes.pop(RUNNER, None)
+    daemon.end_group()
+    assert daemon.expire(600) == []
+    assert daemon.lease() is None
+    assert daemon.task == failed
+    assert daemon.events("requeued") == []
+
+
+def test_a_stuck_lease_of_a_cancelled_task_is_recorded_and_the_task_stays_cancelled(daemon):
+    daemon.cancel()
+    cancelled = daemon.task
+    daemon.expire()
+    for after in (90, 120):
+        daemon.expire(after)
+        assert daemon.task == cancelled
+        meta = {"attempt": 1, "pid": RUNNER, "pgid": GROUP}
+        assert daemon.events("lease_stuck") == [(NOW + 90, daemon.task_id, "core", meta)]
+        assert daemon.lease() is not None
+    daemon.end_runner()
+    daemon.end_group()
+    daemon.expire(130)
+    assert (daemon.lease(), daemon.task) == (None, cancelled)
+
+
+def test_an_attempt_found_gone_after_90_seconds_was_not_stuck(daemon):
+    daemon.expire()
+    daemon.end_runner()
+    daemon.end_group()
+    daemon.expire(300)
+    assert daemon.lease() is None
+    assert daemon.task.state is TaskState.QUEUED
+    assert daemon.events("lease_stuck") == []
+
+
+# The harness group from run/harness.pgid
+
+
+def test_the_file_names_the_group_when_the_lease_does_not(daemon, tmp_path, monkeypatch):
+    other = tmp_path / "other"  # neither HOME nor the current folder says where the file is
+    other.mkdir()
+    monkeypatch.setenv("HOME", str(other))
+    monkeypatch.chdir(other)
+    daemon.name_group(None, None)
+    daemon.write_pgid_file(f"{GROUP} {GROUP_STARTED}")
+    assert daemon.expire() == _both(TERM)
+    daemon.end_runner()
+    assert daemon.expire(30) == [(GROUP, KILL, True)]
+    assert daemon.lease() == (NOW, None)
+    daemon.end_group()
+    daemon.expire(31)
+    assert daemon.lease() is None
+    assert daemon.task.state is TaskState.QUEUED
+
+
+def test_the_lease_goes_before_the_file(daemon):
+    daemon.spawner.processes[OTHER_GROUP] = 88
+    daemon.write_pgid_file(f"{OTHER_GROUP} 88")
+    assert daemon.expire() == _both(TERM)
+
+
+def test_no_file_means_no_group(daemon):
+    daemon.name_group(None, None)
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    daemon.end_runner()
+    assert daemon.expire(10) == []
+    assert daemon.lease() is None
+    assert daemon.task.state is TaskState.QUEUED
+    assert daemon.spawner.group_checks == []
+
+
+def test_a_harness_that_starts_late_is_still_stopped(daemon):
+    daemon.name_group(None, None)
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    assert daemon.lease() == (NOW, None)
+    daemon.write_pgid_file(f"{GROUP} {GROUP_STARTED}")
+    assert daemon.expire(10) == _both(TERM)
+
+
+@pytest.mark.parametrize("text", ["", "500", "500 77 1", "500 x", "x 77", "é 77"])
+def test_a_file_the_launcher_did_not_write_counts_as_missing(daemon, text):
+    daemon.name_group(None, None)
+    daemon.write_pgid_file(text)
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    assert daemon.lease() == (NOW, None)
+
+
+# Which group may be signalled
+
+
+def _assert_never_a_group(daemon, pgid):
+    assert pgid not in daemon.spawner.group_checks
+    assert (pgid, True) not in [(target, group) for target, _, group in daemon.spawner.signals]
+
+
+@pytest.mark.parametrize("pgid", NEVER_SIGNALLED, ids=NEVER_SIGNALLED_IDS)
+@pytest.mark.parametrize("where", ["lease", "file"])
+@pytest.mark.parametrize("leader", [True, False], ids=["leader", "no-leader"])
+def test_some_ids_are_never_a_harness_group(daemon, pgid, where, leader):
+    if leader:
+        daemon.spawner.processes[pgid] = 88
+    daemon.spawner.groups_gone[pgid] = False
+    if where == "lease":
+        daemon.name_group(pgid, 88)
+    else:
+        daemon.name_group(None, None)
+        daemon.write_pgid_file(f"{pgid} 88")
+    for after, sig in [(0, TERM), (29, TERM), (30, KILL), (90, KILL)]:
+        assert daemon.expire(after) == [(RUNNER, sig, False)]
+        assert daemon.lease() == (NOW, None)
+    _assert_never_a_group(daemon, pgid)
+
+
+@pytest.mark.parametrize("pgid", NEVER_SIGNALLED, ids=NEVER_SIGNALLED_IDS)
+def test_the_file_replaces_an_id_on_the_lease_that_is_never_a_harness_group(daemon, pgid):
+    daemon.spawner.processes |= {pgid: 88, OTHER_GROUP: 99}
+    daemon.name_group(pgid, 88)
+    daemon.write_pgid_file(f"{OTHER_GROUP} 99")
+    for after, sig in [(0, TERM), (30, KILL), (90, KILL)]:
+        assert daemon.expire(after) == [(RUNNER, sig, False), (OTHER_GROUP, sig, True)]
+    _assert_never_a_group(daemon, pgid)
+
+
+@pytest.mark.parametrize("where", ["lease", "file"])
+def test_a_reused_group_id_means_the_harness_group_is_gone(daemon, where):
+    if where == "file":
+        daemon.name_group(None, None)
+        daemon.write_pgid_file(f"{GROUP} {GROUP_STARTED}")
+    daemon.spawner.processes[GROUP] = GROUP_STARTED + 1
+    daemon.spawner.groups_gone[GROUP] = False  # it exists, but it is another one
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    assert daemon.lease() == (NOW, NOW)
+    daemon.end_runner()
+    assert daemon.expire(10) == []
+    assert daemon.lease() is None
+    assert daemon.task.state is TaskState.QUEUED
