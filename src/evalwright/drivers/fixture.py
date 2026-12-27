@@ -4,10 +4,12 @@ It serves ``fixture://<name>`` from the folder ``<name>`` under a root, once eve
 folder matches the root's ``manifest.json``. It reads local files only.
 """
 
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import NamedTuple, NoReturn
 
@@ -77,7 +79,13 @@ class FixtureDriver:
             _refuse("use a URL of the form fixture://<name>")
         fixture = match[1]
         folder = self._root / fixture
-        if folder.is_symlink() or not folder.is_dir():
+        try:
+            is_folder = stat.S_ISDIR(folder.lstat().st_mode)
+        except PermissionError:
+            _refuse(f"the fixture folder {fixture} can't be read")
+        except OSError:  # missing, or a name too long for any folder
+            is_folder = False
+        if not is_folder:
             _refuse(f"there is no fixture folder named {fixture}")
         prefix = f"{fixture}/"
         listed = {
@@ -91,17 +99,23 @@ class FixtureDriver:
                 _refuse(f"{prefix}{name} is missing")
             if name not in listed:
                 _refuse(f"{prefix}{name} isn't listed in manifest.json")
-        files = {name: _File(path.read_bytes(), listed[name]) for name, path in found.items()}
+        files = {
+            name: _File(_read_regular(path, f"{prefix}{name}"), listed[name])
+            for name, path in found.items()
+        }
         for name, file in files.items():
             if _sha256(file.content) != file.sha256:
                 _refuse(f"{prefix}{name} doesn't match its sha256 in manifest.json")
         return files
 
     def _manifest(self) -> dict[str, str]:
+        content = _read_regular(self._root / "manifest.json", "manifest.json")
         try:
-            manifest = json.loads((self._root / "manifest.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            _refuse("manifest.json is missing or isn't valid JSON")
+            manifest = json.loads(content.decode("utf-8"))
+        except ValueError:
+            _refuse("manifest.json isn't valid JSON")
+        except RecursionError:
+            _refuse("manifest.json is nested too deeply")
         if (
             not isinstance(manifest, dict)
             or manifest.keys() != {"schema", "files"}
@@ -119,18 +133,43 @@ def _walk(folder: Path, parent: str = "") -> dict[str, Path]:
     an ``expected.json`` below the fixture's top level, where ``fetch`` would copy it.
     """
     files: dict[str, Path] = {}
-    with os.scandir(folder) as entries:
-        for entry in sorted(entries, key=lambda entry: entry.name):
-            name = parent + entry.name
-            if entry.name.casefold() == ".git" or (parent and entry.name == "expected.json"):
-                _refuse(f"{name} may not be in a fixture")
-            if entry.is_dir(follow_symlinks=False):
-                files |= _walk(Path(entry.path), f"{name}/")
-            elif entry.is_file(follow_symlinks=False):
-                files[name] = Path(entry.path)
-            else:
-                _refuse(f"{name} isn't a regular file or folder")
+    try:
+        with os.scandir(folder) as entries:
+            for entry in sorted(entries, key=lambda entry: entry.name):
+                name = parent + entry.name
+                if entry.name.casefold() == ".git" or (parent and entry.name == "expected.json"):
+                    _refuse(f"{name} may not be in a fixture")
+                if entry.is_dir(follow_symlinks=False):
+                    files |= _walk(Path(entry.path), f"{name}/")
+                elif entry.is_file(follow_symlinks=False):
+                    files[name] = Path(entry.path)
+                else:
+                    _refuse(f"{name} isn't a regular file or folder")
+    except OSError:
+        _refuse(f"{parent.removesuffix('/') or 'the fixture folder'} can't be read")
     return files
+
+
+def _read_regular(path: Path, name: str) -> bytes:
+    """The content of ``path``, which hints call ``name``.
+
+    Refuses anything but a regular file. Follows no symlink and doesn't wait on a FIFO.
+    """
+
+    def opener(file: str, flags: int) -> int:
+        return os.open(file, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    try:
+        with open(path, "rb", opener=opener) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                _refuse(f"{name} isn't a regular file")
+            return file.read()
+    except FileNotFoundError:
+        _refuse(f"{name} is missing")
+    except OSError as error:
+        if error.errno == errno.ELOOP:  # O_NOFOLLOW met a symlink
+            _refuse(f"{name} isn't a regular file")
+        _refuse(f"{name} can't be read")
 
 
 def _sha256(content: bytes) -> str:
@@ -138,9 +177,9 @@ def _sha256(content: bytes) -> str:
 
 
 def _refuse(hint: str) -> NoReturn:
-    """Fail with a hint that may name a file but never holds any of its content."""
+    """Fail with a one-line hint that may name a file but never holds any of its content."""
     raise EvalwrightError(
         ErrorCode.PREFLIGHT_FAILED,
         "the fixture can't be served",
-        {"check": _CHECK, "hint": hint},
+        {"check": _CHECK, "hint": " ".join(hint.splitlines())},  # a file name may hold a newline
     ) from None

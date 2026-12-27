@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,20 @@ def work(tmp_path: Path) -> Path:
     return tmp_path / "work"
 
 
+@pytest.fixture
+def time_limit():
+    """Fail the test, instead of hanging the run, when a read blocks."""
+
+    def expire(signum, frame):
+        pytest.fail("the driver blocked")  # not an OSError, which the driver may catch
+
+    before = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(5)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, before)
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -73,6 +88,8 @@ def _assert_refused(root: Path, work: Path, named: str, url: str = URL) -> None:
     assert check.ok is False
     assert check.name == "fixture_manifest"
     assert named in check.hint
+    assert len(check.hint.splitlines()) == 1
+    assert str(root) not in check.hint
     with pytest.raises(EvalwrightError) as caught:
         driver.fetch(url, work)
     assert caught.value.code is ErrorCode.PREFLIGHT_FAILED
@@ -120,6 +137,79 @@ def test_probe_is_ok_for_the_committed_fixture():
 
 def test_a_missing_fixture_is_refused(work):
     _assert_refused(FIXTURES, work, "no-such-fixture", "fixture://no-such-fixture")
+
+
+def test_a_name_too_long_for_a_folder_is_refused(work):
+    url = "fixture://" + "a" * 256
+    assert FixtureDriver(FIXTURES).handles(url) is True
+    _assert_refused(FIXTURES, work, "there is no fixture folder", url)
+
+
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [
+        (".", f"the fixture folder {NAME} can't be read"),
+        (NAME, "the fixture folder can't be read"),
+        (f"{NAME}/files/src", "files/src can't be read"),
+        (f"{NAME}/files/README.md", f"{NAME}/files/README.md can't be read"),
+        ("manifest.json", "manifest.json can't be read"),
+    ],
+)
+def test_an_entry_without_read_permission_is_refused(root, work, name, hint):
+    if os.geteuid() == 0:
+        return  # root can read it anyway
+    path = root / name
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        _assert_refused(root, work, hint)
+    finally:
+        path.chmod(mode)
+
+
+def test_the_hint_is_one_line_for_a_file_name_with_a_newline(root, work):
+    if os.geteuid() == 0:
+        return  # root can read it anyway
+    _add_listed(root, "files/a\nb")
+    (root / NAME / "files/a\nb").chmod(0)
+    _assert_refused(root, work, "files/a b can't be read")
+
+
+def test_a_file_that_disappears_before_it_is_read_is_refused(root, work, monkeypatch):
+    name = "files/README.md"
+    path = root / NAME / name
+    walk = fixture._walk
+
+    def vanishing(folder: Path, parent: str = "") -> dict[str, Path]:
+        files = walk(folder, parent)
+        if not parent:
+            path.unlink(missing_ok=True)
+            files[name] = path  # so that fetch meets the same race as probe
+        return files
+
+    monkeypatch.setattr(fixture, "_walk", vanishing)
+    _assert_refused(root, work, f"{NAME}/{name} is missing")
+
+
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [(NAME, "the fixture folder can't be read"), (f"{NAME}/files/src", "files/src can't be read")],
+)
+def test_a_folder_that_disappears_before_it_is_read_is_refused(root, work, monkeypatch, name, hint):
+    folder = root / name
+    scandir = os.scandir
+
+    def vanishing(path):
+        if Path(path) != folder:
+            return scandir(path)
+        folder.rename(root / "moved")
+        try:
+            return scandir(path)
+        finally:
+            (root / "moved").rename(folder)  # so that fetch meets the same race as probe
+
+    monkeypatch.setattr(os, "scandir", vanishing)
+    _assert_refused(root, work, hint)
 
 
 def test_a_changed_byte_is_refused_without_showing_content(root, work):
@@ -203,6 +293,24 @@ def test_an_answer_key_under_files_is_refused_even_when_listed(root, work):
 def test_a_missing_manifest_is_refused(root, work):
     (root / "manifest.json").unlink()
     _assert_refused(root, work, "manifest.json is missing")
+
+
+def test_a_fifo_in_place_of_the_manifest_is_refused_without_blocking(root, work, time_limit):
+    (root / "manifest.json").unlink()
+    os.mkfifo(root / "manifest.json")
+    _assert_refused(root, work, "manifest.json isn't a regular file")
+
+
+def test_a_symlinked_manifest_is_refused(root, work):
+    (root / "manifest.json").rename(root / "moved.json")
+    (root / "manifest.json").symlink_to(root / "moved.json")
+    _assert_refused(root, work, "manifest.json isn't a regular file")
+
+
+def test_a_manifest_nested_too_deeply_is_refused(root, work):
+    depth = 100_000
+    (root / "manifest.json").write_text("[" * depth + "]" * depth, encoding="utf-8")
+    _assert_refused(root, work, "manifest.json is nested too deeply")
 
 
 @pytest.mark.parametrize(
