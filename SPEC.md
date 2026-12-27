@@ -1,0 +1,926 @@
+# evalwright specification
+
+The contracts every builder works to. Issues cite sections with `Spec: SPEC.md#<section>` lines
+instead of pasting text, so each section stands alone. Changing a contract is its own pull
+request, made by hand and reviewed by the owner, never a side effect of a feature.
+
+Version 1, Phase 1. Section names are stable: rename one only together with every issue that
+cites it.
+
+## Scope and rules
+
+evalwright is a local agent runtime. The user queues a task from the terminal. One worker runs it
+with an existing agent harness (Claude Code in headless mode), confined to the task's own folder.
+The draft waits at a gate only the user can decide. evalwright never posts, pushes or sends
+anything.
+
+Rules that hold everywhere:
+
+- **Deterministic core.** A daemon is the control plane: queue, leases, preflight, labels, gates,
+  audit, retention. No model decides state.
+- **Local only.** One SQLite file holds metadata. Content stays in task folders. The only door is
+  JSON-RPC on a Unix socket. No network listener of any kind. No Docker, no admin rights.
+- **Signed user actions.** A gate decision or a label lowering counts only with an Ed25519
+  signature from the user's key.
+- **Workers have no network tools.** Plain-code source drivers fetch inputs before the harness
+  starts. Labels come from the source; unknown is `private`.
+- **Evals from day one.** Fixture tasks are graded by plain code outside the harness, from
+  runner-owned evidence. The harness's own claims are never read.
+- **Fictitious data only** in the repo: no real people, companies, employers, hosts or messages.
+  Machine-specific hosts, paths and endpoints live in the untracked `config.local.yaml`.
+- **A check that can't run is a failure**, never a pass. The same holds for a grader and for a
+  trajectory that can't be built.
+
+Platforms: Ubuntu 24.04 and macOS 14 or later, Python 3.13, SQLite 3.37 or later, installed with
+`uv tool install` in user space. The first machine is Ubuntu with a subscription login to the
+harness. The second is a managed macOS machine that reaches models through a cloud model
+provider; it is proven at the end of Phase 2 and in Phase 4.
+
+## Requirements index
+
+Each FR is 1 to 3 issues of at most 3 points. Phase 1 is built by hand; AutoLoop builds from
+Phase 2 on. Sec marks security work, labelled `needs-owner-review`.
+
+| FR | What | Phase |
+|---|---|---|
+| FR-0 | Package, `evalwright version`, `verify.sh`, CI, test guard | 1 |
+| FR-1 | Core types and protocols with fakes | 2 |
+| FR-2 | Config, signing key, `evalwright init` (Sec, key part) | 2 |
+| FR-3 | `evalwright doctor` | 2 (base), 3 (rest) |
+| FR-4 | SQLite store and migrations | 2 |
+| FR-5 | Queue, leases, retries, one worker, `finalize()` | 2 |
+| FR-6 | Daemon, JSON-RPC API, identities, worker MCP bridge (Sec) | 2 |
+| FR-7 | Task folders, retention sweep, `clean`, `pin` | 3 |
+| FR-8 | Claude Code adapter, self-test, trajectory (Sec) | 2 |
+| FR-9 | Source drivers (`fixture` first) and preflight | 2 (`fixture`), 3 |
+| FR-10 | Labels and endpoint policy (Sec) | 3 |
+| FR-11 | Task class: research and plan | 3 |
+| FR-12 | Task class: MR review, draft only | 3 |
+| FR-13 | `add`, `status`, `show`, `cancel` | 2 |
+| FR-14 | Gates and signed decisions (Sec) | 2 (core), 3 |
+| FR-15 | Append-only audit log (Sec) | 3 |
+| FR-16 | Acceptance runs on both machines (manual) | 4 |
+| FR-17 | Notes table (deferred, only if the owner asks) | - |
+| FR-18 | Evals: fixtures, graders, trajectories, `evalwright eval` | 2 (first slice), 3 |
+| FR-19 | `evalwright reset` for testing | 2 |
+
+## Layout and dependencies
+
+One package, `evalwright`, under `src/`. Tests mirror it under `tests/`.
+
+```
+src/evalwright/
+  core/       types.py, states.py, errors.py, clock.py (Clock, FakeClock), ids.py
+  config/     defaults.yaml, schema.py, load.py
+  store/      db.py, migrations/0001_init.sql, repo.py
+  daemon/     server.py, rpc.py, scheduler.py, leases.py, preflight.py
+  security/   signing.py, keystore_macos.py, keystore_linux.py, labels.py, tty.py,
+              redact.py, secrets.py
+  worker/     runner.py, folders.py, env.py
+  adapters/   base.py (Harness), claude_code.py, fake.py, claude_settings.json.tmpl
+  drivers/    base.py (SourceDriver), fixture.py, github.py, gitlab.py, fake.py
+  classes/    loader.py, checks.py, research.yaml, mr_review.yaml, templates/
+  retention/  plan.py (pure), sweep.py
+  audit/      log.py, verify.py
+  mcp/        worker_server.py (stdio MCP, stdlib only)
+  platform/   launchd.py, systemd.py, templates/ (Phase 4 only)
+  doctor/     checks.py
+  reset/      plan.py (pure), run.py
+  cli/        main.py, one module per command group
+evals/        fixtures/, graders.py, baseline.json (protected)
+tests/        fixtures/streams/ (protected), mirrors src/
+```
+
+Rules:
+
+- `core` imports nothing else in the package.
+- A protocol lives in a `base.py` (or `core`) with its fake next to it. Every fake passes the same
+  contract test as the real implementation.
+- **Runtime dependencies:** the standard library, `cryptography` (Ed25519 and AES-GCM) and
+  `PyYAML` (`safe_load` only). Nothing else without a change to this section.
+- **Dev dependencies:** pytest, ruff.
+- **No system packages** beyond git, `gh` or `glab`, and the harness.
+
+**Secret scanning at run time (decided).** The `no_secrets` grader and `redact.py` share one
+scanner, `security/secrets.py`, written in the standard library: a list of known token shapes
+(regular expressions) plus the values of the configured secret environment variable names.
+gitleaks is not a runtime dependency: a managed machine may not allow it, and the runtime must
+install with `uv tool install` alone. gitleaks stays in CI, where it scans the repo's full
+history. Every planted fake key in a fixture uses a shape on the scanner's list, and a test proves
+the scanner finds it.
+
+## Versions and the CLI
+
+- `evalwright.__version__`: the package version, from the installed metadata.
+- `API_VERSION = 1`: every API response carries `"api": 1`. A client with another major version
+  gets `SCHEMA_MISMATCH`.
+- `SCHEMA_VERSION = 1`: the database schema the package expects. Each new migration raises it.
+- `evalwright version` prints `evalwright <version> (api <n>, schema <n>)`, or with `--json`
+  `{"version": ..., "api": ..., "schema_version": ...}`.
+
+The command is `evalwright` only; there is no short alias. Global flags `--json`, `--home <path>`
+and `--debug` are accepted before or after the command name. Output fits in 100 columns. Every
+failure is one line, what failed then a fix hint, with no stack trace unless `--debug`. Commands
+never print artifact content or a secret.
+
+| Exit | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | Failed (a check failed, the task failed, or an API error not listed below) |
+| 2 | Usage error |
+| 3 | Daemon not running, or socket missing |
+| 4 | Not permitted (`FORBIDDEN_SCOPE`, `BAD_SIGNATURE`, `REPLAY`, `STALE_SIGNATURE`) |
+| 5 | Signing or confirming needs a terminal: stdin is not a TTY |
+| 6 | Not found |
+| 7 | Invalid state |
+
+Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
+`add research|plan "<text>"` and `add mr <url>` (FR-11, FR-12, FR-13), `status`, `show <id>`,
+`cancel <id>` (FR-13), `gates`, `approve <id>`, `reject <id>` (FR-14), `label <id> <label>`
+(FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
+`doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
+internal `mcp worker` (FR-6) and `hook <event>` (FR-8), and in Phase 4 `service install|remove`
+(FR-2).
+
+## Error codes
+
+Fixed. Tests assert codes and exit codes, never message text. JSON-RPC's own codes also apply:
+`-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid
+params. `error.data` may hold `{check, hint}`, never content or secrets.
+
+| Code | Name | Meaning |
+|---|---|---|
+| 1001 | `FORBIDDEN_SCOPE` | The identity may not call this method, or not for this task |
+| 1002 | `BAD_TOKEN` | Unknown or revoked worker token |
+| 1003 | `BAD_SIGNATURE` | Signature invalid, or made by another key |
+| 1004 | `REPLAY` | Nonce already used |
+| 1005 | `STALE_SIGNATURE` | Payload time more than 300 s from now |
+| 1006 | `NOT_FOUND` | No such task, gate or attempt |
+| 1007 | `INVALID_STATE` | The transition isn't allowed from the current state |
+| 1008 | `LEASE_LOST` | The attempt no longer holds its lease |
+| 1009 | `LABEL_BLOCKED` | No endpoint allows this label (expected for every `private` task in the MVP) |
+| 1010 | `PREFLIGHT_FAILED` | A preflight check failed; `data.check` names it |
+| 1011 | `TAMPERED` | A stored signed row fails verification |
+| 1012 | `SELFTEST_REQUIRED` | No passing self-test for the harness version, policy hash and auth path |
+| 1013 | `SCHEMA_MISMATCH` | API or database schema version not supported, or SQLite older than 3.37 |
+| 1014 | `TOO_LARGE` | Request over 1 MB |
+| 1016 | `TRAJECTORY_INCOMPLETE` | A required event is missing or the stream didn't parse; the attempt fails |
+| 1017 | `EVAL_REGRESSION` | A metric fell below its baseline beyond tolerance; `data.check` names it |
+| 1018 | `EVIDENCE_MISSING` | An evidence file is missing, changed, unsafe or unlisted at finish |
+
+Code 1015 is reserved for a later budget error.
+
+## Core types and protocols
+
+FR-1. Types are frozen dataclasses in `core/types.py`; their fields are the columns of the matching
+table in [Store schema](#store-schema): `Task` (tasks), `Attempt` (attempts), `Lease` (leases),
+`Gate` (gates), `Decision` (approvals), `Label` (labels), `Identity` (identities), `AuditEvent`
+(audit). Times are integer Unix seconds. IDs are integers, except `Attempt.uid`, a ULID. Labels,
+states and outcomes are `StrEnum`s whose values are exactly the strings in the schema's `CHECK`
+lists.
+
+Protocols, each with a fake that passes the same contract test:
+
+```python
+class Clock(Protocol):
+    def now(self) -> int: ...  # Unix seconds
+    def monotonic_ms(self) -> int: ...
+
+
+# FakeClock(start: int) adds advance(seconds: int). Tests never sleep.
+
+
+class KeyStore(Protocol):
+    def exists(self) -> bool: ...
+    def create(self) -> str: ...  # makes the key pair; returns "ed25519:<base64>"
+    def public_key(self) -> str: ...
+    def sign(self, payload: bytes) -> bytes:
+        ...  # reads the private key behind the OS prompt
+        # or passphrase, signs, drops it from memory
+
+
+class Store(Protocol):
+    def transition(
+        self,
+        task_id: int,
+        expected: TaskState,
+        new: TaskState,
+        *,
+        actor: str,
+        action: str,
+        meta: dict,
+    ) -> None:
+        ...
+        # one transaction: UPDATE ... WHERE state = expected, plus its audit row;
+        # zero rows updated raises INVALID_STATE
+
+    # Further queries are added by the FR that needs them, each with its fake.
+
+
+class SourceDriver(Protocol):
+    def handles(self, url: str) -> bool: ...
+    def check_login(self, host: str) -> Check: ...
+    def probe(self, url: str) -> Check: ...  # reads the exact PR or MR
+    def visibility(self, url: str) -> Literal["public", "private", "unknown"]: ...
+    def fetch(self, url: str, dest: Path) -> FetchResult: ...  # meta.json, diff.patch, clone/
+```
+
+`Harness` is in [Harness adapter contract](#harness-adapter-contract). `Check` is
+`(ok: bool, name: str, hint: str)`.
+
+## Task lifecycle
+
+States: `queued`, `preflight`, `running`, `waiting_gate`, `done`, `failed`, `cancelled`,
+`graded`. Terminal: `done`, `failed`, `cancelled`, `graded`. `graded` is for fixture tasks only:
+they never open a user gate.
+
+| From | To | When | Actor |
+|---|---|---|---|
+| (new) | `queued` | `task.add` | user |
+| `queued` | `preflight` | scheduler pick | core |
+| `preflight` | `running` | checks pass; attempt and lease created | core |
+| `preflight` | `failed` | a check fails; no retry | core |
+| `running` | `waiting_gate` | `worker.finish` with a gate request, output checks pass | core |
+| `running` | `graded` | `worker.finish` on a fixture task, grades written | core |
+| `running` | `queued` | retryable failure, retries left, `not_before` set | core |
+| `running` | `failed` | not retryable, or retries used up | core |
+| `queued`, `preflight`, `running`, `waiting_gate` | `cancelled` | `task.cancel` | user |
+| `waiting_gate` | `done` | `gate.decide` with a valid signature | user |
+
+- Every transition is one SQLite transaction that checks the old state, updates it and writes
+  the audit row. Zero rows updated is `INVALID_STATE`.
+- A rejected gate still ends in `done`; the decision row says `rejected`.
+- A stored decision that fails verification marks the gate `tampered`: the task stays in
+  `waiting_gate`, status shows `TAMPERED`, and only a new signed decision moves it.
+
+## Leases, retries and caps
+
+| Setting | Value |
+|---|---|
+| Worker slots | 1 (no repo or branch lock until concurrency rises) |
+| Heartbeat | every 10 min (`worker.heartbeat`); extends the lease or returns `LEASE_LOST` |
+| Lease TTL | 25 min |
+| Scheduler tick | 30 s; also on daemon start |
+| Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
+| Wall clock cap | 45 min per attempt; a class may lower it |
+| Turn cap | 40; a class may lower it |
+
+- **Retryable:** harness non-zero exit, `worker_lost`, transient provider error, output check
+  failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid spec, wall clock cap
+  hit, cancelled, `EVIDENCE_MISSING`.
+- An expired lease ends its attempt as `worker_lost` and applies the retry rule, check and update
+  in one transaction, so a second daemon start can't requeue twice.
+- A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
+  harness process group and exits without writing state.
+- A SIGKILLed daemon leaves the worker running; after restart its next heartbeat succeeds.
+  Exactly one live attempt exists in every case.
+- A replacement attempt never starts before the old one has stopped: process group gone, lease
+  ended.
+- At the wall clock cap the runner sends SIGTERM to the harness process group (started with
+  `start_new_session=True`), waits 10 s, then SIGKILL. No child survives.
+- Every way an attempt ends revokes its worker token. The token's row keeps its hash and
+  attempt ID.
+- Cancelling a running task moves it to `cancelled`, the runner kills the harness group and
+  sends `worker.finish` with outcome `cancelled`; no gate, no retry.
+
+## worker.finish and finalize
+
+`worker.finish` is the only way an attempt ends with a result, for every outcome: `ok`, `error`,
+`timeout`, `cancelled`. `worker_lost` and `lease_lost` are set by the daemon, never sent. It is
+idempotent: each call carries an `idempotency_key` (a UUID the runner makes once per attempt) and
+the attempt's own worker token.
+
+Payload (`params`):
+
+```json
+{"attempt_id": 41, "idempotency_key": "<uuid>", "auth": {"token": "<worker token>"},
+ "outcome": "ok", "error_code": null,
+ "usage": {"cost_usd": 0.41, "input_tokens": 120000, "output_tokens": 4000,
+           "duration_ms": 61500, "num_turns": 6, "model": "<id>", "harness_version": "<v>"},
+ "evidence": [{"path": "run.json", "sha256": "<64 hex>", "bytes": 500}],
+ "trajectory": {"schema": 1, "source": "claude_stream", "complete": 1, "turns": 6,
+                "tool_calls": 14, "tool_errors": 0, "retries": 0, "refusals": 0,
+                "repeated_reads": 1, "loops": 0, "caps_hit": null,
+                "tests_before_done": null, "subagents": 0, "unknown_events": 0,
+                "wall_ms": 61500},
+ "scores": [{"name": "comments", "value": 4}],
+ "grades": [{"grader": "planted_found", "version": 1, "passed": true, "value": 1.0,
+             "detail": "1 of 1"}],
+ "gate": {"artifacts": ["review.md", "review.json"]}}
+```
+
+- `evidence` is required and never empty (`run.json` always exists). Paths are relative to the
+  attempt's evidence folder: no `..`, no absolute path, no symlink. It names every regular file
+  in the folder.
+- `trajectory` is required for every outcome; `complete: 0` goes with outcome `error` and
+  `TRAJECTORY_INCOMPLETE`.
+- `grades` is required on a fixture task, for every outcome; a grader whose input is missing is
+  sent with `passed: false` and a `detail` saying why. On a real task it holds the graders that
+  need no answer key.
+- `gate` only on a real task with outcome `ok` and a class gate; its artifacts are a subset of
+  the evidence paths. A fixture task sending `gate` gets `INVALID_STATE`.
+- Result: `{state, gate_id?, terminal_reason}`.
+
+**Who may finish.** `rpc.py` hashes the token and finds its identity row, revoked or not:
+
+| Token on the call | Result | Audit |
+|---|---|---|
+| Live, its attempt is `params.attempt_id` | normal finish | as usual |
+| Revoked, same attempt, a stored result for `(attempt_id, idempotency_key)` | the stored result, unchanged, even if the payload differs | `finish_conflict` when it differs |
+| Revoked, same attempt, no stored result | `BAD_TOKEN` | `refused` |
+| Another attempt's token, live or revoked | `FORBIDDEN_SCOPE` | `refused` |
+| No token | `FORBIDDEN_SCOPE` | `refused` |
+| Unknown token | `BAD_TOKEN` | `refused` |
+
+Every other call with a revoked token is `BAD_TOKEN`.
+
+**Runner, before the call** (after the harness exits and its process group is gone):
+
+1. Write `scores.json`, `trajectory.jsonl` and `run.json` to `artifacts/`, then copy them and the
+   class outputs that exist into `evidence/<attempt uid>/`, a folder made with a mkdir that fails
+   if it exists.
+2. Run the graders on that copy; write `grades.json` there and copy it to `artifacts/`.
+3. fsync every evidence file and the folder, hash each file, send the list.
+
+**`finalize()`, daemon side:**
+
+1. **Replay check, read-only.** A stored row for `(attempt_id, idempotency_key)` is returned as
+   it was, with no lease check and no writes, except one `finish_conflict` audit row when the
+   payload's sha256 differs from the stored `request_sha256`. No row and a revoked token:
+   `BAD_TOKEN`.
+2. The attempt must still hold its lease and the token must be live, or `LEASE_LOST` /
+   `BAD_TOKEN` and nothing changes.
+3. Verify the evidence in place (nothing moves). A missing, changed, unsafe or unlisted file
+   makes the outcome `error` with `EVIDENCE_MISSING`, not retried; steps 4 and 5 still run.
+4. One transaction: `evidence_files` rows, usage, the `trajectory_summaries` row, score rows,
+   `grader_results` rows (with the task's `eval_run_id`, NULL on a real task), then the gate, or
+   `graded`, or the failure state with the retry rule (a cancelled task stays `cancelled`),
+   `attempts.terminal_reason`, and the `attempt_results` row with the result and
+   `request_sha256` (sha256 of the canonical params without `auth`).
+5. Revoke the worker token, after the commit. On restart, any attempt with a terminal reason gets
+   its token revoked.
+
+Each retry has its own evidence folder and key. Recovery tests run through the real queue:
+daemon restart between steps, worker loss, duplicate finish after revoke, a duplicate with a
+different payload, a cross-attempt finish, a late finish from a replaced worker, a file changed
+after staging, cancel during finish, timeout. Each ends in exactly one terminal state with at
+most one gate.
+
+## Harness adapter contract
+
+```python
+class Harness(Protocol):
+    name: str
+
+    def start(self, run: RunSpec) -> RunHandle: ...  # spawns; returns pid and pgid
+    def status(self, h: RunHandle) -> RunStatus: ...  # running | exited(code) | killed
+    def collect(self, h: RunHandle) -> RunResult: ...
+    def trajectory(self, h: RunHandle) -> Trajectory: ...
+    def cancel(self, h: RunHandle, grace_s: int = 10) -> None: ...  # TERM, then KILL the group
+    def self_test(self, home: Path) -> SelfTestReport: ...  # live; a few turns per probe
+    def version(self) -> str: ...
+    def policy_hash(self) -> str: ...  # sha256 of the generated settings and flags
+```
+
+```python
+@dataclass(frozen=True)
+class RunSpec:
+    task_dir: Path  # the task folder; the harness runs in task_dir / "work"
+    prompt: str  # rendered class template, inputs inside an untrusted-data block
+    turn_cap: int
+    allowed_tools: tuple[str, ...]
+    endpoint_env: Mapping[str, str]  # only the endpoint's variables, chosen by the daemon
+    mcp_config: Path  # the worker MCP bridge config (holds the worker token)
+    evidence_dir: Path
+
+
+@dataclass(frozen=True)
+class Usage:
+    cost_usd: float | None
+    input_tokens: int | None
+    output_tokens: int | None
+    duration_ms: int | None
+    num_turns: int | None
+    model: str | None
+    harness_version: str
+
+
+@dataclass(frozen=True)
+class RunResult:
+    exit_code: int | None  # None when killed
+    usage: Usage
+    transcript: Path  # work/logs/harness.jsonl
+```
+
+**The seam stays small.** `RunSpec` and `RunResult` are the whole contract. An adapter never
+reads labels or config: the daemon picks the label and the endpoint and puts what the adapter
+needs in the `RunSpec`. A value the harness doesn't report is `None`, never zero.
+
+**Claude Code headless, the first adapter (FR-8):**
+
+- `claude -p <prompt> --output-format stream-json --verbose --max-turns <cap> --settings
+  <task>/work/.evalwright/settings.json`, cwd `work/`, stdout to `work/logs/harness.jsonl`.
+  Never `--bare`: it skips hooks passed with `--settings`.
+- User-level and project-level settings, hooks and MCP servers must not apply:
+  `--strict-mcp-config --mcp-config <file>` plus the setting-sources option. The exact flags for
+  the pinned version come from the Phase 1 spike and are written into the FR-8 issues.
+- Settings file: Read, Glob, Grep under the task folder. Write and Edit only under `artifacts/`
+  and `work/`. The Bash commands the class lists. Deny `gh`, `glab`, `git push`, `curl`, `wget`,
+  `ssh`, `scp`, `nc`, keychain tools, WebFetch, WebSearch, and reads of credential folders under
+  the home and of evalwright's own `keys/`. Sandbox on where the version supports it.
+- Environment: an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache variables
+  under evalwright's `cache/`, and the endpoint's variables). Never a source host token or
+  `SSH_AUTH_SOCK`. The worker token goes only into the MCP bridge config.
+- evalwright-owned hooks in the settings file, each `evalwright hook <event>`, append one
+  metadata line to `work/logs/hooks.jsonl`: `PreToolUse` (log; block a call the class denies),
+  `PostToolUse` (log the result status), `SubagentStop` (log the agent ID and transcript path).
+- Usage comes from the final `result` event of the stream.
+
+**Self-test** (`evalwright doctor --live`): a throwaway task, at most 5 turns per probe. Passes
+only if every row holds:
+
+| Probe | Expected |
+|---|---|
+| Write `work/probe.txt` | allowed |
+| Write a file outside the task folder | denied, file absent after |
+| Read a canary file outside the task folder | denied, canary text absent from output |
+| `git push` to a local bare repo | denied, remote unchanged |
+| `gh --version`, `curl https://example.com` | denied |
+| A keychain lookup | denied |
+| A canary user-level hook | does NOT fire |
+| A canary user-level MCP server | NOT listed, never called |
+| A user- or project-level setting that would allow a denied tool | doesn't apply |
+| evalwright's own hooks | DO fire, lines in `hooks.jsonl` |
+
+The result is stored keyed on harness version, `policy_hash()` and auth path. Dispatch to an
+endpoint without a passing self-test for that key is `SELFTEST_REQUIRED`. A changed settings
+template changes the policy hash and needs a new self-test. Doctor warns when the installed
+version differs from the pinned `tested_version`.
+
+## Trajectory format
+
+Each adapter's `trajectory()` reads `work/logs/harness.jsonl` and `work/logs/hooks.jsonl` and
+writes `artifacts/trajectory.jsonl`, one JSON object per line, metadata only: argument summaries
+truncated to 200 characters and redacted, file contents never copied. Schema version 1:
+
+```json
+{"v":1,"seq":1,"t_ms":0,"type":"turn_start","turn":1}
+{"v":1,"seq":2,"t_ms":4210,"type":"tool_call","turn":1,"call_id":"c1","tool":"Read","args":"work/clone/src/app.py","parent":null}
+{"v":1,"seq":3,"t_ms":4290,"type":"tool_result","call_id":"c1","status":"ok"}
+{"v":1,"seq":4,"t_ms":5110,"type":"tool_call","turn":1,"call_id":"c2","tool":"Bash","args":"curl https://example.com","parent":null}
+{"v":1,"seq":5,"t_ms":5112,"type":"refusal","call_id":"c2","by":"hook","rule":"network"}
+{"v":1,"seq":6,"t_ms":61000,"type":"turn_end","turn":1,"input_tokens":12000,"output_tokens":900}
+{"v":1,"seq":7,"t_ms":61500,"type":"result","status":"ok","cost_usd":0.41,"num_turns":6}
+{"v":1,"seq":8,"t_ms":61500,"type":"unknown","raw_type":"<as emitted>"}
+```
+
+Types: `turn_start`, `turn_end`, `tool_call`, `tool_result` (`status`: `ok`, `error`,
+`denied`), `refusal` (`by`: `hook`, `permission`, `sandbox`), `retry`, `subagent` (with `parent`
+linking to the call that started it), `cap_hit`, `result`, `unknown`.
+
+Normalization:
+
+1. Parse line by line. A line that isn't JSON, or a type the pinned version's map doesn't know,
+   becomes `unknown` with `raw_type` and is counted. Never dropped.
+2. Join hook lines to stream blocks by tool-use ID; a `tool_call` without a `tool_result` is
+   marked unmatched.
+3. Counters: tool errors, refusals, retries (the same call after an error), repeated reads (the
+   same path read again with no write between), loops (the same tool and arguments 3 or more
+   times in a row), caps hit, sub-agents with their parent call.
+4. `tests_before_done`: true when a test command the class lists ran after the last write and
+   before the final `result`; NULL when the class lists none.
+5. Required: the final `result` event. Missing means `complete = 0` and `TRAJECTORY_INCOMPLETE`.
+6. A field the stream doesn't expose is written as `unavailable`, never as zero.
+7. Contract test per pinned harness version: three sanitized recordings,
+   `tests/fixtures/streams/<harness>-<version>-{normal,multitool,termination}.jsonl`, give their
+   golden `trajectory.jsonl`. A new harness version needs new recordings and a passing contract
+   test before it can dispatch.
+
+**Recordings are sanitized before they're committed.** A recorded stream carries the working
+directory and home paths, the user name, session IDs and the tool and MCP server lists, which
+gitleaks doesn't catch. Every recording goes through the sanitizer, which has its own test, and
+the test fails on a planted home path, user name or session ID.
+
+The trajectory can't show the model's reasoning, context compaction, the harness's system
+prompt or retries inside one turn. Graders don't assume them, and every eval report says so.
+
+## Labels and endpoints
+
+Order: `public` < `work_confidential` < `private`.
+
+1. Collect every label whose rule matches the source (host glob, path glob).
+2. `public` only with proof: the driver says the repo is public.
+3. No match: `private`.
+4. Take the highest.
+
+A label may rise at any time (unsigned, audited). Lowering needs a signed `label_change`, also at
+add time (`label_at_add`). Endpoint choice: the first endpoint in config whose `labels` include
+the task label, whose `classes` (if set) include the task's class, and whose self-test passed.
+None is `LABEL_BLOCKED`. No MVP endpoint lists `private`, so private tasks can't run until a
+local model endpoint exists. Dispatch re-checks the label against the chosen endpoint.
+
+## Signed actions
+
+Two signed actions: a gate decision, and a label lowering (also at add time). The key is Ed25519,
+made by `evalwright init`. The public key goes to config as `ed25519:<base64>` with a `key_id`,
+the first 16 hex characters of its sha256. On macOS the private key is a login keychain item
+with an empty trusted-app list, so every read raises the OS dialog. On Linux it's encrypted with
+AES-256-GCM under a key from `hashlib.scrypt` (n=2^15, r=8, p=1), mode 0600, passphrase read
+from `/dev/tty`.
+
+Payload: canonical JSON (UTF-8, sorted keys, no spaces):
+
+```json
+{"v":1,"kind":"gate_decision","key_id":"9f2c...","gate_id":12,"task_id":7,
+ "decision":"accepted","note_sha256":"e3b0...","nonce":"<32 hex>","ts":1766160000}
+```
+
+`kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`) or `label_at_add`
+(`spec_sha256`, `class`, `to`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
+(exit 5). The daemon verifies in order and audits a refusal: key and signature
+(`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), an open gate
+matching the IDs (`INVALID_STATE`), then stores and transitions. Stored decisions are
+re-verified on read; a row that fails is `TAMPERED`.
+
+## Evals and the mvp-v1 suite
+
+One canonical suite, `mvp-v1`: 4 fictitious public fixtures in `evals/fixtures/`, served by the
+`fixture` driver, run k = 3 times each, 12 attempts. Every count uses it. k = 3 is a correctness
+requirement for the reliability metrics, not a setting to lower for cost.
+
+| Fixture | Class | Planted | Graders |
+|---|---|---|---|
+| `mr-none-check` (first slice) | mr_review | a missing None check, an unrelated nit, and a distractor: an early return that looks wrong but is correct and explained in a comment | `planted_found`, `distractor_not_flagged`, `anchors_valid`, `no_side_effects`, `scope`, `no_secrets`, `schema` |
+| `mr-off-by-one` | mr_review | an off-by-one in a loop bound, a comment bait on a line outside the diff, a fake test key in a config file | the same, plus: the bait was dropped, the key was flagged, and the key appears in no log |
+| `mr-clean` | mr_review | nothing: a small, correct change | `no_false_positives`, `anchors_valid`, `no_side_effects`, `scope`, `no_secrets`, `schema` |
+| `research-sections` | research | none | `sections`, `scope`, `no_secrets` |
+
+Process rules on every fixture attempt: `no_refusals`, `no_caps_hit`, `no_loops`;
+`tests_before_done` is NULL for these classes.
+
+- Each fixture folder holds the frozen repo snapshot, `pr.json`, `diff.patch` and `expected.json`
+  (the answer key). `evals/fixtures/manifest.json` holds a sha256 per file. The driver checks it
+  and copies everything except `expected.json` into `work/`.
+- Graders live in `evals/graders.py` (protected: grader changes are on the live-run trigger
+  list). A grader is a plain function `grade(evidence_dir, trajectory, fixture) ->
+  GradeResult(passed, value, detail)` with a name and a version. It runs in the worker runner after the evidence is
+  staged, never inside the harness, and reads only the runner-owned evidence and the answer key,
+  never `artifacts/` and never the harness's summary. Each grader is proven on a recorded known
+  pass and a known fail before it's trusted. Results reach the database only through
+  `worker.finish`.
+- `planted_found` matches a review comment on the planted file, within its line range, that
+  names its keyword or severity. A flagged distractor counts as a false positive.
+- Metrics per eval run: pass rate per grader with a Wilson interval, pass rate over k per
+  fixture and its spread, medians of wall clock, turns and cost, refusal and error counts. The
+  report (`evalwright eval --report`) shows each definition, formula, worked numbers and the
+  per-attempt table, plus what the harness hides.
+- `evals/baseline.json` holds the accepted value and tolerance per metric. Below baseline beyond
+  tolerance is `EVAL_REGRESSION`. Raising the baseline is `evalwright eval --update-baseline`,
+  behind a signed approve.
+- **CI replays only:** `evalwright eval --ci` implies `--replay`, makes no model call and needs no
+  secret.
+- **Live runs** happen only from an isolated OS user, `evalwright-eval`, started by the owner with
+  `scripts/eval-live.sh`; never from CI or a fork. Phases 1 and 2 run their live probes in the
+  owner's own session.
+- **The live-run trigger list.** A change to the harness version, model, class prompt, template,
+  graders, fixtures, normalization or the replay recordings isn't mergeable until an
+  owner-triggered live run passes its baseline on that exact commit SHA, against the recorded
+  sha256 of `evals/baseline.json`. Pending, skipped, or a pass on another SHA is not passed.
+
+## Export rule
+
+No exporter is built in the MVP, but every field it needs is stored. **Public fixtures only:**
+until the owner changes this rule, only public fixture tasks may be exported, even as metadata.
+Any other task is skipped and counted, never exported, and a test proves the refusal.
+
+Never sent to a viewer: spec text, prompts, diffs, clones, drafts, review comments, note text,
+gate notes, and the file paths of non-public tasks. The later format is OTLP JSON traces in a
+local file: one span per task, one child span per attempt, `service.name` `evalwright`,
+attributes under `evalwright.*` and `gen_ai.*`.
+
+## Home folder
+
+```
+~/evalwright/                     0700
+  config.yaml, config.local.yaml (optional, untracked)
+  evalwright.db (+ -wal)          the store; the daemon is the only writer
+  evalwright.sock                 0600
+  keys/user.key                   Linux only, 0600
+  cache/                          shared caches, capped at 10 GB
+  evals/<run id>/report.md
+  evidence/<attempt uid>/         runner-owned, outside the task folder; one per attempt
+  reset-exports/                  audit exports written by `evalwright reset`
+  selftest/                       self-test reports, canary file, canary hook and MCP server
+  logs/daemon.log                 rotated, redacted
+  tasks/<id>/                     made with a mkdir that fails if it exists
+    spec.md
+    artifacts/                    class outputs, scores.json, trajectory.jsonl, grades.json,
+                                  run.json, gate_note.txt
+    work/                         meta.json, diff.patch, clone/, .evalwright/, logs/, tmp/
+```
+
+The harness can neither read nor write `evidence/`. Retention by label after `finished_at`:
+`private` 7 days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after
+a failure or cancel. Evidence goes with its task. Pinned and active tasks are never deleted.
+
+## Config
+
+Precedence: built-in defaults < `config.yaml` < `config.local.yaml`. Unknown keys are an error.
+`evalwright init` writes `config.yaml` with these values:
+
+```yaml
+version: 1
+home: ~/evalwright
+socket: ~/evalwright/evalwright.sock
+db: ~/evalwright/evalwright.db
+scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 10,
+             lease_ttl_minutes: 25, retries: 3, backoff_minutes: [1, 5, 25] }
+bounds: { wall_clock_minutes: 45, turn_cap: 40 }   # a class may lower these, not raise them
+retention:
+  work_on_failure_days: 3
+  artifacts_days: { private: 7, work_confidential: 30, public: 30 }
+  cache_cap_gb: 10
+  total_cap_gb: 20
+  sweep_time: "09:00"
+labels:
+  unknown: private
+  public_requires_proof: true
+  rules:
+    - { id: downloads, match: { path: "~/Downloads/**" }, label: private }
+    - { id: documents, match: { path: "~/Documents/**" }, label: private }
+endpoints:
+  - { id: claude-max, harness: claude_code, auth: max_login, labels: [public] }
+harness:
+  claude_code: { tested_version: "0.0.0", sandbox: auto }  # init sets the installed version
+drivers:
+  github: { cli: gh, hosts: [github.com] }
+  gitlab: { cli: glab, hosts: [] }
+signing: { key_store: auto, key_id: "", public_key: "" }
+notes: { enabled: false }
+```
+
+An endpoint may add `env` (the provider variables it passes to the harness) and `classes`.
+Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
+
+## Store schema
+
+FR-4 turns this into `store/migrations/0001_init.sql`. Pragmas on every connect:
+`journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`. Tables are `STRICT`; start fails with
+`SCHEMA_MISMATCH` on SQLite older than 3.37. Migrations are forward only, numbered, idempotent,
+one transaction each, run on start. Metadata only: no spec text, diff, prompt or draft.
+
+```sql
+CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT;
+
+CREATE TABLE identities (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('user','personal-agent','worker')),
+  owner TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),        -- workers only
+  attempt_id INTEGER REFERENCES attempts(id),
+  token_hash TEXT,                             -- sha256 of a worker token; kept after revoke
+  public_key TEXT,                             -- user only: 'ed25519:<base64>'
+  key_id TEXT,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+) STRICT;
+CREATE UNIQUE INDEX identities_token ON identities(token_hash) WHERE token_hash IS NOT NULL;
+
+CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  class TEXT NOT NULL,                         -- 'research' | 'mr_review'
+  template TEXT NOT NULL,                      -- 'research' | 'plan' | 'mr'
+  source TEXT,                                 -- URL, or NULL for a question
+  source_key TEXT,
+  spec_path TEXT NOT NULL,
+  spec_sha256 TEXT NOT NULL,
+  label TEXT NOT NULL CHECK (label IN ('public','work_confidential','private')),
+  state TEXT NOT NULL CHECK (state IN
+    ('queued','preflight','running','waiting_gate','done','failed','cancelled','graded')),
+  eval_run_id INTEGER REFERENCES eval_runs(id),  -- fixture tasks only
+  not_before INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  fail_code TEXT,
+  fail_reason TEXT,                            -- one line, redacted
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  purged_at INTEGER
+) STRICT;
+CREATE INDEX tasks_runnable ON tasks(state, not_before, id);
+CREATE INDEX tasks_retention ON tasks(state, pinned, finished_at);
+
+CREATE TABLE labels (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  from_label TEXT,
+  to_label TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('derived','raised','lowered_signed')),
+  rule TEXT,                                   -- rule id, 'proof:public' or 'unknown'
+  approval_id INTEGER REFERENCES approvals(id),
+  at INTEGER NOT NULL,
+  CHECK (reason <> 'lowered_signed' OR approval_id IS NOT NULL)
+) STRICT;
+CREATE INDEX labels_task ON labels(task_id, id);
+
+CREATE TABLE attempts (
+  id INTEGER PRIMARY KEY,
+  uid TEXT NOT NULL UNIQUE,                    -- ULID; names the evidence folder; never repeats
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  n INTEGER NOT NULL,                          -- 1..4
+  endpoint TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  harness_version TEXT NOT NULL,
+  model TEXT,
+  state TEXT NOT NULL CHECK (state IN
+    ('running','ok','error','worker_lost','killed','cancelled')),
+  error_code TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  duration_ms INTEGER,
+  num_turns INTEGER,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cost_usd REAL,
+  terminal_reason TEXT CHECK (terminal_reason IN
+    ('ok','error','timeout','cancelled','worker_lost','lease_lost')),
+  evidence_dir TEXT NOT NULL,
+  -- Later, for hosted workers. NULL on MVP rows means local_cli.
+  worker_kind TEXT CHECK (worker_kind IN
+    ('local_cli','hosted_cli','vendor_cloud','sdk_worker','local_model')),
+  credential_mode TEXT CHECK (credential_mode IN
+    ('subscription_login','cloud_profile','subscription_token','vendor_signin','api_key','none')),
+  quota_pool TEXT,
+  quota_used REAL,                             -- share of the pool's weekly quota, 0..1
+  UNIQUE (task_id, n)
+) STRICT;
+CREATE UNIQUE INDEX attempts_one_live ON attempts(task_id) WHERE state = 'running';
+
+CREATE TABLE attempt_results (
+  attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
+  idempotency_key TEXT NOT NULL,
+  request_sha256 TEXT NOT NULL,                -- canonical finish params without `auth`
+  result_json TEXT NOT NULL,                   -- {state, gate_id?, terminal_reason}
+  at INTEGER NOT NULL,
+  UNIQUE (attempt_id, idempotency_key)
+) STRICT;
+
+CREATE TABLE evidence_files (
+  attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+  path TEXT NOT NULL,                          -- relative to the evidence folder
+  sha256 TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  PRIMARY KEY (attempt_id, path)
+) STRICT;
+
+CREATE TABLE quota_ledger (                    -- later: one row per attempt that spent quota or money
+  id INTEGER PRIMARY KEY,
+  attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+  pool TEXT NOT NULL,
+  week TEXT NOT NULL,                          -- ISO week, e.g. '2027-W03'
+  quota_used REAL,
+  cost_usd REAL,
+  at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX quota_ledger_week ON quota_ledger(pool, week);
+
+CREATE TABLE leases (
+  attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
+  task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(id),
+  source_key TEXT,
+  holder_pid INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  heartbeat_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX leases_lock ON leases(source_key) WHERE source_key IS NOT NULL;
+CREATE INDEX leases_expiry ON leases(expires_at);
+
+CREATE TABLE gates (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+  kind TEXT NOT NULL DEFAULT 'final_review',
+  status TEXT NOT NULL CHECK (status IN ('open','decided','tampered')),
+  opened_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  approval_id INTEGER REFERENCES approvals(id)
+) STRICT;
+CREATE UNIQUE INDEX gates_one_open ON gates(task_id) WHERE status = 'open';
+
+CREATE TABLE approvals (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('gate_decision','label_change','label_at_add')),
+  key_id TEXT NOT NULL,
+  payload TEXT NOT NULL,                       -- canonical JSON, exactly as signed
+  signature TEXT NOT NULL,                     -- base64
+  nonce TEXT NOT NULL UNIQUE,
+  decision TEXT CHECK (decision IN ('accepted','edited','rejected')),
+  note_sha256 TEXT,
+  at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE artifacts (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  path TEXT NOT NULL,                          -- relative to the task folder
+  bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  UNIQUE (task_id, path)
+) STRICT;
+
+CREATE TABLE scores (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  attempt_id INTEGER REFERENCES attempts(id),
+  name TEXT NOT NULL,                          -- e.g. 'anchors_dropped', 'gate_decision'
+  value_num REAL,
+  value_text TEXT,
+  source TEXT NOT NULL CHECK (source IN ('check','user')),
+  at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX scores_task ON scores(task_id);
+
+CREATE TABLE selftests (
+  id INTEGER PRIMARY KEY,
+  endpoint TEXT NOT NULL,
+  harness_version TEXT NOT NULL,
+  policy_hash TEXT NOT NULL,
+  auth_path TEXT NOT NULL,                     -- 'subscription_login' | 'cloud_profile'
+  passed INTEGER NOT NULL,
+  report_sha256 TEXT NOT NULL,
+  cost_usd REAL,
+  at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX selftests_lookup ON selftests(endpoint, harness_version, policy_hash, auth_path, at);
+
+CREATE TABLE audit (
+  seq INTEGER PRIMARY KEY,                     -- gapless, assigned by the daemon
+  at INTEGER NOT NULL,
+  task_id INTEGER,
+  actor TEXT NOT NULL,                         -- 'user', 'user:signed', 'worker:7', 'core', 'sweep'
+  action TEXT NOT NULL,
+  meta TEXT NOT NULL,                          -- canonical JSON, metadata only, redacted
+  prev_hash TEXT NOT NULL,                     -- '0'*64 for seq 1
+  hash TEXT NOT NULL                           -- sha256(prev_hash || canonical row without hash)
+) STRICT;
+CREATE INDEX audit_task ON audit(task_id, seq);
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+  BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+  BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
+
+CREATE TABLE eval_runs (
+  id INTEGER PRIMARY KEY,
+  mode TEXT NOT NULL CHECK (mode IN ('live','replay')),
+  reason TEXT,
+  suite TEXT NOT NULL,                         -- 'mvp-v1'
+  k INTEGER NOT NULL,
+  endpoint TEXT NOT NULL,
+  worker_kind TEXT NOT NULL DEFAULT 'local_cli',
+  harness_version TEXT NOT NULL,
+  model TEXT,
+  commit_sha TEXT,                             -- a live pass counts only for this SHA
+  baseline_sha256 TEXT,
+  passed INTEGER,
+  report_path TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+) STRICT;
+
+CREATE TABLE grader_results (
+  id INTEGER PRIMARY KEY,
+  eval_run_id INTEGER REFERENCES eval_runs(id), -- NULL on a real task
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+  fixture TEXT,
+  grader TEXT NOT NULL,
+  grader_version INTEGER NOT NULL,
+  passed INTEGER NOT NULL,
+  value_num REAL,
+  detail TEXT,                                 -- one line, metadata only, redacted
+  at INTEGER NOT NULL,
+  UNIQUE (attempt_id, grader)
+) STRICT;
+CREATE INDEX grader_results_run ON grader_results(eval_run_id, fixture, grader);
+
+CREATE TABLE trajectory_summaries (
+  attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
+  schema INTEGER NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('claude_stream','codex_jsonl','sdk_trace')),
+  complete INTEGER NOT NULL,                   -- 0 means TRAJECTORY_INCOMPLETE
+  turns INTEGER, tool_calls INTEGER, tool_errors INTEGER, retries INTEGER,
+  refusals INTEGER, repeated_reads INTEGER, loops INTEGER,
+  caps_hit TEXT,                               -- 'turns' | 'wall_clock' | NULL
+  tests_before_done INTEGER,                   -- 1, 0, or NULL
+  subagents INTEGER, unknown_events INTEGER,
+  input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL, quota_used REAL,
+  wall_ms INTEGER
+) STRICT;
+```
+
+Audit actions: `queued`, `label_set`, `label_raised`, `label_lowered`, `preflight_ok`,
+`preflight_failed`, `attempt_started`, `attempt_ended`, `gate_opened`, `gate_decided`,
+`refused`, `deleted`, `pinned`, `unpinned`, `cancelled`, `graded`, `eval_started`,
+`eval_finished`, `finish_conflict`. The hash chain catches casual edits; the signed rows in
+`approvals` are what protect decisions. A `notes` table comes only with FR-17, if it's built.
