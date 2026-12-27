@@ -1,5 +1,6 @@
 """SPEC.md is a contract: its schema must apply, and its sections must be citable."""
 
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -78,7 +79,9 @@ def test_every_foreign_key_names_a_real_table_and_column():
     tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     info = {t: db.execute(f"PRAGMA table_info({t})").fetchall() for t in tables}
     columns = {t: {row[1] for row in rows} for t, rows in info.items()}
-    primary = {t: [row[1] for row in rows if row[5]] for t, rows in info.items()}
+    primary = {
+        t: [r[1] for r in sorted(rows, key=lambda r: r[5]) if r[5]] for t, rows in info.items()
+    }
     unique = {
         t: [
             [row[2] for row in db.execute(f"PRAGMA index_info({index[1]})")]
@@ -171,6 +174,14 @@ def test_internal_links_resolve():
     assert links
     for link in links:
         assert link in slugs, link
+
+
+def test_signed_payload_example_is_canonical():
+    signed = _sections(SPEC.read_text())["Signed actions"]
+    example = re.search(r"```json\n(.*?)```", signed, re.S).group(1)
+    payload = json.loads(example)
+    one_line = "".join(line.strip() for line in example.splitlines())
+    assert one_line == json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def test_section_anchors_are_unique():

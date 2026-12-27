@@ -112,7 +112,7 @@ the scanner finds it.
 ## Versions and the CLI
 
 - `evalwright.__version__`: the package version, from the installed metadata.
-- `API_VERSION = 1`: every API response carries `"api": 1`. A client with another major version
+- `API_VERSION = 1`: every API response carries `"api": 1`. A client with another API version
   gets `SCHEMA_MISMATCH`.
 - `SCHEMA_VERSION = 1`: the database schema the package expects. Each new migration raises it.
 - `evalwright version` prints `evalwright <version> (api <n>, schema <n>)`, or with `--json`
@@ -247,7 +247,7 @@ they never open a user gate.
 | `running` | `failed` | not retryable, or retries used up | core |
 | `queued`, `preflight`, `running`, `waiting_gate` | `cancelled` | `task.cancel` | user |
 | `waiting_gate` | `done` | `gate.decide` with a valid signature, on an `open` or `tampered` gate | user |
-| `done` | `waiting_gate` | a stored decision fails verification on read; the gate becomes `tampered` | core |
+| `done` | `waiting_gate` | a stored decision fails verification on read, task not purged; the gate becomes `tampered` | core |
 
 - Every transition is one SQLite transaction that checks the old state, updates it and writes
   the audit row. Zero rows updated is `INVALID_STATE`.
@@ -306,7 +306,8 @@ they never open a user gate.
   group, and after 30 s SIGKILL to both. The lease row **stays** until the runner is not alive
   and the harness group is gone; only then is it deleted and the retry rule applied, on a later
   tick. If they still exist 60 s after SIGKILL, the task ends `failed` with `fail_code`
-  `LEASE_LOST`, no retry, and doctor reports the stuck process.
+  `LEASE_LOST`, no retry, the lease row is deleted (so its `source_key` lock is freed) and the
+  stuck PID and group go into the `lease_stuck` audit row, which doctor reports.
   A task already `cancelled` stays `cancelled` either way; nothing is retried.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
   `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
@@ -600,9 +601,11 @@ p=1), mode 0600, passphrase read from `/dev/tty`.
 Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 
 ```json
-{"v":1,"kind":"gate_decision","key_id":"9f2c...","gate_id":12,"task_id":7,
- "decision":"accepted","note_sha256":"e3b0...","nonce":"<32 hex>","ts":1766160000}
+{"decision":"accepted","gate_id":12,"key_id":"9f2c...","kind":"gate_decision",
+ "nonce":"<32 hex>","note_sha256":"e3b0...","task_id":7,"ts":1766160000,"v":1}
 ```
+
+(Shown wrapped; the signed bytes are one line.)
 
 `kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`) or `label_at_add`
 (`spec_sha256`, `class`, `to`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
@@ -981,9 +984,12 @@ CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
   BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
 ```
 
-Audit actions: `queued`, `label_set`, `label_raised`, `label_lowered`, `preflight_ok`,
-`preflight_failed`, `attempt_started`, `attempt_ended`, `gate_opened`, `gate_decided`,
-`refused`, `deleted`, `pinned`, `unpinned`, `cancelled`, `graded`, `eval_started`,
+Audit actions, a closed list (a new one is a change to this section): `queued`, `requeued`
+(a retry), `label_set`, `label_raised`, `label_lowered`, `label_voided` (a lowering that failed
+re-verification), `preflight_ok`, `preflight_failed`, `attempt_started`, `attempt_ended` (with
+the terminal reason, including `worker_lost` and `lease_lost`), `lease_stuck`, `gate_opened`,
+`gate_decided`, `gate_tampered` (the task reopens), `gate_closed` (by cancel), `refused`,
+`deleted`, `pinned`, `unpinned`, `cancelled`, `failed`, `graded`, `eval_started`,
 `eval_finished`, `finish_conflict`. The hash chain catches casual edits; the signed rows in
 `approvals` are what protect decisions. A `notes` table comes only with FR-17, if it's built.
 
