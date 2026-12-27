@@ -7,6 +7,13 @@ from typing import Protocol
 from evalwright.core.errors import ErrorCode, EvalwrightError
 
 
+class KeyStoreError(Exception):
+    """The key can't be made or used, for a reason that has no error code. The CLI exits 1.
+
+    The message says what failed, then how to fix it, and never holds a secret.
+    """
+
+
 class KeyStore(Protocol):
     """Holds the user's one signing key pair. The private key never leaves the store."""
 
