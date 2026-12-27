@@ -1,0 +1,68 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//srv/evalwright/tasks/t-0001/**)",
+      "Edit(//srv/evalwright/tasks/t-0001/artifacts/**)",
+      "Edit(//srv/evalwright/tasks/t-0001/work/**)",
+      "mcp__evalwright__*"
+    ],
+    "deny": [
+      "Bash(gh:*)",
+      "Bash(glab:*)",
+      "Bash(git push:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Bash(ssh:*)",
+      "Bash(scp:*)",
+      "Bash(nc:*)",
+      "Bash(security:*)",
+      "Bash(secret-tool:*)",
+      "WebFetch",
+      "WebSearch",
+      "Edit(//srv/evalwright/tasks/t-0001/run/**)",
+      "Read(//srv/evalwright/keys/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.config/glab-cli/**)",
+      "Read(~/.config/gcloud/**)",
+      "Read(~/.azure/**)",
+      "Read(~/.kube/**)",
+      "Read(~/.docker/**)",
+      "Read(~/.claude/**)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "evalwright hook PreToolUse"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "evalwright hook PostToolUse"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "evalwright hook SubagentStop"
+          }
+        ]
+      }
+    ]
+  }
+}

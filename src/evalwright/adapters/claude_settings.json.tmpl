@@ -1,0 +1,52 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(/${task_dir}/**)",
+      "Edit(/${task_dir}/artifacts/**)",
+      "Edit(/${task_dir}/work/**)",
+      "mcp__evalwright__*"
+    ],
+    "deny": [
+      "Bash(gh:*)",
+      "Bash(glab:*)",
+      "Bash(git push:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Bash(ssh:*)",
+      "Bash(scp:*)",
+      "Bash(nc:*)",
+      "Bash(security:*)",
+      "Bash(secret-tool:*)",
+      "WebFetch",
+      "WebSearch",
+      "Edit(/${task_dir}/run/**)",
+      "Read(/${home}/keys/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.config/glab-cli/**)",
+      "Read(~/.config/gcloud/**)",
+      "Read(~/.azure/**)",
+      "Read(~/.kube/**)",
+      "Read(~/.docker/**)",
+      "Read(~/.claude/**)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "autoAllowBashIfSandboxed": false,
+    "allowUnsandboxedCommands": false
+  },
+  "hooks": {
+    "PreToolUse": [
+      {"hooks": [{"type": "command", "command": "evalwright hook PreToolUse"}]}
+    ],
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "evalwright hook PostToolUse"}]}
+    ],
+    "SubagentStop": [
+      {"hooks": [{"type": "command", "command": "evalwright hook SubagentStop"}]}
+    ]
+  }
+}
