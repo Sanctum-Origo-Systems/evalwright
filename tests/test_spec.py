@@ -226,6 +226,16 @@ def test_fixture_and_grader_examples_parse_and_agree():
     examples = _fixture_examples()
     assert set(examples) == {"meta.v1", "review.v1", "expected.v1"}
     review, expected = examples["review.v1"], examples["expected.v1"]
+    assert set(review) == {"schema", "source", "comments"}
+    assert set(examples["meta.v1"]) == {
+        "schema",
+        "source",
+        "title",
+        "body",
+        "base",
+        "head",
+        "changed",
+    }
     severities = {"blocker", "major", "minor", "nit"}
     for comment in review["comments"]:
         assert set(comment) == {"file", "line", "severity", "comment", "evidence"}
@@ -243,4 +253,8 @@ def test_fixture_and_grader_examples_parse_and_agree():
     planted, comment = expected["planted"][0], review["comments"][0]
     assert comment["file"] == planted["file"]
     assert planted["lines"][0] <= comment["line"] <= planted["lines"][1]
+    text = comment["comment"].lower()
+    named = any(keyword.lower() in text for keyword in planted["keywords"])
+    assert named or comment["severity"] == planted["severity"]
+    assert named, "the example should show the keyword rule, not only the severity rule"
     assert examples["meta.v1"]["source"] == review["source"]

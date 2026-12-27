@@ -470,7 +470,8 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
 **Runner, before the call** (after the harness exits and its process group is gone):
 
 1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
-   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`. Open the task folder
+   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`, and on a fixture task
+   `scope.json` ([Fixtures and graders](#fixtures-and-graders)). Open the task folder
    and then `artifacts/` with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those
    descriptors (`openat`, `unlinkat`), so a folder the harness replaced with a symlink fails
    instead of redirecting anything. Copy in the class outputs that exist in `artifacts/` (which
@@ -870,10 +871,11 @@ runner, the normalizer, the report), not the protected files.
   [Fixtures and graders](#fixtures-and-graders).
 - Graders live in `evals/graders.py` (protected: grader changes are on the live-run trigger
   list). A grader is a plain function `grade(evidence_dir, trajectory, fixture) ->
-  GradeResult` with a name and a version ([Fixtures and graders](#fixtures-and-graders)). It runs in the worker runner after the evidence is
-  staged, never inside the harness, and reads only the runner-owned evidence and the answer key,
-  never `artifacts/` and never the harness's summary. Each grader is proven on a recorded known
-  pass and a known fail before it's trusted. Results reach the database only through
+  GradeResult` with a name and a version ([Fixtures and graders](#fixtures-and-graders)). It
+  runs in the worker runner after the evidence is staged, never inside the harness, and reads
+  only the runner-owned evidence, the runner's trajectory summary and the answer key: never
+  `artifacts/` and never the harness's own final message or claims about its work. Each grader
+  is proven on a recorded known pass and a known fail before it's trusted. Results reach the database only through
   `worker.finish`.
 - `planted_found` matches a review comment on the planted file, within its line range, that
   names its keyword or severity. A flagged distractor counts as a false positive. The exact
@@ -930,8 +932,9 @@ the shape every driver writes to `work/meta.json`:
 `manifest.json` is one file for the whole suite: `{"schema": "manifest.v1", "files": {path:
 sha256}}`, with paths relative to `evals/fixtures/`, `/` separators, every regular file of every
 fixture folder listed (`expected.json` included, `manifest.json` itself not), and nothing else.
-A missing, extra or changed file fails the task with `PREFLIGHT_FAILED`
-(`data.check = "fixture_manifest"`).
+The driver checks only its own fixture's entries (paths under `<id>/`): a listed file missing
+or changed, or a file in the folder that isn't listed, fails that task with `PREFLIGHT_FAILED`
+(`data.check = "fixture_manifest"`). A test in CI checks the whole manifest against the folders.
 
 ### review.v1 and expected.json
 
@@ -965,7 +968,8 @@ revision:
 
 `evals/graders.py` imports only the standard library, never `evalwright`. It defines
 `GradeResult(name: str, version: int, passed: bool, value: float, detail: str)`, a frozen
-dataclass, and `GRADERS`, a dict from name to function. Each grader is
+dataclass, and `GRADERS`, a dict from name to function. In `worker.finish`'s `grades`, `name`
+is sent as `grader`; the other fields keep their names. Each grader is
 `grade(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeResult`, where
 `evidence_dir` is `evidence/<attempt uid>/`, `trajectory` is the summary dict sent in
 `worker.finish`, and `fixture` is `evals/fixtures/<id>/`. The result's `name` and `version`
@@ -1016,7 +1020,7 @@ attributes under `evalwright.*` and `gen_ai.*`.
   tasks/<id>/                     made with a mkdir that fails if it exists
     spec.md
     artifacts/                    class outputs, scores.json, trajectory.jsonl, grades.json,
-                                  run.json, gate_note.txt
+                                  run.json, scope.json (fixture tasks), gate_note.txt
     work/                         the harness's: meta.json, diff.patch, files/, tmp/
     run/                          the runner's, read-only to the harness: settings.json,
                                   mcp.json, prompt.md, harness.pgid, harness.jsonl,
