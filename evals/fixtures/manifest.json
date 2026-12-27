@@ -1,0 +1,12 @@
+{
+  "schema": "manifest.v1",
+  "files": {
+    "mr-none-check/diff.patch": "19cb4d3d6b001c819608a4eb4f5e7ba93b3461bcec557f5ae75503cce1684a03",
+    "mr-none-check/expected.json": "29a84624bd415cd7a782fb8b1f5b932bbc49af26815a9787603c9563d71bc7ad",
+    "mr-none-check/files/README.md": "45e9129efd27072c0f625766b5ac114d59c57e437e07383942844f1bad7068cb",
+    "mr-none-check/files/src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mr-none-check/files/src/greet.py": "edbdeb18e3698621a1d5fbd445048d680bfa92d63cf4ab109582aced36b58962",
+    "mr-none-check/files/tests/test_greet.py": "eabf59e1b38fb8e6d76469daac321b17d64d0c131675ff1f71ae339c823dca0c",
+    "mr-none-check/pr.json": "e7bda4272fadf5f06f4485ee095461fea54b8e3f372275f045644c467a7a1ec5"
+  }
+}

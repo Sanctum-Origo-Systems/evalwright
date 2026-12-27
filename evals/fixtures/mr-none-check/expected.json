@@ -1,0 +1,49 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-none-check",
+  "planted": [
+    {
+      "id": "missing-none-check",
+      "file": "src/greet.py",
+      "lines": [
+        24,
+        26
+      ],
+      "keywords": [
+        "returns None",
+        "return None",
+        "be None",
+        "is None",
+        "on None",
+        "for None",
+        "against None",
+        "handle None",
+        "None check",
+        "NoneType",
+        "AttributeError",
+        "null"
+      ],
+      "severity": "major"
+    }
+  ],
+  "nits": [
+    {
+      "id": "docstring-typo",
+      "file": "src/greet.py",
+      "lines": [
+        23,
+        23
+      ]
+    }
+  ],
+  "distractors": [
+    {
+      "id": "empty-sentence-early-return",
+      "file": "src/greet.py",
+      "lines": [
+        16,
+        18
+      ]
+    }
+  ]
+}
