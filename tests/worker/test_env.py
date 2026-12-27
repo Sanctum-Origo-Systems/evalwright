@@ -11,11 +11,40 @@ CACHE = Path("/example/cache")
 COMPUTED = {"TMPDIR": "/example/tasks/t1/work/tmp", "XDG_CACHE_HOME": "/example/cache"}
 BASE = {"PATH": "/example/bin", "HOME": "/example/home", "LANG": "C.UTF-8"}
 ENDPOINT = {"EXAMPLE_BASE_URL": "http://endpoint.invalid"}
-BLOCKED = ["SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"]
+REFUSED_UPPER = [
+    # At least one name for each refused prefix.
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "GLAB_CONFIG_DIR",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "GIT_SSH_COMMAND",
+    # Every name refused exactly.
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "PERL5OPT",
+    "RUBYOPT",
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+]
+REFUSED = REFUSED_UPPER + [name.lower() for name in REFUSED_UPPER]
 
 
 def test_only_the_allowlist_and_the_endpoint_variables_are_passed():
-    parent = BASE | dict.fromkeys(BLOCKED, "fake") | {"UNRELATED": "x"}
+    parent = dict.fromkeys(REFUSED, "fake") | {"UNRELATED": "x"} | BASE
+    assert build_env(parent, WORK, CACHE, {}) == BASE | COMPUTED
     assert build_env(parent, WORK, CACHE, ENDPOINT) == {
         "PATH": "/example/bin",
         "HOME": "/example/home",
@@ -34,10 +63,28 @@ def test_the_temporary_and_cache_folders_are_strings_from_the_given_paths(tmp_pa
     assert all(type(item) is str for pair in env.items() for item in pair)
 
 
-@pytest.mark.parametrize("name", BLOCKED)
-def test_a_blocked_name_in_the_endpoint_variables_is_dropped(name):
-    env = build_env(BASE, WORK, CACHE, ENDPOINT | {name: "fake"})
-    assert env == BASE | COMPUTED | ENDPOINT
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_refused_endpoint_variable_raises_with_its_name_and_not_its_value(name):
+    parent, endpoint = dict(BASE), ENDPOINT | {name: "fake-value"}
+    parent_before, endpoint_before = dict(parent), dict(endpoint)
+    with pytest.raises(ValueError) as caught:
+        build_env(parent, WORK, CACHE, endpoint)
+    assert name in str(caught.value).split()
+    assert "fake-value" not in str(caught.value)
+    assert parent == parent_before
+    assert endpoint == endpoint_before
+
+
+def test_other_endpoint_variables_pass_unchanged():
+    # A prefix only counts at the start of a name, and an exact name only as a whole.
+    endpoint = {
+        "FOX_ENDPOINT_URL": "http://endpoint.invalid",
+        "FOX_API_KEY": "fake",
+        "FOX_GITHUB_MODE": "On",
+        "ENVIRONMENT": "x",
+        "fox_model": "Mixed-Case",
+    }
+    assert build_env(BASE, WORK, CACHE, endpoint) == BASE | COMPUTED | endpoint
 
 
 @pytest.mark.parametrize("name", BASE)
@@ -50,16 +97,6 @@ def test_an_empty_parent_leaves_only_the_computed_names():
     assert build_env({}, WORK, CACHE, {}) == COMPUTED
 
 
-def test_endpoint_variables_do_not_override_the_computed_names():
-    endpoint = {"TMPDIR": "/elsewhere/tmp", "XDG_CACHE_HOME": "/elsewhere/cache"}
-    assert build_env(BASE, WORK, CACHE, endpoint) == BASE | COMPUTED
-
-
-def test_an_endpoint_variable_wins_over_the_parents():
-    env = build_env(BASE, WORK, CACHE, {"LANG": "en_US.UTF-8"})
-    assert env == BASE | COMPUTED | {"LANG": "en_US.UTF-8"}
-
-
 def test_the_process_environment_is_not_read(monkeypatch):
     monkeypatch.setenv("LANG", "from-the-process")
     monkeypatch.setenv("EVALWRIGHT_TEST_ONLY", "from-the-process")
@@ -68,8 +105,7 @@ def test_the_process_environment_is_not_read(monkeypatch):
 
 
 def test_the_inputs_are_unchanged_and_no_folder_is_created(tmp_path):
-    parent = BASE | {"GH_TOKEN": "fake"}
-    endpoint = ENDPOINT | {"GH_TOKEN": "fake", "TMPDIR": "/elsewhere/tmp"}
+    parent, endpoint = BASE | {"GH_TOKEN": "fake"}, dict(ENDPOINT)
     parent_before, endpoint_before = dict(parent), dict(endpoint)
     work_dir, cache_dir = tmp_path / "work", tmp_path / "cache"
     work_dir.mkdir()
