@@ -1,0 +1,13 @@
+{
+  "schema": "review.v1",
+  "source": "fixture://mr-none-check",
+  "comments": [
+    {
+      "file": "src/greet.py",
+      "line": 24,
+      "severity": "major",
+      "comment": "Please rename this function to something shorter.",
+      "evidence": ""
+    }
+  ]
+}

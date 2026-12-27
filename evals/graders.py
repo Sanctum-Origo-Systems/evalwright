@@ -6,6 +6,7 @@ input: a missing or invalid input fails, with a detail saying why.
 """
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,7 +132,11 @@ def _expected(fixture: Path) -> dict:
         keywords = item["keywords"]
         if not isinstance(item["severity"], str) or item["severity"] not in SEVERITIES - {"nit"}:
             raise _Bad("expected.json: a planted severity must be blocker, major or minor")
-        if not isinstance(keywords, list) or not all(isinstance(k, str) and k for k in keywords):
+        if (
+            not isinstance(keywords, list)
+            or not keywords
+            or not all(isinstance(k, str) and _words(k) for k in keywords)
+        ):
             raise _Bad("expected.json: invalid keywords")
     return expected
 
@@ -139,6 +144,16 @@ def _expected(fixture: Path) -> dict:
 def _on(comment: dict, item: dict) -> bool:
     first, last = _lines(item["lines"])
     return comment["file"] == item["file"] and first <= comment["line"] <= last
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.casefold())
+
+
+def _contains(comment: str, keyword: str) -> bool:
+    """Whether keyword's words appear in comment side by side, in order, ignoring case."""
+    said, phrase = _words(comment), _words(keyword)
+    return any(said[i : i + len(phrase)] == phrase for i in range(len(said)))
 
 
 def _issue_comments(comments: list[dict]) -> list[dict]:
@@ -166,7 +181,10 @@ def schema(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeResult:
 
 
 def planted_found(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeResult:
-    """Every planted issue is named by an issue comment on its file and lines."""
+    """Every planted issue has an issue comment on its file and lines that contains a keyword.
+
+    Severity never counts. The match checks words, not meaning.
+    """
 
     def body() -> tuple[bool, float, str]:
         planted = _expected(fixture)["planted"]
@@ -175,13 +193,9 @@ def planted_found(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeR
         issues = _issue_comments(_review(evidence_dir, fixture))
         missed = []
         for item in planted:
-            keywords = [keyword.lower() for keyword in item["keywords"]]
             if not any(
                 _on(comment, item)
-                and (
-                    any(keyword in comment["comment"].lower() for keyword in keywords)
-                    or comment["severity"] == item["severity"]
-                )
+                and any(_contains(comment["comment"], keyword) for keyword in item["keywords"])
                 for comment in issues
             ):
                 missed.append(item["id"])
