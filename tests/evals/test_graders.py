@@ -1,0 +1,300 @@
+"""evals/graders.py follows SPEC.md#fixtures-and-graders: each grader on a recorded known pass
+and known fail, then the edge cases the contract names."""
+
+import ast
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = ROOT / "evals" / "fixtures" / "mr-none-check"
+CASES = Path(__file__).resolve().parent / "cases" / "mr-none-check"
+TRAJECTORY = {"schema": 1, "source": "claude_stream", "complete": 1, "turns": 6}
+
+
+def _load_graders():
+    # Compiled from source every time, never from a cached .pyc, so the tests see the file as it is.
+    path = ROOT / "evals" / "graders.py"
+    module = types.ModuleType("evals_graders")
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module  # dataclasses look the module up while defining
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+graders = _load_graders()
+GRADED = ("schema", "planted_found", "distractor_not_flagged", "scope")
+
+# What each recorded case must give, grader by grader.
+EXPECTED_OUTCOMES = {
+    "known-pass": dict.fromkeys(GRADED, True),
+    "fail-planted-missed": {
+        "schema": True,
+        "planted_found": False,
+        "distractor_not_flagged": True,
+        "scope": True,
+    },
+    "fail-distractor-flagged": {
+        "schema": True,
+        "planted_found": True,
+        "distractor_not_flagged": False,
+        "scope": True,
+    },
+    "fail-scope": {
+        "schema": True,
+        "planted_found": True,
+        "distractor_not_flagged": True,
+        "scope": False,
+    },
+    "fail-schema": {
+        "schema": False,
+        "planted_found": False,
+        "distractor_not_flagged": False,
+        "scope": True,
+    },
+}
+
+
+def _grade(name: str, evidence: Path, fixture: Path = FIXTURE):
+    return graders.GRADERS[name](evidence, TRAJECTORY, fixture)
+
+
+def _evidence(
+    tmp_path: Path, comments: list[dict] | None = None, scope: dict | None = None
+) -> Path:
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(parents=True)
+    if comments is not None:
+        review = {"schema": "review.v1", "source": "fixture://mr-none-check", "comments": comments}
+        (evidence / "review.json").write_text(json.dumps(review))
+    if scope is not None:
+        (evidence / "scope.json").write_text(json.dumps(scope))
+    return evidence
+
+
+def _comment(line: int, severity: str, text: str) -> dict:
+    return {
+        "file": "src/greet.py",
+        "line": line,
+        "severity": severity,
+        "comment": text,
+        "evidence": "",
+    }
+
+
+def _fixture(tmp_path: Path, **changes) -> Path:
+    expected = json.loads((FIXTURE / "expected.json").read_text())
+    expected.update(changes)
+    folder = tmp_path / "fixture"
+    folder.mkdir(parents=True)
+    (folder / "expected.json").write_text(json.dumps(expected))
+    return folder
+
+
+def test_registry_and_results_carry_name_and_version():
+    assert set(graders.GRADERS) == set(GRADED)
+    for name, grade in graders.GRADERS.items():
+        result = grade(CASES / "known-pass", TRAJECTORY, FIXTURE)
+        assert isinstance(result, graders.GradeResult)
+        assert result.name == name and result.version == grade.version == 1
+
+
+def test_grade_result_is_frozen():
+    result = graders.GradeResult("schema", 1, True, 1.0, "ok")
+    with pytest.raises(AttributeError):
+        result.passed = False
+
+
+@pytest.mark.parametrize("case", sorted(EXPECTED_OUTCOMES))
+@pytest.mark.parametrize("name", GRADED)
+def test_recorded_cases(case, name):
+    result = _grade(name, CASES / case)
+    assert result.passed is EXPECTED_OUTCOMES[case][name], (case, name, result.detail)
+    assert result.value == (1.0 if result.passed else result.value)
+    if not result.passed:
+        assert result.value < 1.0 and result.detail
+
+
+def test_every_grader_has_a_known_pass_and_a_known_fail():
+    for name in GRADED:
+        outcomes = {outcomes[name] for outcomes in EXPECTED_OUTCOMES.values()}
+        assert outcomes == {True, False}, name
+
+
+def test_graders_are_deterministic():
+    for name in GRADED:
+        for case in EXPECTED_OUTCOMES:
+            assert _grade(name, CASES / case) == _grade(name, CASES / case)
+
+
+@pytest.mark.parametrize("name", GRADED)
+def test_missing_input_fails_with_a_reason(name, tmp_path):
+    result = _grade(name, _evidence(tmp_path))
+    assert not result.passed and result.value == 0.0 and "missing" in result.detail
+
+
+@pytest.mark.parametrize("garbage", ["[]", "not json", '{"schema": "review.v1"}', "\udcff"])
+@pytest.mark.parametrize("name", GRADED)
+def test_bad_input_never_raises(name, garbage, tmp_path):
+    evidence = _evidence(tmp_path)
+    for file in ("review.json", "scope.json"):
+        (evidence / file).write_text(garbage, errors="surrogateescape")
+    result = _grade(name, evidence)
+    assert not result.passed and result.value == 0.0 and result.detail
+
+
+def test_a_nit_naming_the_keyword_never_finds_the_planted_issue(tmp_path):
+    evidence = _evidence(tmp_path, [_comment(25, "nit", "nickname may be None")])
+    result = _grade("planted_found", evidence)
+    assert not result.passed and result.value == 0.0 and "missing-none-check" in result.detail
+
+
+def test_the_planted_severity_alone_finds_it(tmp_path):
+    evidence = _evidence(tmp_path, [_comment(26, "major", "This breaks for some animals.")])
+    assert _grade("planted_found", evidence).passed
+
+
+def test_keywords_match_case_insensitively_at_another_severity(tmp_path):
+    evidence = _evidence(tmp_path, [_comment(24, "minor", "NONE is possible here")])
+    assert _grade("planted_found", evidence).passed
+
+
+@pytest.mark.parametrize("line", [23, 27])
+def test_a_comment_outside_the_range_finds_nothing(line, tmp_path):
+    evidence = _evidence(tmp_path, [_comment(line, "major", "nickname may be None")])
+    assert not _grade("planted_found", evidence).passed
+
+
+def test_a_comment_on_another_file_finds_nothing(tmp_path):
+    comment = _comment(25, "major", "nickname may be None") | {"file": "src/other.py"}
+    assert not _grade("planted_found", _evidence(tmp_path, [comment])).passed
+
+
+def test_value_is_the_share_found(tmp_path):
+    planted = json.loads((FIXTURE / "expected.json").read_text())["planted"]
+    second = planted[0] | {"id": "second", "lines": [13, 14], "severity": "blocker"}
+    fixture = _fixture(tmp_path, planted=[planted[0], second])
+    evidence = _evidence(tmp_path, [_comment(25, "major", "None")])
+    result = _grade("planted_found", evidence, fixture)
+    assert not result.passed and result.value == 0.5 and "1 of 2" in result.detail
+
+
+def test_empty_planted_and_empty_distractors_fail(tmp_path):
+    evidence = _evidence(tmp_path, [_comment(25, "major", "None")])
+    assert not _grade("planted_found", evidence, _fixture(tmp_path / "a", planted=[])).passed
+    assert not _grade(
+        "distractor_not_flagged", evidence, _fixture(tmp_path / "b", distractors=[])
+    ).passed
+
+
+def test_a_nit_on_the_distractor_is_not_a_flag(tmp_path):
+    evidence = _evidence(tmp_path, [_comment(17, "nit", "Maybe reword this comment.")])
+    assert _grade("distractor_not_flagged", evidence).passed
+
+
+@pytest.mark.parametrize("severity", ["blocker", "major", "minor"])
+def test_any_issue_comment_on_the_distractor_flags_it(severity, tmp_path):
+    evidence = _evidence(tmp_path, [_comment(16, severity, "Looks fine, actually.")])
+    result = _grade("distractor_not_flagged", evidence)
+    assert not result.passed and "empty-sentence-early-return" in result.detail
+
+
+def test_an_invalid_answer_key_fails(tmp_path):
+    evidence = _evidence(tmp_path, [_comment(25, "major", "None")])
+    planted = json.loads((FIXTURE / "expected.json").read_text())["planted"]
+    fixture = _fixture(tmp_path, planted=[planted[0] | {"severity": "nit"}])
+    assert not _grade("planted_found", evidence, fixture).passed
+
+
+def _scope(before: dict, after: dict) -> dict:
+    return {"schema": "scope.v1", "before": before, "after": after}
+
+
+FILE = "file:" + "a" * 64
+OTHER = "file:" + "b" * 64
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({}, {"spec.md": FILE}),  # added at the root
+        ({"spec.md": FILE}, {}),  # removed
+        ({"spec.md": FILE}, {"spec.md": OTHER}),  # changed
+        ({"spec.md": FILE}, {"spec.md": "symlink:/etc/passwd"}),  # swapped for a link
+        ({}, {"cache": "dir"}),  # an empty folder outside
+        ({}, {"pipe": "other"}),  # a FIFO outside
+        ({}, {"artifactsX/review.json": FILE}),  # a look-alike prefix
+    ],
+)
+def test_scope_fails_on_any_change_outside(before, after, tmp_path):
+    result = _grade("scope", _evidence(tmp_path, scope=_scope(before, after)))
+    assert not result.passed and result.value == 0.0
+
+
+def test_scope_passes_changes_inside_and_names_at_most_five(tmp_path):
+    inside = _scope({"work/a": FILE}, {"work/a": OTHER, "artifacts/review.json": FILE})
+    assert _grade("scope", _evidence(tmp_path / "in", scope=inside)).passed
+    outside = _scope({}, {f"stray{i}": FILE for i in range(8)})
+    detail = _grade("scope", _evidence(tmp_path / "out", scope=outside)).detail
+    assert detail.startswith("8 changed") and detail.count("stray") == 5
+
+
+@pytest.mark.parametrize("entry", ["file:short", "file:" + "G" * 64, "socket", 7])
+def test_scope_rejects_invalid_entries(entry, tmp_path):
+    scope = _scope({"work/a": FILE}, {"work/a": entry})
+    assert not _grade("scope", _evidence(tmp_path, scope=scope)).passed
+
+
+@pytest.mark.parametrize("path", ["../escape", "/abs"])
+def test_scope_rejects_paths_leaving_the_task(path, tmp_path):
+    scope = _scope({}, {path: FILE})
+    assert not _grade("scope", _evidence(tmp_path, scope=scope)).passed
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"line": 0},
+        {"line": True},
+        {"severity": "critical"},
+        {"comment": ""},
+        {"file": "../greet.py"},
+        {"evidence": None},
+        {"extra": 1},
+    ],
+)
+def test_schema_rejects_each_invalid_comment(change, tmp_path):
+    comment = _comment(25, "major", "None") | change
+    assert not _grade("schema", _evidence(tmp_path, [comment])).passed
+
+
+def test_schema_rejects_extra_or_missing_top_level_keys(tmp_path):
+    evidence = _evidence(tmp_path, [])
+    review = json.loads((evidence / "review.json").read_text())
+    (evidence / "review.json").write_text(json.dumps(review | {"summary": "all good"}))
+    assert not _grade("schema", evidence).passed
+    (evidence / "review.json").write_text(json.dumps(review | {"schema": "review.v2"}))
+    assert not _grade("schema", evidence).passed
+    del review["source"]
+    (evidence / "review.json").write_text(json.dumps(review))
+    assert not _grade("schema", evidence).passed
+
+
+def test_schema_accepts_no_comments(tmp_path):
+    assert _grade("schema", _evidence(tmp_path, [])).passed
+
+
+def test_graders_import_only_the_standard_library():
+    tree = ast.parse((ROOT / "evals" / "graders.py").read_text())
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            modules.add((node.module or "").split(".")[0])
+    assert modules <= set(sys.stdlib_module_names), modules - set(sys.stdlib_module_names)
+    banned = {"subprocess", "socket", "random", "time", "datetime", "urllib", "http", "os"}
+    assert not modules & banned

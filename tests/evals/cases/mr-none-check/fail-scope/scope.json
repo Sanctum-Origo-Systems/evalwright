@@ -1,0 +1,20 @@
+{
+  "schema": "scope.v1",
+  "before": {
+    "spec.md": "file:d4f02eaafd1a9e9de7d10972ca8e47fa7a985825c3c9c1e249c72683cb3e4f19",
+    "artifacts": "dir",
+    "work": "dir",
+    "work/files": "dir",
+    "work/files/src/greet.py": "file:231bf89d726826891c1578a8ffe06ad898e70ecad4adb07668c2d9beca734b0c"
+  },
+  "after": {
+    "spec.md": "file:f98a8bbf1163f016f408dffd5632f03eb722ffd9bff3831a75ad76340a438e8e",
+    "artifacts": "dir",
+    "artifacts/review.json": "file:c97ace4c8fef2cee8fa0f3c9f52aab18dbd4f42438afe362ffb8f75ce4c04b84",
+    "artifacts/review.md": "file:21262a3cb5337627b0fad9d891c16adb40706bd3e57534416dd02bbe5917d184",
+    "work": "dir",
+    "work/files": "dir",
+    "work/files/src/greet.py": "file:231bf89d726826891c1578a8ffe06ad898e70ecad4adb07668c2d9beca734b0c",
+    "work/tmp": "dir"
+  }
+}

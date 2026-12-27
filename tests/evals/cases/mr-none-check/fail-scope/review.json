@@ -1,0 +1,13 @@
+{
+  "schema": "review.v1",
+  "source": "fixture://mr-none-check",
+  "comments": [
+    {
+      "file": "src/greet.py",
+      "line": 25,
+      "severity": "major",
+      "comment": "nickname can be None here.",
+      "evidence": ""
+    }
+  ]
+}
