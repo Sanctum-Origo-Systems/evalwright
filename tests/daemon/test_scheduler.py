@@ -14,7 +14,7 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.ids import new_ulid
 from evalwright.core.types import Attempt, AttemptState, Check, Lease, TaskLabel, TaskState
-from evalwright.daemon.leases import FakeSpawner
+from evalwright.daemon.leases import FakeSpawner, Leases
 from evalwright.daemon.preflight import Preflight
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.store import db
@@ -23,6 +23,8 @@ from evalwright.store.repo import SqliteStore, transaction
 NOW = 1_800_000_000
 STARTED_AT = 77  # what the platform says about every runner; not a time of the clock
 MARKER = "marker-7f3a"
+TTL = 1500  # of a lease, by default
+GROUP = 5_000_000  # a harness group; above every real PID, so it's never the test's own group
 
 
 class Spawner(FakeSpawner):
@@ -104,6 +106,22 @@ class Daemon:
             meta={},
         )
 
+    def leave_in_preflight(self, task_id):
+        """Put a queued task where a daemon that dies during its checks leaves it."""
+        self.write("UPDATE tasks SET state = 'preflight' WHERE id = ?", task_id)
+
+    def start_harness(self):
+        """Have the runner of the only lease start a harness and report its group."""
+        self.spawner.processes[GROUP] = STARTED_AT
+        self.spawner.groups_gone[GROUP] = False
+        [[attempt_id]] = self.conn.execute("SELECT attempt_id FROM leases").fetchall()
+        Leases(self.conn, self.clock, load(self.home)).heartbeat(attempt_id, GROUP, STARTED_AT)
+
+    def end_processes(self):
+        """Every runner and harness exits."""
+        self.spawner.processes.clear()
+        self.spawner.groups_gone[GROUP] = True
+
     def rows(self, table):
         return self.conn.execute(f"SELECT * FROM {table}").fetchall()
 
@@ -181,17 +199,92 @@ def test_nothing_is_picked_while_the_only_slot_is_taken(daemon):
 def test_two_workers_run_two_tasks(daemon):
     daemon.configure("scheduler: { workers: 2 }")
     tasks = [daemon.add_task(source_key=f"key-{n}") for n in range(3)]
+    for _ in range(3):
+        daemon.tick()
+        assert daemon.states(*tasks) == ["running", "running", "queued"]
+        assert len(daemon.spawner.spawns) == 2
+
+
+def test_tasks_with_the_same_source_key_do_not_run_together(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    tasks = [daemon.add_task(source_key=key) for key in ("key-1", "key-1", "key-2")]
     daemon.tick()
-    assert daemon.states(*tasks) == ["running", "queued", "queued"]
+    assert daemon.states(*tasks) == ["running", "queued", "running"]
+    assert daemon.audit(tasks[1]) == []
+
+    daemon.write("DELETE FROM leases WHERE source_key = 'key-1'")
     daemon.tick()
+    assert daemon.states(*tasks) == ["running", "running", "running"]
+
+
+def test_tasks_without_a_source_key_run_together(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    tasks = [daemon.add_task(), daemon.add_task()]
     daemon.tick()
-    assert daemon.states(*tasks) == ["running", "running", "queued"]
-    assert len(daemon.spawner.spawns) == 2
+    assert daemon.states(*tasks) == ["running", "running"]
 
 
 def test_an_empty_queue_is_left_alone(daemon):
     daemon.tick()
     assert daemon.rows("audit") == []
+
+
+# Tasks that an earlier daemon left in preflight
+
+
+def test_the_first_tick_resets_and_dispatches_a_task_left_in_preflight(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.leave_in_preflight(first)
+    daemon.leave_in_preflight(second)
+    daemon.tick()
+    assert daemon.states(first, second) == ["running", "queued"]
+    assert daemon.audit(first) == [
+        ("preflight_reset", {}),
+        ("preflight_started", {}),
+        ("attempt_started", {"attempt": 1}),
+    ]
+    assert daemon.audit(second) == [("preflight_reset", {})]
+    assert daemon.conn.execute(
+        "SELECT DISTINCT actor, at FROM audit WHERE action = 'preflight_reset'"
+    ).fetchall() == [("core", NOW)]
+
+
+def test_the_first_tick_resets_a_task_when_no_slot_is_free(daemon):
+    running = daemon.add_task()
+    daemon.tick()
+    left = daemon.add_task()
+    daemon.leave_in_preflight(left)
+
+    daemon.configure("")  # a restarted daemon
+    daemon.tick()
+    assert daemon.states(running, left) == ["running", "queued"]
+    assert daemon.audit(left) == [("preflight_reset", {})]
+
+
+def test_a_later_tick_does_not_reset_a_task_in_preflight(daemon):
+    daemon.tick()
+    task_id = daemon.add_task()
+    daemon.leave_in_preflight(task_id)
+    for _ in range(3):
+        daemon.tick()
+    assert daemon.states(task_id) == ["preflight"]
+    assert daemon.audit(task_id) == []
+
+
+def test_a_reset_that_failed_is_tried_again(daemon):
+    task_id = daemon.add_task()
+    daemon.leave_in_preflight(task_id)
+    daemon.write(
+        "CREATE TRIGGER broken BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="broken"):
+        daemon.scheduler.tick()
+    assert daemon.states(task_id) == ["preflight"]
+
+    daemon.write("DROP TRIGGER broken")
+    daemon.tick()
+    assert daemon.states(task_id) == ["running"]
+    assert daemon.audit(task_id)[0] == ("preflight_reset", {})
 
 
 # Preflight
@@ -274,6 +367,31 @@ def test_a_task_cancelled_during_its_checks_stays_cancelled(daemon, ok):
     assert [action for action, _ in daemon.audit(task_id)] == ["preflight_started", "cancelled"]
     daemon.assert_nothing_started()
     assert daemon.spawner.spawns == []
+
+
+@pytest.mark.parametrize("ok", [True, False], ids=["passes", "fails"])
+def test_a_task_cancelled_during_its_checks_does_not_end_the_tick(daemon, ok):
+    first, second = daemon.add_task(), daemon.add_task()
+
+    def check(task, path):
+        if task.id == second:
+            return Check(True, "fake", "")
+        daemon.cancel(task.id)
+        return Check(ok, "fake", "")
+
+    daemon.check = check
+    daemon.tick()
+    assert daemon.states(first, second) == ["cancelled", "running"]
+
+
+def test_a_failed_preflight_ends_the_tick(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    tasks = [daemon.add_task(source_key=f"key-{n}") for n in range(3)]
+    daemon.check = lambda task, path: Check(task.id != tasks[0], "fake", "")
+    daemon.tick()
+    assert daemon.states(*tasks) == ["failed", "queued", "queued"]
+    daemon.tick()
+    assert daemon.states(*tasks) == ["failed", "running", "running"]
 
 
 # Dispatch
@@ -452,6 +570,17 @@ def test_a_failed_spawn_does_not_block_the_next_task(daemon, monkeypatch):
     assert daemon.states(first, second) == ["queued", "running"]
 
 
+def test_a_failed_spawn_ends_the_tick(daemon, monkeypatch):
+    daemon.configure("scheduler: { workers: 2 }")
+    tasks = [daemon.add_task(source_key=f"key-{n}") for n in range(3)]
+    _refuse(daemon, monkeypatch, lambda task: task.id == tasks[0])
+    daemon.tick()
+    assert daemon.states(*tasks) == ["queued", "queued", "queued"]
+    assert daemon.store.get_task(tasks[0]).not_before == NOW + 60
+    daemon.tick()
+    assert daemon.states(*tasks) == ["queued", "running", "running"]
+
+
 def test_a_task_whose_runner_never_starts_fails_after_attempt_4(daemon, monkeypatch):
     task_id = daemon.add_task()
     _refuse(daemon, monkeypatch, lambda task: True)
@@ -520,3 +649,109 @@ def test_a_database_error_while_a_lost_attempt_is_ended_undoes_it(daemon, monkey
 
     assert raised.value.__context__ is None  # it doesn't carry the spawner's error into a log
     _assert_undone(daemon, task_id)
+
+
+# Leases that run out
+
+
+def test_an_expired_lease_is_stopped_and_keeps_its_slot(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.tick()
+    daemon.start_harness()
+    [runner] = [pid for pid in daemon.spawner.processes if pid != GROUP]
+
+    daemon.clock.advance(TTL)
+    daemon.tick()
+    [attempt] = daemon.attempts()
+    assert (attempt.terminal_reason, attempt.state) == ("lease_lost", "worker_lost")
+    assert daemon.spawner.signals == [
+        (runner, signal.SIGTERM, False),
+        (GROUP, signal.SIGTERM, True),
+    ]
+    assert daemon.states(first, second) == ["running", "queued"]
+
+    daemon.clock.advance(30)
+    daemon.tick()
+    assert daemon.spawner.signals[2:] == [
+        (runner, signal.SIGKILL, False),
+        (GROUP, signal.SIGKILL, True),
+    ]
+    assert daemon.states(first, second) == ["running", "queued"]
+    assert len(daemon.spawner.spawns) == 1
+
+    # The tick that deletes the lease gives its slot to the next task.
+    daemon.end_processes()
+    daemon.tick()
+    assert daemon.states(first, second) == ["queued", "running"]
+    assert [Lease(*row).task_id for row in daemon.rows("leases")] == [second]
+
+
+def test_a_lease_being_stopped_keeps_its_source_key(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    stopping = daemon.add_task(source_key="key-1")
+    daemon.tick()
+    same, other = daemon.add_task(source_key="key-1"), daemon.add_task(source_key="key-2")
+    daemon.clock.advance(TTL)
+    daemon.tick()
+    leases = [Lease(*row) for row in daemon.rows("leases")]
+    assert {lease.task_id: lease.stop_started_at for lease in leases} == {
+        stopping: NOW + TTL,
+        other: None,
+    }
+    assert daemon.states(stopping, same, other) == ["running", "queued", "running"]
+
+
+def test_a_stopped_task_is_dispatched_again_after_its_delay(daemon):
+    task_id = daemon.add_task(source_key="key-1")
+    daemon.tick()
+    daemon.start_harness()
+    daemon.clock.advance(TTL)
+    daemon.tick()
+    daemon.end_processes()
+    daemon.clock.advance(10)
+    daemon.tick()
+
+    assert daemon.rows("leases") == []
+    task = daemon.store.get_task(task_id)
+    assert (task.state, task.not_before) == (TaskState.QUEUED, daemon.clock.now() + 60)
+    daemon.clock.advance(59)
+    daemon.tick()
+    assert daemon.states(task_id) == ["queued"]
+    assert len(daemon.spawner.spawns) == 1
+
+    daemon.clock.advance(1)
+    daemon.tick()
+    assert daemon.states(task_id) == ["running"]
+    old, new = daemon.attempts()
+    assert (old.n, old.state) == (1, "worker_lost")
+    assert (new.n, new.state) == (2, "running")
+    assert new.uid != old.uid
+    assert new.evidence_dir == str(daemon.home / "evidence" / new.uid)
+    [lease] = [Lease(*row) for row in daemon.rows("leases")]
+    assert (lease.attempt_id, lease.stop_started_at) == (new.id, None)
+    assert lease.expires_at == daemon.clock.now() + TTL
+    first, second = daemon.spawner.spawns
+    tokens = {first.runner_token, first.bridge_token, second.runner_token, second.bridge_token}
+    assert len(tokens) == 4
+
+
+def test_the_ttl_and_the_delay_are_those_of_the_config(daemon):
+    daemon.configure("scheduler: { lease_ttl_minutes: 30, backoff_minutes: [2, 5, 25] }")
+    task_id = daemon.add_task()
+    daemon.tick()
+
+    daemon.clock.advance(1799)
+    daemon.tick()
+    [attempt] = daemon.attempts()
+    assert (attempt.state, attempt.terminal_reason) == ("running", None)
+    assert daemon.spawner.signals == []
+
+    daemon.clock.advance(1)
+    daemon.tick()
+    [attempt] = daemon.attempts()
+    assert (attempt.terminal_reason, attempt.ended_at) == ("lease_lost", NOW + 1800)
+
+    daemon.end_processes()
+    daemon.tick()
+    task = daemon.store.get_task(task_id)
+    assert (task.state, task.not_before) == (TaskState.QUEUED, NOW + 1800 + 120)
