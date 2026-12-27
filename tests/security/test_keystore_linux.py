@@ -72,7 +72,7 @@ def cli_exit(monkeypatch, capsys):
     """The exit code of a command that fails with the given error, which must print one line."""
 
     def run(error: Exception) -> int:
-        def fail(home, platform):
+        def fail(home, platform, tty):
             raise error
 
         monkeypatch.setattr(cli, "init_home", fail)
@@ -220,8 +220,20 @@ def test_a_failed_write_leaves_no_key_file(short_tmp, monkeypatch):
         lambda document: json.dumps(document | {"salt": "?"}).encode(),
         lambda document: json.dumps(document | {"nonce": None}).encode(),
         lambda document: json.dumps({"v": 1}).encode(),
+        lambda document: json.dumps(document | {"nonce": "AAAA"}).encode(),
+        lambda document: json.dumps(document | {"salt": ""}).encode(),
     ],
-    ids=["empty", "not UTF-8", "a list", "version 2", "not base64", "null", "missing fields"],
+    ids=[
+        "empty",
+        "not UTF-8",
+        "a list",
+        "version 2",
+        "not base64",
+        "null",
+        "missing fields",
+        "3-byte nonce",
+        "empty salt",
+    ],
 )
 def test_a_damaged_file_exits_1_before_the_prompt(short_tmp, damage, cli_exit):
     _create(short_tmp)
@@ -280,6 +292,15 @@ def test_three_failed_attempts_exit_1_and_make_no_key(short_tmp, answers, cli_ex
         store.create()
     assert len(tty.prompts) == len(answers)
     assert store.exists() is False
+    assert cli_exit(caught.value) == 1
+
+
+@pytest.mark.parametrize("use", [LinuxFileKeyStore.create, _sign, LinuxFileKeyStore.public_key])
+def test_end_of_input_at_the_prompt_exits_1(short_tmp, use, cli_exit):
+    if use is not LinuxFileKeyStore.create:
+        _create(short_tmp)
+    with pytest.raises(KeyStoreError, match="no passphrase was given") as caught:
+        use(LinuxFileKeyStore(short_tmp, FakeTty()))
     assert cli_exit(caught.value) == 1
 
 

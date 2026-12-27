@@ -5,6 +5,7 @@ protocol. This module joins them and writes the ``refused`` audit rows that ``rp
 """
 
 import contextlib
+import errno
 import json
 import os
 import selectors
@@ -26,6 +27,10 @@ from evalwright.store.repo import append_audit, transaction
 
 MAX_CONNECTIONS = 16
 STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
+
+# What accept() fails with while the process or the system is out of file descriptors or memory.
+_SHORTAGES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+RETRY_SECONDS = 1.0  # the wait before the next accept() during a shortage
 
 # The caller without a token. It has no row in ``identities``.
 _UNSIGNED_USER = Identity(
@@ -66,6 +71,7 @@ class Daemon:
         self._peer_uid = peer_uid
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
+        self._in_shortage = False  # only the serve loop uses it
         # A byte sent to this pair wakes the serve loop and ends it.
         self._wake_receiver, self._wake_sender = socket.socketpair()
         self._wake_sender.setblocking(False)
@@ -109,11 +115,14 @@ class Daemon:
         self, listener: socket.socket, signals: socket.socket | None
     ) -> None:
         listener.setblocking(False)  # a client may be gone between select and accept
-        with selectors.DefaultSelector() as selector:
+        # Both are opened now: during a shortage there may be no file descriptor for a new one.
+        with selectors.DefaultSelector() as selector, selectors.DefaultSelector() as wake_only:
             selector.register(listener, selectors.EVENT_READ)
             selector.register(self._wake_receiver, selectors.EVENT_READ)
+            wake_only.register(self._wake_receiver, selectors.EVENT_READ)
             if signals is not None:
                 selector.register(signals, selectors.EVENT_READ)
+                wake_only.register(signals, selectors.EVENT_READ)
             while True:
                 ready = [key.fileobj for key, _ in selector.select()]
                 if self._wake_receiver in ready:
@@ -123,18 +132,34 @@ class Daemon:
                     return
                 if listener in ready:
                     self._accept(listener)
+                if self._in_shortage:
+                    # The waiting client keeps the listener readable, so don't select on it.
+                    wake_only.select(RETRY_SECONDS)
 
     def _accept(self, listener: socket.socket) -> None:
         try:
             conn, _ = listener.accept()
         except (BlockingIOError, ConnectionAbortedError):
             return
+        except OSError as error:
+            if error.errno not in _SHORTAGES:
+                raise
+            if not self._in_shortage:
+                _log(f"accept failed: {errno.errorcode[error.errno]}: will keep trying")
+            self._in_shortage = True
+            return
+        self._in_shortage = False
         conn.setblocking(True)  # on macOS it inherits the listener's non-blocking mode
         if not self._is_same_user(conn) or not self._take_slot(conn):
             conn.close()
             return
         # A daemon thread, so that a stuck handler can't keep the process alive.
-        threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+        thread = threading.Thread(target=self._serve, args=(conn,), daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as error:  # out of threads
+            _log(f"thread start failed: {type(error).__name__}: closed the connection")
+            self._release(conn)
 
     def _is_same_user(self, conn: socket.socket) -> bool:
         """Whether the peer has this process's UID. A foreign one is audited."""
@@ -153,6 +178,13 @@ class Daemon:
             self._connections.add(conn)
             return True
 
+    def _release(self, conn: socket.socket) -> None:
+        """Free the connection's slot and close it."""
+        # In this order, a client that sees the connection close knows its slot is free.
+        with self._lock:
+            self._connections.remove(conn)
+        conn.close()
+
     def _serve(self, conn: socket.socket) -> None:
         """Answer one connection's requests, one at a time, until either side ends it."""
         try:
@@ -165,10 +197,7 @@ class Daemon:
         except OSError:
             pass  # the client is gone, or the daemon is shutting down
         finally:
-            # In this order, a client that sees the connection close knows its slot is free.
-            with self._lock:
-                self._connections.remove(conn)
-            conn.close()
+            self._release(conn)
 
     def _answer(self, line: bytes) -> bytes | None:
         """The response line, or None if handling the request hit a bug, which is logged."""

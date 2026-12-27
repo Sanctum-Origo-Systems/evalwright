@@ -4,6 +4,7 @@ The credential readers themselves are tested in ``test_peer.py``. Every test her
 inject a reader uses the real one.
 """
 
+import contextlib
 import errno
 import json
 import os
@@ -445,6 +446,123 @@ def test_a_slow_request_does_not_hold_up_another_connection(start, path):
         _assert_serves(path)
         release.set()
         assert slow.receive()["result"] == "done"
+
+
+# Running out of file descriptors, memory or threads
+
+
+@pytest.fixture
+def accept_errors(monkeypatch):
+    """What the next calls of ``accept()`` raise, as errno values. None lets a call through."""
+    codes = []
+    accept = socket.socket.accept
+
+    def fail_first(self):
+        code = codes.pop(0) if codes else None
+        if code is not None:
+            raise OSError(code, os.strerror(code))
+        return accept(self)
+
+    monkeypatch.setattr(socket.socket, "accept", fail_first)
+    return codes
+
+
+@pytest.fixture
+def tries(monkeypatch):
+    """Make every ``accept()`` fail with EMFILE. The nth event is set at the nth try."""
+    events = [threading.Event() for _ in range(4)]
+    unset = iter(events)
+
+    def fail(self):
+        next(unset, events[-1]).set()
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    monkeypatch.setattr(socket.socket, "accept", fail)
+    return events
+
+
+@pytest.fixture
+def quick_retry(monkeypatch):
+    monkeypatch.setattr(server, "RETRY_SECONDS", 0.01)
+
+
+@pytest.mark.parametrize("name", ["EMFILE", "ENFILE", "ENOBUFS", "ENOMEM"])
+def test_a_client_that_waits_out_a_shortage_is_answered(
+    start, path, capsys, accept_errors, quick_retry, name
+):
+    accept_errors += [getattr(errno, name)] * 2
+    start()
+    _assert_serves(path)
+    assert accept_errors == []
+    [line] = capsys.readouterr().err.splitlines()
+    assert name in line
+
+
+def test_a_shortage_that_comes_back_is_logged_again(
+    start, path, capsys, accept_errors, quick_retry
+):
+    accept_errors += [errno.EMFILE, errno.EMFILE, None, errno.ENFILE, errno.ENFILE]
+    start()
+    _assert_serves(path)
+    _assert_serves(path)
+    assert accept_errors == []
+    first, second = capsys.readouterr().err.splitlines()
+    assert "EMFILE" in first
+    assert "ENFILE" in second
+
+
+def test_a_shortage_is_not_retried_in_a_busy_loop(start, path, tries):
+    start()
+    with Client(path):
+        assert tries[0].wait(WAIT_SECONDS)
+        assert not tries[3].wait(0.5)
+
+
+def test_shutdown_ends_the_wait_of_a_shortage(start, path, tries):
+    daemon, thread = start()
+    with Client(path):
+        assert tries[0].wait(WAIT_SECONDS)
+        daemon.shutdown()
+        thread.join(0.5)
+        assert not thread.is_alive()
+        assert not os.path.lexists(path)
+
+
+def test_any_other_accept_error_ends_the_daemon(start, path, monkeypatch, accept_errors):
+    raised = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
+    accept_errors.append(errno.EINVAL)
+    _, thread = start()
+    with Client(path):
+        thread.join(WAIT_SECONDS)
+        assert not thread.is_alive()
+    [error] = raised
+    assert isinstance(error, OSError)
+    assert error.errno == errno.EINVAL
+    assert not os.path.lexists(path)
+
+
+def test_threads_that_cannot_start_free_their_slots(start, path, capsys, monkeypatch):
+    start()
+    failures = [RuntimeError("can't start new thread") for _ in range(17)]
+    start_thread = threading.Thread.start
+
+    def fail_first(self):
+        if failures:
+            raise failures.pop()
+        start_thread(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_first)
+    for _ in range(17):
+        with Client(path) as client:
+            with contextlib.suppress(ConnectionError):  # already closed
+                client.send()
+            client.assert_closed_unanswered()
+    assert failures == []
+    _assert_serves(path)
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 17
+    assert all("RuntimeError" in line for line in lines)
 
 
 # Limits and shutdown
