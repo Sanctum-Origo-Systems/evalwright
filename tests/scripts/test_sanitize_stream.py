@@ -368,3 +368,54 @@ def test_cli_rejects_the_fake_home(tmp_path, home):
     with pytest.raises(SystemExit) as exc:
         san.main([str(recording), str(tmp_path / "o"), "--home", home, "--user", "zed1x"])
     assert exc.value.code == 2
+
+
+# What a subscription login adds to the stream: the credential's expiry on the result, and the
+# account's usage and overage state on a rate-limit event. Fictitious values.
+ACCOUNT_EVENTS = [
+    {
+        "type": "rate_limit_event",
+        "session_id": SESSION,
+        "rate_limit_info": {
+            "status": "allowed",
+            "resetsAt": 1700000000,
+            "rateLimitType": "five_hour",
+            "overageStatus": "rejected",
+            "overageDisabledReason": "out_of_credits",
+            "unifiedWindows": {"five_hour": {"utilization": 0.18}},
+        },
+    },
+    {
+        "type": "result",
+        "subtype": "success",
+        "session_id": SESSION,
+        "num_turns": 1,
+        "credential_expires_at": "2030-01-01T00:00:00.000Z",
+    },
+]
+
+
+def test_account_details_fail_the_check_raw():
+    found = {f.split(": ", 1)[1] for f in san.leftovers(_lines(ACCOUNT_EVENTS), HOME, USER)}
+    assert {"account usage", "account detail"} <= found
+
+
+def test_account_details_are_dropped_and_only_the_rate_limit_status_stays():
+    out, _ = _sanitize(ACCOUNT_EVENTS)
+    rate, result = (json.loads(line) for line in out)
+    assert rate["rate_limit_info"] == {"status": "allowed"}
+    assert "credential_expires_at" not in result
+    assert result["num_turns"] == 1
+    assert list(san.leftovers(out, HOME, USER)) == []
+
+
+def test_a_thinking_signature_becomes_a_fixed_placeholder():
+    event = {
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "thinking", "thinking": "", "signature": "Q0FRUzdRVUtFQWdr" * 8}]
+        },
+    }
+    out, _ = _sanitize([event])
+    block = json.loads(out[0])["message"]["content"][0]
+    assert block["signature"] == san.FAKE_SIGNATURE
