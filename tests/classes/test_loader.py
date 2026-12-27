@@ -39,6 +39,12 @@ def test_a_built_in_class_has_file_tools_a_prompt_and_caps_within_the_config_def
     validate(spec)
 
 
+@pytest.mark.parametrize("name", BUILT_IN)
+def test_a_built_in_class_defaults_to_the_config_caps(name):
+    spec = class_spec(name)
+    assert (spec.turn_cap, spec.wall_clock_minutes) == (40, 45)
+
+
 def test_a_spec_is_immutable():
     spec = class_spec("research")
     with pytest.raises(FrozenInstanceError):
