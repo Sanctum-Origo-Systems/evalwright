@@ -150,13 +150,13 @@ class SqliteStore:
     ) -> None:
         """See ``Store.add_worker_identities``. The task and the attempt must exist."""
         with transaction(self._conn):
-            self._conn.executemany(
-                "INSERT INTO identities (kind, owner, task_id, attempt_id, token_hash, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    (kind, owner, task_id, attempt_id, token_hash, at)
-                    for kind, token_hash in token_hashes.items()
-                ],
+            add_worker_identity_rows(
+                self._conn,
+                owner=owner,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                token_hashes=token_hashes,
+                at=at,
             )
 
     def identity_by_token_hash(self, token_hash: str) -> Identity | None:
@@ -172,10 +172,7 @@ class SqliteStore:
     def revoke_identities(self, attempt_id: int, *, at: int) -> None:
         """See ``Store.revoke_identities``."""
         with transaction(self._conn):
-            self._conn.execute(
-                "UPDATE identities SET revoked_at = ? WHERE attempt_id = ? AND revoked_at IS NULL",
-                (at, attempt_id),
-            )
+            revoke_identity_rows(self._conn, attempt_id, at=at)
 
 
 def insert_task_row(
@@ -216,6 +213,44 @@ def insert_task_row(
         ),
     )
     return cursor.lastrowid
+
+
+def add_worker_identity_rows(
+    conn: sqlite3.Connection,
+    *,
+    owner: str,
+    task_id: int,
+    attempt_id: int,
+    token_hashes: Mapping[IdentityKind, str],
+    at: int,
+) -> None:
+    """Add one identity per kind in ``token_hashes``, created ``at``.
+
+    The task and the attempt must exist. After an error some rows may have been added, so the
+    caller must roll back. Committing is up to the caller. Raises ``RuntimeError`` if no
+    transaction is open.
+    """
+    _require_transaction(conn)
+    conn.executemany(
+        "INSERT INTO identities (kind, owner, task_id, attempt_id, token_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (kind, owner, task_id, attempt_id, token_hash, at)
+            for kind, token_hash in token_hashes.items()
+        ],
+    )
+
+
+def revoke_identity_rows(conn: sqlite3.Connection, attempt_id: int, *, at: int) -> None:
+    """Set ``revoked_at`` on those of the attempt's identities that aren't revoked yet.
+
+    Committing is up to the caller. Raises ``RuntimeError`` if no transaction is open.
+    """
+    _require_transaction(conn)
+    conn.execute(
+        "UPDATE identities SET revoked_at = ? WHERE attempt_id = ? AND revoked_at IS NULL",
+        (at, attempt_id),
+    )
 
 
 def apply_transition(
