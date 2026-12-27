@@ -22,6 +22,7 @@ from evalwright.core.clock import SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
+from evalwright.mcp.worker_server import BridgeError, server_from_env
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
 from evalwright.store import db
@@ -122,7 +123,7 @@ def _failure(error: Exception | KeyboardInterrupt) -> tuple[int, str]:
         return error.exit_code, str(error)
     if isinstance(error, NoTerminalError):
         return 5, str(error)
-    if isinstance(error, (InitError, KeyStoreError, ConfigError, DaemonStartError)):
+    if isinstance(error, (InitError, KeyStoreError, ConfigError, DaemonStartError, BridgeError)):
         return 1, str(error)
     if isinstance(error, OSError) and error.filename is not None:
         return 1, f"{error.filename}: {error.strerror}: check that path and its permissions"
@@ -143,6 +144,13 @@ def _cmd_launch(args: argparse.Namespace) -> int:
 
 def _cmd_hook(args: argparse.Namespace) -> int:
     return hook(args.event, SystemClock())
+
+
+def _cmd_mcp_worker(args: argparse.Namespace) -> int:
+    server = server_from_env(load_config(args.home), os.environ)
+    # Detached: at exit Python closes sys.stdin, and aborts if a thread is still reading it.
+    server.serve(sys.stdin.detach(), sys.stdout.buffer)
+    return 0
 
 
 class _CommandParser(argparse.ArgumentParser):
@@ -222,6 +230,12 @@ def build_parser() -> argparse.ArgumentParser:
     _global_flags(hook_command, top=False)
     hook_command.add_argument("event", choices=EVENTS)
     hook_command.set_defaults(func=_cmd_hook)
+    mcp = commands.add_parser("mcp", help="internal: MCP servers that the harness starts")
+    _global_flags(mcp, top=False)
+    servers = mcp.add_subparsers(dest="server", metavar="<server>", required=True)
+    mcp_worker = servers.add_parser("worker", help="let the harness report its attempt's status")
+    _global_flags(mcp_worker, top=False)
+    mcp_worker.set_defaults(func=_cmd_mcp_worker)
     return parser
 
 
