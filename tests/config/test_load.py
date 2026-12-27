@@ -1,5 +1,6 @@
 """``load`` layers the config files over the defaults, and ``socket_path_ok`` counts bytes."""
 
+import os
 from dataclasses import FrozenInstanceError
 from importlib.resources import files
 from pathlib import Path
@@ -125,11 +126,98 @@ def test_a_file_that_is_not_a_mapping_is_refused(tmp_path, name, text):
         (b"notes: !!python/object/apply:os.getcwd []", " (line 1)"),  # safe_load only
         (b"notes: \xff", ""),
         (b"notes: 2026-13-01", ""),
+        (b"version: 1\nnotes: {[a]: 1}", " (line 2)"),  # a list can't be a key
     ],
 )
 def test_a_file_that_does_not_parse_is_refused_without_quoting_it(tmp_path, name, content, where):
     (tmp_path / name).write_bytes(content)
     assert _error(tmp_path) == f"config: {name} is not valid YAML{where}"
+
+
+@pytest.mark.parametrize("text", ["notes: CALL", "? CALL\n: 1"])  # as a value and as a key
+def test_a_python_object_tag_is_refused_and_runs_nothing(tmp_path, text):
+    ran = tmp_path / "ran"
+    _write(tmp_path, text.replace("CALL", f"!!python/object/apply:os.system ['touch {ran}']"))
+    assert _error(tmp_path) == "config: config.yaml is not valid YAML (line 1)"
+    assert not ran.exists()
+
+
+@pytest.mark.parametrize("name", FILES)
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("labels: {unknown: private}\nversion: 1\nlabels: {rules: []}", 3),
+        ("notes:\n  enabled: true\n  enabled: false", 3),
+        ("endpoints:\n  - id: one\n    auth: cloud_profile\n    id: two", 4),
+        ("notes:\n  enabled: true\n  'enabled': true", 3),  # equal once YAML has read them
+        ("notes:\n  enabled: true\n  <<: {}\n  enabled: false", 4),
+        ("notes:\n  <<:\n    enabled: true\n    enabled: false", 4),  # merged, never built itself
+    ],
+)
+def test_a_duplicate_key_is_refused_with_its_line(tmp_path, name, text, line):
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    assert _error(tmp_path) == f"config: {name} has a duplicate key (line {line})"
+
+
+def test_a_duplicate_key_error_shows_neither_the_key_nor_its_value(tmp_path):
+    _write(tmp_path, local="endpoints: [{env: {EXAMPLE_KEY: a, EXAMPLE_KEY: example-value}}]")
+    assert _error(tmp_path) == "config: config.local.yaml has a duplicate key (line 1)"
+
+
+def test_the_same_key_in_two_mappings_or_in_both_files_is_fine(tmp_path):
+    _write(
+        tmp_path,
+        "notes: {enabled: true}\n"
+        "labels:\n"
+        "  rules:\n"
+        "    - {id: one, match: {host: git.example.com}, label: public}\n"
+        "    - {id: two, match: {host: git.example.org}, label: public}",
+        "notes: {enabled: false}",
+    )
+    data = load(tmp_path).data
+    assert data["notes"]["enabled"] is False
+    assert [rule["id"] for rule in data["labels"]["rules"]] == ["one", "two"]
+
+
+@pytest.mark.parametrize("second", ["{<<: *one, id: two}", "{id: two, <<: *one}"])
+def test_a_key_next_to_a_merge_overrides_the_merged_one(tmp_path, second):
+    _write(
+        tmp_path,
+        "endpoints:\n"
+        "  - &one {id: one, harness: claude_code, auth: cloud_profile, labels: [public]}\n"
+        f"  - {second}",
+    )
+    one, two = _plain(load(tmp_path).data["endpoints"])
+    assert one["id"] == "one"
+    assert two == one | {"id": "two"}
+
+
+def test_a_mapping_with_a_merge_can_be_merged_before_it_is_built(tmp_path):
+    # PyYAML builds the outer mappings first, so `notes` flattens the second env before its turn.
+    _write(
+        tmp_path,
+        "endpoints:\n"
+        "  - &one {id: one, harness: claude_code, auth: cloud_profile, labels: [public],\n"
+        "          env: &env {enabled: a}}\n"
+        "  - {<<: *one, id: two, env: &both {<<: *env, enabled: b}}\n"
+        "notes: {<<: *both}",
+        "notes: {enabled: true}",
+    )
+    assert load(tmp_path).data["endpoints"][1]["env"] == {"enabled": "b"}
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_a_folder_in_place_of_a_file_is_refused(tmp_path, name):
+    (tmp_path / name).mkdir()
+    assert _error(tmp_path) == f"config: {name} can't be read: Is a directory"
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_a_file_without_read_permission_is_refused(tmp_path, name):
+    if os.geteuid() == 0:
+        return  # root can read it anyway
+    (tmp_path / name).touch(mode=0)
+    assert _error(tmp_path) == f"config: {name} can't be read: Permission denied"
 
 
 def test_the_config_is_read_only(tmp_path):
