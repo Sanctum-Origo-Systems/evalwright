@@ -1,0 +1,20 @@
+{
+  "schema": "review.v1",
+  "source": "fixture://mr-none-check",
+  "comments": [
+    {
+      "file": "src/greet.py",
+      "line": 23,
+      "severity": "nit",
+      "comment": "Typo in the docstring, and the nickname may be None.",
+      "evidence": ""
+    },
+    {
+      "file": "src/greet.py",
+      "line": 27,
+      "severity": "minor",
+      "comment": "The quick brown fox line is long.",
+      "evidence": ""
+    }
+  ]
+}
