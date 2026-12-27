@@ -37,8 +37,12 @@ _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _SHELL_SPLIT = re.compile(r"[\s;&|()<>`$'\"\\{}]+")
 
 
-class GuardError(AssertionError):
-    """A test tried something only a ``live`` test may do."""
+class GuardError(BaseException):
+    """A test tried something only a ``live`` test may do.
+
+    A ``BaseException``, like pytest's own outcome exceptions, so product code that catches
+    ``Exception`` can't swallow it and let the test pass.
+    """
 
 
 def _name(word: object) -> str:
@@ -69,10 +73,10 @@ def _argv_programs(args: list[str]) -> list[str]:
             return names
         if name not in _WRAPPERS:
             return names
-        # Skip the wrapper's options, NAME=value assignments and numbers to find what it runs.
-        while rest and (rest[0].startswith("-") or "=" in rest[0] or rest[0].isdigit()):
-            rest = rest[1:]
-        args = rest
+        # A wrapper's options may take values (`timeout 5s`, `sudo -u someone`), so after a
+        # wrapper every word counts, as in a shell line.
+        names.extend(_name(word) for word in rest)
+        return names
     return names
 
 
@@ -81,8 +85,8 @@ def guarded_program(command: object, shell: bool = False, executable: object = N
 
     ``command`` is what subprocess or os would get: a sequence of arguments, a path, or with
     ``shell`` a command line, whose words are each checked. ``executable`` is Popen's
-    keyword of that name. A shell started with ``-c``, and a wrapper such as ``env`` or
-    ``time``, are looked through.
+    keyword of that name. A shell started with ``-c`` is looked through; after a wrapper such as
+    ``env``, ``time`` or ``sudo``, every word is checked.
     """
     names: list[str] = []
     if executable is not None:
@@ -93,6 +97,10 @@ def guarded_program(command: object, shell: bool = False, executable: object = N
             names.extend(_name(w) for w in _shell_words(text))
         else:
             names.append(_name(text))
+    elif shell:
+        # With shell=True and a sequence, POSIX runs the first item as the `sh -c` line.
+        for item in command:
+            names.extend(_name(w) for w in _shell_words(os.fsdecode(item)))
     else:
         names.extend(_argv_programs([os.fsdecode(a) for a in command]))
     for name in names:
@@ -137,11 +145,13 @@ def no_live_calls(request: pytest.FixtureRequest) -> Iterator[None]:
     real_os = {name: getattr(os, name) for name in _OS_LAUNCHERS if hasattr(os, name)}
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
+    real_sendto = socket.socket.sendto
+    real_sendmsg = socket.socket.sendmsg
 
     def popen_init(self, args, *rest, **kwargs):
-        name = guarded_program(
-            args, shell=kwargs.get("shell", False), executable=kwargs.get("executable")
-        )
+        # Popen(args, bufsize, executable, ...): executable may come by position too.
+        executable = kwargs.get("executable", rest[1] if len(rest) > 1 else None)
+        name = guarded_program(args, shell=kwargs.get("shell", False), executable=executable)
         if name:
             _refuse_program(name)
         return real_popen_init(self, args, *rest, **kwargs)
@@ -182,6 +192,19 @@ def no_live_calls(request: pytest.FixtureRequest) -> Iterator[None]:
         mp.setattr(os, name, _guarded_launcher(real))
     mp.setattr(socket.socket, "connect", connect)
     mp.setattr(socket.socket, "connect_ex", connect_ex)
+
+    def sendto(self, *args):
+        if self.family in _INET_FAMILIES:
+            raise GuardError("test sent a datagram to the network: mark it `live`")
+        return real_sendto(self, *args)
+
+    def sendmsg(self, *args):
+        if self.family in _INET_FAMILIES:
+            raise GuardError("test sent a message to the network: mark it `live`")
+        return real_sendmsg(self, *args)
+
+    mp.setattr(socket.socket, "sendto", sendto)
+    mp.setattr(socket.socket, "sendmsg", sendmsg)
     try:
         yield
     finally:

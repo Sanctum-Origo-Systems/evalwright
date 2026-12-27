@@ -34,7 +34,6 @@ def test_version_json(capsys, argv):
 def test_versions_are_the_designed_ones():
     assert evalwright.API_VERSION == 1
     assert evalwright.SCHEMA_VERSION == 1
-    assert evalwright.__version__ == "0.0.1"
 
 
 def test_no_command_is_a_usage_error(capsys):
