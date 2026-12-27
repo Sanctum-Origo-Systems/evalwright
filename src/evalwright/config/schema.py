@@ -1,0 +1,188 @@
+"""The shape of a complete config document (SPEC.md#config), and ``validate``, which checks it.
+
+A message names the path that is wrong but never its value: an endpoint's ``env`` may be private.
+"""
+
+import re
+from collections.abc import Callable, Iterable
+
+from evalwright.core.types import TaskLabel
+
+
+class ConfigError(Exception):
+    """A config document that breaks the schema. The message is one line."""
+
+
+# Raises ConfigError if the value, found at the dotted path, is wrong.
+type Check = Callable[[object, str], None]
+
+
+def _refuse(path: str, problem: str) -> ConfigError:
+    return ConfigError(f"config: {path or 'the document'} {problem}")
+
+
+def _join(path: str, key: object) -> str:
+    # A key is free text: escape line breaks and the like, so the message stays on one line.
+    name = "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(key))
+    return f"{path}.{name}" if path else name
+
+
+def _string(value: object, path: str) -> None:
+    if not isinstance(value, str):
+        raise _refuse(path, "must be a string")
+
+
+def _boolean(value: object, path: str) -> None:
+    if not isinstance(value, bool):
+        raise _refuse(path, "must be true or false")
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _positive(value: object, path: str) -> None:
+    if not _is_int(value) or value < 1:
+        raise _refuse(path, "must be a whole number, 1 or more")
+
+
+def _not_negative(value: object, path: str) -> None:
+    if not _is_int(value) or value < 0:
+        raise _refuse(path, "must be a whole number, 0 or more")
+
+
+def _version(value: object, path: str) -> None:
+    if not _is_int(value) or value != 1:
+        raise _refuse(path, "must be 1")
+
+
+def _time_of_day(value: object, path: str) -> None:
+    # Unquoted, YAML reads 10:00 as the number 600.
+    if not isinstance(value, str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise _refuse(path, 'must be a quoted "HH:MM" time')
+
+
+def _one_of(names: Iterable[str]) -> Check:
+    allowed = tuple(names)
+
+    def check(value: object, path: str) -> None:
+        if value not in allowed:
+            raise _refuse(path, f"must be one of: {', '.join(allowed)}")
+
+    return check
+
+
+def _list_of(item: Check) -> Check:
+    def check(value: object, path: str) -> None:
+        if not isinstance(value, list):
+            raise _refuse(path, "must be a list")
+        for index, element in enumerate(value):
+            item(element, f"{path}[{index}]")
+
+    return check
+
+
+def _mapping(required: dict[str, Check], optional: dict[str, Check] | None = None) -> Check:
+    """A mapping with every ``required`` key, any ``optional`` one and no other."""
+    checks = required | (optional or {})
+
+    def check(value: object, path: str) -> None:
+        if not isinstance(value, dict):
+            raise _refuse(path, "must be a mapping")
+        for key in value:
+            if key not in checks:
+                raise ConfigError(f"config: unknown key '{_join(path, key)}'")
+        for key in required:
+            if key not in value:
+                raise ConfigError(f"config: missing key '{_join(path, key)}'")
+        for key, element in value.items():
+            checks[key](element, _join(path, key))
+
+    return check
+
+
+def _string_map(value: object, path: str) -> None:
+    """A mapping of string to string, with any keys."""
+    if not isinstance(value, dict):
+        raise _refuse(path, "must be a mapping")
+    for key, element in value.items():
+        _string(key, _join(path, key))
+        _string(element, _join(path, key))
+
+
+def _match(value: object, path: str) -> None:
+    _mapping({}, {"path": _string, "host": _string})(value, path)
+    if not value:
+        raise _refuse(path, "must have a path or a host")
+
+
+_label = _one_of(TaskLabel)
+
+_document = _mapping(
+    {
+        "version": _version,
+        "scheduler": _mapping(
+            {
+                "workers": _positive,
+                "tick_seconds": _positive,
+                "lease_heartbeat_minutes": _positive,
+                "lease_ttl_minutes": _positive,
+                "retries": _not_negative,  # 0 means one attempt only
+                "backoff_minutes": _list_of(_positive),
+            }
+        ),
+        # That a class may lower these but not raise them is the class loader's check (FR-11).
+        "bounds": _mapping({"wall_clock_minutes": _positive, "turn_cap": _positive}),
+        "retention": _mapping(
+            {
+                "work_on_failure_days": _positive,
+                "artifacts_days": _mapping({label.value: _positive for label in TaskLabel}),
+                "cache_cap_gb": _positive,
+                "total_cap_gb": _positive,
+                "sweep_time": _time_of_day,
+            }
+        ),
+        "labels": _mapping(
+            {
+                "unknown": _label,
+                "public_requires_proof": _boolean,
+                "rules": _list_of(_mapping({"id": _string, "match": _match, "label": _label})),
+            }
+        ),
+        "endpoints": _list_of(
+            _mapping(
+                {
+                    "id": _string,
+                    "harness": _string,
+                    "auth": _one_of(("subscription_login", "cloud_profile")),
+                    "labels": _list_of(_label),
+                },
+                {
+                    "env": _string_map,
+                    "classes": _list_of(_one_of(("research", "mr_review"))),
+                },
+            )
+        ),
+        "harness": _mapping(
+            {"claude_code": _mapping({"tested_version": _string, "sandbox": _string})}
+        ),
+        "drivers": _mapping(
+            {
+                "github": _mapping({"cli": _string, "hosts": _list_of(_string)}),
+                "gitlab": _mapping({"cli": _string, "hosts": _list_of(_string)}),
+            }
+        ),
+        "signing": _mapping({"key_store": _string, "key_id": _string, "public_key": _string}),
+        "notes": _mapping({"enabled": _boolean}),
+    },
+    {"socket": _string, "db": _string},
+)
+
+
+def validate(doc: dict) -> None:
+    """Check a complete, merged config document, without changing it.
+
+    Raises ``ConfigError``, naming the dotted path, for the first unknown key, missing key, or
+    wrong type or value.
+    """
+    _document(doc, "")

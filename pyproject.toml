@@ -8,7 +8,7 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.13"
 # Runtime dependencies are limited to the standard library, `cryptography` and `PyYAML`
 # (SPEC.md). Each is added by the first feature that needs it.
-dependencies = []
+dependencies = ["PyYAML>=6"]
 
 [project.scripts]
 evalwright = "evalwright.cli.main:main"

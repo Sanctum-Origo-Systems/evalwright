@@ -1,0 +1,25 @@
+version: 1
+scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 10,
+             lease_ttl_minutes: 25, retries: 3, backoff_minutes: [1, 5, 25] }
+bounds: { wall_clock_minutes: 45, turn_cap: 40 }   # a class may lower these, not raise them
+retention:
+  work_on_failure_days: 3
+  artifacts_days: { private: 7, work_confidential: 30, public: 30 }
+  cache_cap_gb: 10
+  total_cap_gb: 20
+  sweep_time: "09:00"
+labels:
+  unknown: private
+  public_requires_proof: true
+  rules:
+    - { id: downloads, match: { path: "~/Downloads/**" }, label: private }
+    - { id: documents, match: { path: "~/Documents/**" }, label: private }
+endpoints:
+  - { id: claude-max, harness: claude_code, auth: subscription_login, labels: [public] }
+harness:
+  claude_code: { tested_version: "0.0.0", sandbox: auto }  # init sets the installed version
+drivers:
+  github: { cli: gh, hosts: [github.com] }
+  gitlab: { cli: glab, hosts: [] }
+signing: { key_store: auto, key_id: "", public_key: "" }
+notes: { enabled: false }
