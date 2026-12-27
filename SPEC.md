@@ -294,7 +294,7 @@ they never open a user gate.
 | Turn cap | 40; a class may lower it |
 
 - **Retryable** (real tasks; fixture tasks retry only `worker_lost` and `lease_lost`, see
-  [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, transient provider
+  [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, `lease_lost`, transient provider
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
   spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
 - **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
@@ -335,7 +335,8 @@ they never open a user gate.
   ended.
 - At the wall clock cap the runner sends SIGTERM to the harness process group (the session the
   launcher started), waits 10 s, then SIGKILL. No child survives.
-- Every way an attempt ends revokes its worker token. The token's row keeps its hash and
+- Every way an attempt ends revokes both its tokens, the runner token and the bridge token
+  ([Identities and scopes](#identities-and-scopes)). Each token row keeps its hash and
   attempt ID.
 - Cancelling a running task moves it to `cancelled` and has the runner kill the harness group.
   The attempt keeps its lease and token until the runner sends `worker.finish` with outcome
@@ -364,7 +365,7 @@ the unsigned `user`.
 | Identity | Proven by | May call |
 |---|---|---|
 | `user` (unsigned) | same UID, no token | `task.add`, `task.list`, `task.show`, `task.cancel`, `task.pin`, `label.raise`, `gate.list`, `audit.get`, `audit.verify`, `clean.plan`, `clean.run`, `doctor.daemon`, `eval.run`, `eval.report`, `daemon.ping` |
-| `user` (signed) | an Ed25519 signature in the payload ([Signed actions](#signed-actions)) | also `gate.decide`, `label.lower`, a lower label in `task.add`, a baseline update |
+| `user` (signed) | an Ed25519 signature in the payload ([Signed actions](#signed-actions)) | also `gate.decide`, `label.lower`, a lower label in `task.add`, and a baseline update as `eval.report {eval_run_id, update_baseline: {payload, sig}}` (no separate method) |
 | `worker` (runner token) | a per-attempt token, stored hashed | its own attempt's `worker.heartbeat` and `worker.finish` |
 | `worker_bridge` (bridge token) | a per-attempt token, stored hashed | its own attempt's `worker.report_status` and `note.propose` |
 | `personal_agent` | reserved: no token is issued in the MVP | nothing yet; later list and add calls, never a decision or a lowering |
@@ -386,22 +387,27 @@ and through an allowed Bash command, and must be refused by the sandbox or the s
 idempotent: each call carries an `idempotency_key` (a UUID the runner makes once per attempt) and
 the attempt's own worker token.
 
-Payload (`params`):
+Payload (`params`), here for a real MR review task with outcome `ok`:
 
 ```json
-{"attempt_id": 41, "idempotency_key": "<uuid>", "auth": {"token": "<worker token>"},
+{"attempt_id": 41, "idempotency_key": "<uuid>", "auth": {"token": "<runner token>"},
  "outcome": "ok", "error_code": null,
  "usage": {"cost_usd": 0.41, "input_tokens": 120000, "output_tokens": 4000,
            "duration_ms": 61500, "num_turns": 6, "model": "<id>", "harness_version": "<v>"},
- "evidence": [{"path": "run.json", "sha256": "<64 hex>", "bytes": 500}],
+ "evidence": [{"path": "review.md", "sha256": "<64 hex>", "bytes": 3100},
+              {"path": "review.json", "sha256": "<64 hex>", "bytes": 2048},
+              {"path": "scores.json", "sha256": "<64 hex>", "bytes": 300},
+              {"path": "trajectory.jsonl", "sha256": "<64 hex>", "bytes": 9000},
+              {"path": "grades.json", "sha256": "<64 hex>", "bytes": 400},
+              {"path": "run.json", "sha256": "<64 hex>", "bytes": 500}],
  "trajectory": {"schema": 1, "source": "claude_stream", "complete": 1, "turns": 6,
                 "tool_calls": 14, "tool_errors": 0, "retries": 0, "refusals": 0,
                 "repeated_reads": 1, "loops": 0, "caps_hit": null,
                 "tests_before_done": null, "subagents": 0, "unknown_events": 0,
                 "wall_ms": 61500},
  "scores": [{"name": "comments", "value": 4}],
- "grades": [{"grader": "planted_found", "version": 1, "passed": true, "value": 1.0,
-             "detail": "1 of 1"}],
+ "grades": [{"grader": "anchors_valid", "version": 1, "passed": true, "value": 1.0,
+             "detail": "4 of 4 on the diff"}],
  "gate": {"artifacts": ["review.md", "review.json"]}}
 ```
 
@@ -486,8 +492,8 @@ table in [worker.finish](#workerfinish): a runner token that belongs to `params.
    `attempts.terminal_reason` and `state`, the deletion of the attempt's lease row, and the
    `attempt_results` row with the result and `request_sha256` (sha256 of the canonical params
    without `auth`).
-5. Revoke the worker token, after the commit. On restart, any attempt with a terminal reason gets
-   its token revoked.
+5. Revoke both of the attempt's tokens, after the commit. On restart, any attempt with a
+   terminal reason gets both its tokens revoked.
 
 Each retry has its own evidence folder and key. Recovery tests run through the real queue:
 daemon restart between steps, worker loss, duplicate finish after revoke, a duplicate with a
