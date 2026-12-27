@@ -21,7 +21,10 @@ FAKE_TOKENS: list[tuple[str, str]] = [
     ("gitlab", "glpat" + "-" + _MIXED[:27] + ".01." + _LOWER[:9]),
     ("anthropic", "sk-" + "ant-" + "api03-" + _MIXED[:40] + "-_" + _MIXED[:40]),
     ("openai", "sk-" + _MIXED[:48]),
-    ("openai", "sk-" + "proj-" + _MIXED[:40] + "_-" + _MIXED[:40]),
+    *(
+        ("openai", "sk-" + f"{kind}-" + _MIXED[:40] + "_-" + _MIXED[:40])
+        for kind in ("proj", "svcacct", "admin")
+    ),
     ("aws-access-key-id", "AK" + "IA" + _LOWER[:16].upper()),
     ("aws-access-key-id", "AS" + "IA" + _LOWER[:16].upper()),
     ("google-api-key", "AI" + "za" + _MIXED[:35]),
@@ -39,4 +42,25 @@ FAKE_TOKENS: list[tuple[str, str]] = [
         ("private-key", _pem(kind + "PRIVATE" + " KEY" + suffix))
         for kind, suffix in [("", ""), ("RSA ", ""), ("OPENSSH ", ""), ("PGP ", " BLOCK")]
     ),
+]
+
+# (shape name, how its tokens start), at least one for each shape.
+TOKEN_PREFIXES: list[tuple[str, str]] = [
+    ("github", "ghp_"),
+    ("github-fine-grained", "github_pat_"),
+    ("gitlab", "glpat-"),
+    ("anthropic", "sk-ant-"),
+    ("openai", "sk-"),
+    ("openai", "sk-proj-"),
+    ("aws-access-key-id", "AKIA"),
+    ("google-api-key", "AIza"),
+    ("google-oauth", "ya29."),
+    ("slack", "xoxb-"),
+    ("stripe", "sk_live_"),
+    ("npm", "npm_"),
+    ("pypi", "pypi-AgE"),
+    ("hugging-face", "hf_"),
+    ("jwt", "eyJ"),
+    ("private-key", "-----BEGIN "),
+    ("private-key", "-----BEGIN " + "PRIVATE" + " KEY-----"),
 ]
