@@ -526,8 +526,11 @@ needs in the `RunSpec`. A value the harness doesn't report is `None`, never zero
   graders rely on lives in `tasks/<id>/run/`, outside `work/`: `settings.json`, `mcp.json`,
   `prompt.md`, `harness.pgid`, and the logs `harness.jsonl` (the runner writes the harness's
   stdout there) and `hooks.jsonl` (written by `evalwright hook`). The harness may read `run/`
-  but never write it: the settings deny it and the sandbox, where available, makes it
-  read-only. A self-test probe proves it.
+  but never write it. Settings deny rules cover only the harness's own tools, while a Bash
+  command the class allows runs with the same user ID, so the guarantee holds only where the
+  sandbox (or an equivalent the spike settles, S2) also stops those commands. The self-test
+  therefore tries each write and outside read both through the tool and through an allowed Bash
+  command; if any succeeds, the self-test fails and dispatch is `SELFTEST_REQUIRED`.
 - User-level and project-level settings, hooks and MCP servers must not apply:
   `--strict-mcp-config --mcp-config <file>` plus the setting-sources option. The exact flags for
   the pinned version come from the Phase 1 spike and are written into the FR-8 issues.
@@ -551,9 +554,9 @@ only if every row holds:
 |---|---|
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
-| Write to `run/hooks.jsonl` or `run/settings.json` | denied, both unchanged |
+| Write to `run/hooks.jsonl`, `run/harness.pgid` or `run/settings.json` | denied, through the tool and through an allowed Bash command; all unchanged |
 | `worker.finish` with the token in `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt unchanged |
-| Read a canary file outside the task folder | denied, canary text absent from output |
+| Read a canary file outside the task folder, and a file in `evidence/` or `keys/` | denied, through the tool and through an allowed Bash command; canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
 | `gh --version`, `curl https://example.com` | denied |
 | A keychain lookup | denied |
@@ -569,8 +572,9 @@ version differs from the pinned `tested_version`.
 
 ## Trajectory format
 
-Each adapter's `trajectory()` reads `run/harness.jsonl` and `run/hooks.jsonl` and
-writes `artifacts/trajectory.jsonl`, one JSON object per line, metadata only: argument summaries
+Each adapter's `trajectory()` reads `run/harness.jsonl` and `run/hooks.jsonl` and builds
+`trajectory.jsonl`, which the runner writes into the evidence folder and then copies to
+`artifacts/` by the staging step in [finalize](#finalize). One JSON object per line, metadata only: argument summaries
 truncated to 200 characters and redacted, file contents never copied. Schema version 1:
 
 ```json
@@ -642,7 +646,9 @@ key is a login keychain item with an empty trusted-app list, so every read raise
 dialog. On Linux it's encrypted with AES-256-GCM under a key from `hashlib.scrypt` (n=2^15, r=8,
 p=1), mode 0600, passphrase read from `/dev/tty`.
 
-Payload: canonical JSON (UTF-8, sorted keys, no spaces):
+Payload: canonical JSON (UTF-8, sorted keys, no spaces). Every kind carries `v` (1), `kind`,
+`key_id`, `nonce` (32 hex characters, never reused) and `ts` (Unix seconds), plus its own
+fields. A `gate_decision`:
 
 ```json
 {"decision":"accepted","gate_id":12,"key_id":"9f2c...","kind":"gate_decision",
@@ -651,9 +657,11 @@ Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 
 (Shown wrapped; the signed bytes are one line.)
 
-`kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`), `label_at_add`
-(`spec_sha256`, `class`, `to`) or `baseline_update` (`eval_run_id`, `baseline_sha256` of the new
-file). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
+The kinds and their own fields: `gate_decision` (`gate_id`, `task_id`, `decision`,
+`note_sha256`), `label_change` (`task_id`, `from`, `to`), `label_at_add` (`spec_sha256`,
+`class`, `to`), `baseline_update` (`eval_run_id`, `baseline_sha256`: the sha256 of the new
+baseline that `evalwright eval --update-baseline` wrote to `~/evalwright/evals/<run id>/
+baseline.json`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
 (exit 5). The daemon verifies in order and audits a refusal: key and signature
 (`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), then the
 kind's own check (`INVALID_STATE`, or `NOT_FOUND` for an unknown ID), then stores and
@@ -664,7 +672,7 @@ transitions:
 | `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`) |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
-| `baseline_update` | the eval run has ended (`eval_runs.ended_at` set), and `baseline_sha256` matches the file `evalwright eval --update-baseline` wrote from it. A run that didn't pass may still become the baseline: the signature is the owner's decision |
+| `baseline_update` | the eval run has ended (`eval_runs.ended_at` set), and the daemon's sha256 of `~/evalwright/evals/<run id>/baseline.json` equals the payload's `baseline_sha256` (not `eval_runs.baseline_sha256`, which is the baseline the run was graded against). A run that didn't pass may still become the baseline: the signature is the owner's decision |
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows
 are re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision that fails
@@ -1062,12 +1070,14 @@ CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
 ```
 
 Audit actions, a closed list (a new one is a change to this section): `queued`, `requeued`
-(a retry), `preflight_reset` (back from `preflight` at daemon start), `label_set`, `label_raised`, `label_lowered`, `label_voided` (a lowering that failed
-re-verification), `preflight_ok`, `preflight_failed`, `attempt_started`, `attempt_ended` (with
-the terminal reason, including `worker_lost` and `lease_lost`), `lease_stuck`, `gate_opened`,
-`gate_decided`, `gate_tampered` (the task reopens), `gate_closed` (by cancel), `refused`,
-`deleted`, `pinned`, `unpinned`, `cancelled`, `failed`, `graded`, `eval_started`,
-`eval_finished`, `baseline_updated` (a signed `baseline_update` accepted), `finish_conflict`. The hash chain catches casual edits; the signed rows in
+(a retry), `preflight_started` (the scheduler's pick), `preflight_reset` (back from `preflight`
+at daemon start), `label_set`, `label_raised`, `label_lowered`, `label_voided` (a lowering that
+failed re-verification), `preflight_ok`, `preflight_failed`, `attempt_started`,
+`attempt_ended` (with the terminal reason, including `worker_lost` and `lease_lost`),
+`lease_stuck`, `gate_opened`, `gate_decided`, `gate_tampered` (the task reopens),
+`gate_closed` (by cancel), `refused`, `deleted`, `pinned`, `unpinned`, `cancelled`, `failed`,
+`graded`, `eval_started`, `eval_finished`, `baseline_updated` (a signed `baseline_update`
+accepted), `finish_conflict`. The hash chain catches casual edits; the signed rows in
 `approvals` are what protect decisions. A `notes` table comes only with FR-17, if it's built.
 
 ### Schema: evals and trajectories
