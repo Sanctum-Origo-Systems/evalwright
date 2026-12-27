@@ -30,7 +30,7 @@ test_integrity_patterns = ["pytest.mark.skip", "pytest.mark.xfail", "pytest.skip
 
 max_story_points = 3
 max_retries = 2
-max_pr_review_rounds = 1
+max_pr_review_rounds = 2  # counts fixes: up to 2, each after a failed review, then a last review
 
 # An issue that touches one of these goes to needs-human and is never merged automatically.
 # This is the enforcement: CODEOWNERS only routes review.
@@ -49,6 +49,8 @@ protected_paths = [
 ]
 
 auto_merge = false
+# Only counts if auto_merge is ever turned on. needs-human always blocks.
+auto_merge_block_labels = ["needs-owner-review"]
 
 triage_labels = [
   "ready",
