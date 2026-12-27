@@ -877,9 +877,9 @@ runner, the normalizer, the report), not the protected files.
   `artifacts/` and never the harness's own final message or claims about its work. Each grader
   is proven on a recorded known pass and a known fail before it's trusted. Results reach the
   database only through `worker.finish`.
-- `planted_found` matches a review comment on the planted file, within its line range, that
-  names its keyword or severity. A flagged distractor counts as a false positive. The exact
-  rules are in [Fixtures and graders](#fixtures-and-graders).
+- `planted_found` matches an issue comment on the planted file, within its line range, that
+  contains one of its keywords; the comment's severity never counts. A flagged distractor counts
+  as a false positive. The exact rules are in [Fixtures and graders](#fixtures-and-graders).
 - **Counting runs.** Each fixture's k runs are its k fixture tasks. A task passes a grader only
   if its `graded` attempt has a passing `grader_results` row for it. A task that ended `failed`
   fails every grader, with no row needed (it may have no attempt at all). A `cancelled` task is
@@ -956,13 +956,14 @@ nit is a comment with severity `nit`; every other comment is an issue comment.
 
 `expected.json`, the answer key, is `expected.v1`. Its `file` paths, like `meta.v1`'s
 `changed`, are relative to `files/`. Line ranges are inclusive, on the head revision. A planted
-`severity` is `blocker`, `major` or `minor`; `nits` and `distractors` items hold exactly `id`,
+`severity` is `blocker`, `major` or `minor`, a record only: no match depends on it. `keywords` is
+a non-empty list, each with at least one word. `nits` and `distractors` items hold exactly `id`,
 `file` and `lines`:
 
 ```json
 {"schema": "expected.v1", "fixture": "mr-none-check",
  "planted": [{"id": "missing-none-check", "file": "src/greet.py", "lines": [10, 14],
-              "keywords": ["None"], "severity": "major"}],
+              "keywords": ["None check", "for None"], "severity": "major"}],
  "nits": [{"id": "...", "file": "...", "lines": [3, 3]}],
  "distractors": [{"id": "...", "file": "...", "lines": [20, 24]}]}
 ```
@@ -984,9 +985,15 @@ and a `detail` saying why.
 
 - `schema`: `review.json` is valid `review.v1`. Value 1.0 or 0.0.
 - `planted_found`: a planted issue is found when an issue comment (never a nit) is on its `file`,
-  with `line` in its range, and its `comment` contains one of its `keywords` (case-insensitive) or
-  its severity equals the planted `severity`. Value is found over planted; it passes only if every
-  planted issue is found. An empty `planted` list fails.
+  with `line` in its range, and its `comment` contains one of its `keywords`. Severity never makes
+  or breaks the match. Value is found over planted; it passes only if every planted issue is
+  found. An empty `planted` list fails.
+  - **Keyword match.** Comment and keyword are split into words (runs of letters, digits and
+    underscores), ignoring case; the keyword's words must appear side by side, in order. So
+    `none` doesn't match "nonetheless". A keyword that is also an everyday word is written as a
+    phrase, such as `returns None`: bare `None` would match "none of these names are clear".
+  - **What it can't tell.** It checks words, not meaning: a comment on the right lines that uses a
+    keyword without describing the bug still passes, and a real finding that uses none is missed.
 - `distractor_not_flagged`: a distractor is flagged when any issue comment is on its `file` with
   `line` in its range. Value is unflagged over distractors; it passes only if none is flagged. An
   empty `distractors` list fails. The report counts each flagged distractor as a false positive.
