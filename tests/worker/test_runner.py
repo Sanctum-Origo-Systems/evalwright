@@ -62,12 +62,12 @@ class WritingHarness(FakeHarness):
     def __init__(self, script: FakeScript, outputs: Mapping[str, str]) -> None:
         super().__init__(script)
         self.outputs = outputs
-        self.runs: list[RunSpec] = []
+        self.started: list[RunSpec] = []
         self.on_start: Callable[[Path], object] = lambda task_dir: None
         self.read: list[str] = []  # the calls that need a finished run
 
     def start(self, run):
-        self.runs.append(run)
+        self.started.append(run)
         self.on_start(run.task_dir)
         for name, content in self.outputs.items():
             (run.task_dir / "artifacts" / name).write_text(content, encoding="utf-8")
@@ -113,7 +113,7 @@ class Attempt:
             attempt_uid="01FICTITIOUSATTEMPTUID0001",
             n=1,
             home=home,
-            run=RunSpec(
+            run_spec=RunSpec(
                 task_dir=self.task_dir,
                 prompt="Review the merge request.",
                 turn_cap=5,
@@ -128,21 +128,22 @@ class Attempt:
             policy_hash="b" * 64,
             runner_token=RUNNER_TOKEN,
             bridge_token=BRIDGE_TOKEN,
+            wall_clock_s=900,
             lease_ttl_s=1500,
             heartbeat_s=600,
         )
 
     @property
     def evidence_dir(self) -> Path:
-        return self.ctx.run.evidence_dir
+        return self.ctx.run_spec.evidence_dir
 
     def change(self, **changes) -> None:
         self.ctx = dataclasses.replace(self.ctx, **changes)
 
     def next(self) -> None:
         """A second attempt of the same task, with its own evidence folder."""
-        run = dataclasses.replace(self.ctx.run, evidence_dir=self.home / "evidence/uid-2")
-        self.change(run=run, n=2)
+        run_spec = dataclasses.replace(self.ctx.run_spec, evidence_dir=self.home / "evidence/uid-2")
+        self.change(run_spec=run_spec, n=2)
 
     def wait(self, seconds) -> None:
         assert seconds > 0
@@ -195,7 +196,7 @@ def read_json(path: Path) -> object:
 
 def test_a_normal_run_starts_once_and_sends_one_finish(attempt):
     finish = attempt.run()
-    assert attempt.harness.runs == [attempt.ctx.run]
+    assert attempt.harness.started == [attempt.ctx.run_spec]
     assert uuid.UUID(finish["idempotency_key"])
     assert finish.keys() == {
         "attempt_id",
@@ -277,7 +278,7 @@ def test_what_an_earlier_attempt_left_in_run_is_gone_before_the_start(attempt):
 
 
 def assert_not_started(attempt: Attempt, finish: dict) -> None:
-    assert attempt.harness.runs == []
+    assert attempt.harness.started == []
     assert finish["outcome"] == "error"
     assert finish["error_code"] == "TRAJECTORY_INCOMPLETE"
     assert finish["trajectory"]["complete"] == 0
@@ -404,7 +405,7 @@ def test_heartbeats_are_as_far_apart_as_the_context_says(attempt, heartbeat_s, t
     assert attempt.client.times("worker.heartbeat") == times
 
 
-@pytest.mark.parametrize("name", ["heartbeat_s", "lease_ttl_s"])
+@pytest.mark.parametrize("name", ["heartbeat_s", "lease_ttl_s", "wall_clock_s"])
 def test_the_context_has_no_default_for_what_the_config_sets(attempt, name):
     values = {f.name: getattr(attempt.ctx, f.name) for f in dataclasses.fields(attempt.ctx)}
     assert AttemptContext(**values) == attempt.ctx
@@ -600,7 +601,7 @@ def test_the_runner_token_reaches_only_the_daemon(attempt):
     assert attempt.evidence_dir / "run.json" in files
     for path in files:
         assert RUNNER_TOKEN.encode() not in path.read_bytes(), path
-    assert RUNNER_TOKEN not in repr(attempt.harness.runs)
+    assert RUNNER_TOKEN not in repr(attempt.harness.started)
     assert RUNNER_TOKEN not in repr(attempt.ctx)
     assert BRIDGE_TOKEN not in repr(attempt.ctx)
 

@@ -54,18 +54,23 @@ Returns the ``grades`` of SPEC.md#workerfinish."""
 
 @dataclass(frozen=True)
 class AttemptContext:
-    """Everything the runner knows about its attempt before it starts."""
+    """Everything the runner knows about its attempt before it starts.
+
+    ``task_dir`` and ``evidence_dir`` are only in ``run_spec``, not here as well: two copies could
+    contradict each other.
+    """
 
     attempt_id: int
     attempt_uid: str
     n: int  # which attempt of the task it is, from 1
     home: Path  # the evalwright home, not the user's
-    run: RunSpec = field(repr=False)  # its endpoint_env may be private
+    run_spec: RunSpec = field(repr=False)  # its endpoint_env may be private
     fixture: bool  # a fixture task: graded, and never opens a gate
     class_outputs: tuple[str, ...]  # the files the class writes to artifacts/
     policy_hash: str
     runner_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
+    wall_clock_s: int  # for the cap on the run's time, which isn't built yet
     lease_ttl_s: int  # for the rule on a lost lease, which isn't built yet
     heartbeat_s: int
 
@@ -103,11 +108,11 @@ def run_attempt(
         )
         return
 
-    handle = harness.start(ctx.run)
+    handle = harness.start(ctx.run_spec)
     _watch(ctx, harness, handle, client, clock, wait)
     scope = None
     if ctx.fixture:
-        after = snapshot_scope(ctx.run.task_dir)
+        after = snapshot_scope(ctx.run_spec.task_dir)
         scope = {"schema": "scope.v1", "before": before, "after": after}
     usage = replace(harness.collect(handle).usage, harness_version=version)
     _finish(
@@ -125,7 +130,7 @@ def run_attempt(
 
 def _prepare(ctx: AttemptContext) -> dict[str, str] | None:
     """Make the task folder ready for the harness. Returns a fixture task's ``before`` snapshot."""
-    task_dir = ctx.run.task_dir
+    task_dir = ctx.run_spec.task_dir
     remove_run_files(task_dir, _LEFTOVERS)
     prepare_harness_folders(task_dir)
     write_run_file(task_dir, "mcp.json", _mcp_config(ctx))
@@ -151,7 +156,7 @@ def _watch(
     wait: Callable[[float], object],
 ) -> None:
     """Send heartbeats until the harness has exited and its process group is gone."""
-    pgid_file = ctx.run.task_dir / "run/harness.pgid"
+    pgid_file = ctx.run_spec.task_dir / "run/harness.pgid"
     group: tuple[int, int] | None = None
     next_ms = clock.monotonic_ms()
     while True:
@@ -206,8 +211,8 @@ def _finish(
     ``started`` is whether the harness was. If not, the outcome is ``error``.
     """
     outcome = TerminalReason.OK if started else TerminalReason.ERROR
-    task_dir = ctx.run.task_dir if started else None
-    evidence_dir = ctx.run.evidence_dir
+    task_dir = ctx.run_spec.task_dir if started else None
+    evidence_dir = ctx.run_spec.evidence_dir
     run = {
         "attempt_uid": ctx.attempt_uid,
         "n": ctx.n,
