@@ -78,7 +78,7 @@ src/evalwright/
               keystore_linux.py, labels.py, tty.py, redact.py, secrets.py
   worker/     runner.py, folders.py, env.py
   adapters/   base.py (Harness), claude_code.py, fake.py, claude_settings.json.tmpl
-  drivers/    base.py (SourceDriver), fixture.py, github.py, gitlab.py, fake.py
+  drivers/    base.py (SourceDriver), registry.py, fixture.py, github.py, gitlab.py, fake.py
   classes/    loader.py, checks.py, research.yaml, mr_review.yaml, templates/
   retention/  plan.py (pure), sweep.py
   audit/      log.py, verify.py
@@ -99,8 +99,9 @@ Rules:
 - **Runtime dependencies:** the standard library, `cryptography` (Ed25519 and AES-GCM) and
   `PyYAML` (`safe_load` only). Nothing else without a change to this section.
 - **Dev dependencies:** pytest, ruff.
-- **No system packages** beyond git, `gh` or `glab`, the harness, and the harness sandbox's own
-  documented prerequisites (decided): on Linux, bubblewrap and socat for Claude Code's sandbox.
+- **No system packages** beyond git, OpenSSH's `ssh`, `gh` or `glab`, the harness, and the harness
+  sandbox's own documented prerequisites (decided): on Linux, bubblewrap and socat for Claude Code's
+  sandbox.
   Doctor checks them; see [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes).
 
 **Secret scanning at run time (decided).** The `no_secrets` grader and `redact.py` share one
@@ -223,6 +224,7 @@ class Store(Protocol):
 
 class SourceDriver(Protocol):
     def handles(self, url: str) -> bool: ...
+    def canonical(self, url: str) -> str: ...  # one spelling per source; raises if not handled
     def check_login(self, host: str) -> Check: ...
     def probe(self, url: str) -> Check: ...  # reads the exact PR or MR
     def visibility(self, url: str) -> Literal["public", "private", "unknown"]: ...
@@ -231,6 +233,89 @@ class SourceDriver(Protocol):
 
 `Harness` is in [Harness adapter contract](#harness-adapter-contract). `Check` is
 `(ok: bool, name: str, hint: str)`.
+
+## Source drivers
+
+FR-9. A driver reads one PR or MR and writes it into the task's `work/` before the harness starts. It
+is plain code, it only reads, and it is the only part that talks to a source host.
+
+- **Which driver.** `drivers/registry.py` lists them; the first whose `handles(url)` is true serves
+  the task. None is `-32602` at `task.add`, and no task is created. `handles` does no I/O.
+- **One name per source.** `canonical(url)` is the one spelling of a URL the driver handles; its own
+  result comes back unchanged. It is stored as `tasks.source` and `tasks.source_key`, and is the
+  `source` in `meta.json`. For the `fixture` driver it is the URL itself.
+- **Preflight order:** the class loads, an endpoint allows the label (`LABEL_BLOCKED`), its
+  self-test passed (`SELFTEST_REQUIRED`), `source_login` (`check_login`), `source_probe` (`probe`),
+  `fetch_source` (`fetch`), `no_git_in_work`. So nothing is requested for a task that can't run.
+- **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
+  during a fetch, leaves files there.
+- **Failures** are `PREFLIGHT_FAILED`. `data.check` is the name the driver gives, such as
+  `diff_empty`, or else the preflight check's. A failed fetch leaves nothing in `work/`.
+
+A driver for a real host also keeps these rules:
+
+- It serves only the hosts its config key lists, each compared whole, ignoring case. An empty list
+  serves none.
+- `meta.json`, `diff.patch` and `files/` show one head commit. A diff is complete or refused, never
+  cut: over 1,000 files or 5 MB is `diff_too_large`, no change at all is `diff_empty`.
+- `files/` holds plain files and folders with the bytes git stores. A symlink becomes a regular file
+  that holds the link's target, a submodule an empty folder, and a Git LFS file stays a pointer. A
+  path that isn't UTF-8, is absolute, has a `..` or `.git` part (in any letter case), or names the
+  same file on this disk as another path is `snapshot_unsafe`. Over 50,000 files or 1 GiB is
+  `snapshot_too_large`.
+- `changed` is the sorted new path of every changed file that isn't deleted.
+- No message, hint, log or audit row holds text or a file path from the source, or what the host
+  answered.
+- Everything it writes is someone else's text. The prompt names the files and holds none of it.
+
+## GitLab driver
+
+FR-9. Reads merge requests with git over SSH, for the hosts in `drivers.gitlab.hosts`. It works for a
+GitLab host behind single sign-on that is reachable by git over SSH with a short-lived certificate.
+Every rule in [Source drivers](#source-drivers) applies. Reading through GitLab's API is later work;
+until then `drivers.gitlab.cli` isn't used.
+
+- **URL:** `https://<host>/<group>[/<subgroup>...]/<project>/-/merge_requests/<number>`, no port or
+  user info. Path parts are ASCII letters, digits, `_`, `-` and `.`, don't start with `-` and aren't
+  `.` or `..`. The number has 1 to 10 digits and no leading zero. What follows it from a `/`, `?` or
+  `#` is dropped, except the query's `target`. The canonical form has the host in lower case.
+- **Target branch.** Git can't tell which branch a merge request targets. `add mr <url> --target
+  <branch>` names it, kept in the URL as `?target=<branch>`: 1 to 200 ASCII letters, digits, `_`,
+  `-`, `.` and `/`; a URL with any other target isn't handled. Without one, the project's default
+  branch is used. `source_probe` passes when the head and the target exist. The diff runs from the
+  merge base of the target and the head to the head. A wrong target gives a wrong diff, so the
+  review names its target.
+- **Refs.** The head is `refs/merge-requests/<number>/head` in the target project, for forks too.
+  GitLab deletes it 14 days after a close or merge; then `source_probe` fails. `/merge` isn't used:
+  it can be missing or out of date. After a merge commit there is nothing left to compare:
+  `diff_empty`.
+- **What git doesn't give.** `meta.json` has `title` `""`, `body` the messages of the commits under
+  review (oldest first, the first 20,000 characters), `base` the target branch and `head` the head
+  commit's SHA. Whether the merge request is a draft, open or closed is unknown and changes nothing.
+- **Visibility** is always `unknown`, without a call. So the label comes from a host rule, or is
+  `private`, and never `public`.
+- **Commands.** Only `git` and `ssh`, from argument lists without a shell, to
+  `ssh://git@<host>/<project>.git`. Refs are passed in full (`refs/heads/<branch>`), so no value can
+  be read as an option. git runs `GIT_SSH_COMMAND` through a shell, so that is a constant. SSH
+  settings, such as a certificate, another host name or a port, belong in the user's
+  `~/.ssh/config`, which `ssh` reads itself.
+- **git is confined:** `GIT_ALLOW_PROTOCOL=ssh`, `GIT_TERMINAL_PROMPT=0`, no system or user git
+  config, credential helper, hook, template, submodule, LFS filter, external diff or `textconv`. It
+  never checks out and never runs `git archive`, and the project's `.gitattributes` has no effect:
+  it could hide a change.
+- **ssh never asks:** `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ConnectTimeout=15`, and no
+  agent or port forwarding. An unknown host key fails.
+- **Scratch repository.** `tasks/<id>/source.git`, bare, new for each fetch and deleted before
+  `fetch` returns, also on failure; a leftover is deleted first. It gets commits without files to
+  find the merge base, and files only for the two commits compared.
+- **Limits.** 30 s for login and for probe, 300 s and 1 GiB for a fetch (`fetch_too_large`). At a
+  limit the whole process group is killed. Nothing is retried.
+- **Login.** `source_login` runs `ssh -T git@<host>`. Exit 255 or a timeout fails it, with one line:
+  sign in to the host again, then check with that command. An expired certificate ends there.
+- **Credentials.** The environment is `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`,
+  `SSH_AUTH_SOCK` and the values above. Only the daemon's `git` and `ssh` get the agent; the worker
+  and the harness never do. evalwright never reads, copies or logs a key, a certificate or what
+  `ssh` prints.
 
 ## Task lifecycle
 
@@ -849,10 +934,15 @@ Order: `public` < `work_confidential` < `private`.
 3. No match: `private`.
 4. Take the highest.
 
+A host rule is a glob over the whole host name, ignoring case. A rule with the label `public` counts
+only with the proof of step 2. When another rule matches, a source without proof adds nothing: a host
+rule with `work_confidential` gives `work_confidential`, not `private`.
+
 A label may rise at any time (unsigned, audited). Lowering needs a signed `label_change`, also at
 add time (`label_at_add`). Endpoint choice: the first endpoint in config whose `labels` include
 the task label, whose `classes` (if set) include the task's class, and whose self-test passed.
-None is `LABEL_BLOCKED`. No MVP endpoint lists `private`, so private tasks can't run until a
+When none allows the label and class it is `LABEL_BLOCKED`; when some do but none has a passing
+self-test, `SELFTEST_REQUIRED`. No MVP endpoint lists `private`, so private tasks can't run until a
 local model endpoint exists. Dispatch re-checks the label against the chosen endpoint.
 
 ## Signed actions
@@ -1063,6 +1153,24 @@ and a `detail` saying why.
   An entry added, removed or changed must start with `artifacts/` or `work/`. Value 1.0 or 0.0;
   the `detail` names at most 5 offending paths.
 
+## Review output checks
+
+FR-12. What the runner does with a review, in plain code, after the harness has exited and before the
+evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps.
+
+1. `artifacts/review.json` must be valid `review.v1` ([format](#reviewv1-and-expectedjson)) with the
+   task's `source`, at most 1 MB and 200 comments. Otherwise the output check `review_schema` fails,
+   and the harness's files are staged as they are.
+2. A comment stays only if its `file` is a new path in `diff.patch` and its `line` is an added or
+   context line of that file's hunks. Any other comment is dropped and counted, which never fails the
+   attempt.
+3. The runner writes `review.json` with the comments that stayed, and `review.md` from them: first the
+   source, `base` and `head` of `meta.json`, then the comments by severity (`blocker` first), file and
+   line, or a line saying there are none. Control characters other than newline and tab are removed.
+4. Both count as the runner's own files: they replace what the harness left under those names, in the
+   evidence and in `artifacts/`.
+5. Scores: `comments`, how many stayed, and `anchors_dropped`.
+
 ## Export rule
 
 No exporter is built in the MVP, but every field it needs is stored. **Public fixtures only:**
@@ -1099,8 +1207,8 @@ attributes under `evalwright.*` and `gen_ai.*`.
 ```
 
 The harness can neither read nor write `evidence/`. `work/files/` is a plain snapshot of the
-head revision's tree, written by the driver (with `git archive` or a file copy, outside the
-harness). Nothing under `work/` is a git repository: after `fetch`, the preflight step
+head revision's tree, written by the driver ([Source drivers](#source-drivers)), outside the
+harness. Nothing under `work/` is a git repository: after `fetch`, the preflight step
 (`daemon/preflight.py`) fails the task with `PREFLIGHT_FAILED` (`data.check =
 "no_git_in_work"`) if any `.git` file or folder is under `work/`. Retention by label after
 `finished_at`:
@@ -1110,7 +1218,8 @@ a failure or cancel. Evidence goes with its task. Pinned and active tasks are ne
 
 ## Config
 
-Precedence: built-in defaults < `config.yaml` < `config.local.yaml`. Unknown keys are an error.
+Precedence: built-in defaults < `config.yaml` < `config.local.yaml`. Mappings merge key by key; a
+list in a later file replaces the whole list. Unknown keys are an error.
 `evalwright init` writes `config.yaml` with these values:
 
 ```yaml
