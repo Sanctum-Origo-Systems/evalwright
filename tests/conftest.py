@@ -1,6 +1,9 @@
 """Shared test setup. Every test runs behind the live-call guard (``guard.py``, BT-18)."""
 
+import shutil
+import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from guard import no_live_calls
@@ -9,3 +12,18 @@ from guard import no_live_calls
 @pytest.fixture(autouse=True)
 def _no_live_calls(request: pytest.FixtureRequest) -> Iterator[None]:
     yield from no_live_calls(request)
+
+
+@pytest.fixture
+def short_tmp() -> Iterator[Path]:
+    """A fresh folder with a short path, for Unix sockets.
+
+    macOS caps a socket path at 104 bytes and Linux at 108, and pytest's ``tmp_path`` on a
+    macOS runner (under ``/private/var/folders/...``) is already longer than that. So every
+    test that binds a socket uses this folder, never ``tmp_path``.
+    """
+    folder = Path(tempfile.mkdtemp(prefix="ew", dir="/tmp"))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
