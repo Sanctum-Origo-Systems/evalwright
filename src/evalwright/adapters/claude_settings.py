@@ -11,6 +11,10 @@ from string import Template
 
 _TEMPLATE = "claude_settings.json.tmpl"
 
+# Claude Code matches path rules only for Read and Edit. A Read rule also covers Glob and Grep,
+# and an Edit rule also covers Write; a path rule naming any of those three never matches.
+_COVERED_TOOLS = {"Read": ("Read", "Glob", "Grep"), "Edit": ("Write", "Edit")}
+
 
 def is_parsed_only(tools: tuple[str, ...]) -> bool:
     """Whether a class with these tools runs no command: it has no ``Bash`` entry at all."""
@@ -41,5 +45,7 @@ def render_settings(task_dir: Path, home: Path, tools: tuple[str, ...], sandbox:
 
 
 def _applies(rule: str, tools: tuple[str, ...]) -> bool:
-    """Whether a template allow rule is for a tool the class names, or for evalwright's MCP."""
-    return rule.startswith("mcp__") or rule.partition("(")[0] in tools
+    """Whether a template allow rule covers a tool the class names, or is for evalwright's MCP."""
+    if rule.startswith("mcp__"):
+        return True
+    return any(tool in tools for tool in _COVERED_TOOLS[rule.partition("(")[0]])
