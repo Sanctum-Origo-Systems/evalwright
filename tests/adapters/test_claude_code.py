@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -185,15 +186,24 @@ def run(run_spec: RunSpec) -> RunSpec:
 
 @pytest.fixture
 def printed(monkeypatch):
-    """Fake ``claude --version``. Returns what it prints, and the calls made."""
-    output, calls = ["2.1.358 (Claude Code)\n"], []
+    """Fake ``claude --version``. Returns a list with its answer, and the calls made.
+
+    The answer is its exit code and what it prints, or the error that running it raises.
+    """
+    answer, calls = [(0, b"2.1.358 (Claude Code)\n")], []
+    real_run = subprocess.run
 
     def fake_run(argv, **kwargs):
-        calls.append((argv, kwargs["env"]))
-        return subprocess.CompletedProcess(argv, 0, stdout=output[0], stderr="")
+        if argv[0] != "claude":  # such as ps, which gives a process's start time on macOS
+            return real_run(argv, **kwargs)
+        calls.append((argv, kwargs))
+        if isinstance(answer[0], Exception):
+            raise answer[0]
+        code, stdout = answer[0]
+        return subprocess.CompletedProcess(argv, code, stdout=stdout, stderr=stdout)
 
     monkeypatch.setattr(claude_code.subprocess, "run", fake_run)
-    return output, calls
+    return answer, calls
 
 
 class FakeLauncher:
@@ -226,7 +236,7 @@ class FakeLauncher:
 
 
 @pytest.fixture
-def launched(monkeypatch):
+def launched(monkeypatch, printed):
     """Every ``FakeLauncher`` started, in order. Set ``launched.kind`` to start another one."""
 
     class Launched(list):
@@ -309,37 +319,157 @@ def test_nothing_of_an_earlier_attempt_is_taken_for_this_one(run, tmp_path, laun
     assert target.read_text() == "keep me"
 
 
-def test_a_launcher_that_records_no_group_is_an_error_and_is_stopped(run, launched):
-    clock = FakeClock(1000)
+# a start that fails, step by step
 
-    class Failed(FakeLauncher):
+OTHER, GONE = PID + 1, PID + 2  # leaders of other groups, one of them no longer there
+
+
+@pytest.fixture
+def ended(monkeypatch, launched):
+    """Fake the process table for a start that fails. Returns what was done to it, in order."""
+    done = []
+
+    def killpg(pgid, number):
+        if number == 0:
+            raise ProcessLookupError
+        done.append(("killpg", pgid, number))
+
+    def kill(pid, number):
+        done.append(("kill", pid, number))
+        launched[-1].kill()
+
+    def start_time(pid):
+        if pid == GONE:
+            raise FileNotFoundError
+        return 7
+
+    class Launcher(FakeLauncher):
+        def wait(self, timeout=None):
+            done.append(("reap", self.pid))
+            return super().wait(timeout)
+
+    monkeypatch.setattr(claude_code.os, "killpg", killpg)
+    monkeypatch.setattr(claude_code.os, "kill", kill)
+    monkeypatch.setattr(claude_code, "process_start_time", start_time)
+    launched.kind = Launcher
+    return done
+
+
+KILL_LAUNCHER = ("kill", PID, signal.SIGKILL)
+KILL_GROUP = ("killpg", PID, signal.SIGKILL)
+KILL_OTHER = ("killpg", OTHER, signal.SIGKILL)
+REAP = ("reap", PID)
+
+
+def _at_first(clock, reading, action):
+    """Run ``action`` when the clock is first read this way: ``monotonic_ms`` or ``now``.
+
+    ``start`` first reads ``monotonic_ms`` when it has spawned the launcher, and ``now`` when the
+    group is recorded.
+    """
+    real = getattr(clock, reading)
+
+    def read():
+        setattr(clock, reading, real)
+        action()
+        return real()
+
+    setattr(clock, reading, read)
+
+
+def _interrupt():
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("recorded", "error", "done"),
+    [
+        (None, TimeoutError, [KILL_LAUNCHER, REAP]),
+        (f"{OTHER} 7", RuntimeError, [KILL_OTHER, KILL_LAUNCHER, KILL_OTHER, REAP]),
+        (f"{OTHER} 8", RuntimeError, [KILL_LAUNCHER, REAP]),
+        (f"{GONE} 7", RuntimeError, [KILL_LAUNCHER, REAP]),
+        (f"{os.getpgrp()} 7", RuntimeError, [KILL_LAUNCHER, REAP]),
+        ("0 7", RuntimeError, [KILL_LAUNCHER, REAP]),
+        ("1 7", RuntimeError, [KILL_LAUNCHER, REAP]),
+        ("not numbers", ValueError, [KILL_LAUNCHER, REAP]),
+    ],
+    ids=["none", "other", "reused-pid", "gone", "own", "zero", "one", "malformed"],
+)
+def test_a_failed_start_ends_the_launcher_and_only_a_group_that_is_the_runs(
+    run, launched, ended, recorded, error, done
+):
+    class Launcher(launched.kind):
         def record(self):
-            self.returncode = 1
+            if recorded is not None:
+                self.pgid_file.write_text(recorded)
 
-    class Stuck(FakeLauncher):
+    launched.kind = Launcher
+    with pytest.raises(error):
+        _with_fake_time(FakeClock(1000)).start(run)
+    assert ended == done
+
+
+def test_the_group_is_killed_before_its_leader_is_reaped(run, ended):
+    clock = FakeClock(1000)
+    _at_first(clock, "now", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _with_fake_time(clock).start(run)
+    assert ended == [KILL_GROUP, KILL_LAUNCHER, KILL_GROUP, REAP]
+
+
+def test_a_group_recorded_just_before_the_launcher_is_killed_is_ended_too(run, launched, ended):
+    class Late(launched.kind):
         def record(self):
             pass
 
-        def wait(self, timeout=None):
-            clock.advance(1)
-            return super().wait(timeout)
+        def kill(self):
+            super().record()
+            super().kill()
 
-    class Wrong(FakeLauncher):
-        def record(self):
-            self.pgid_file.write_text("1 1")
-
-    adapter = ClaudeCode(HOME, PARENT_ENV, clock)
-    for launched.kind, error in (
-        (Failed, RuntimeError),
-        (Stuck, TimeoutError),
-        (Wrong, RuntimeError),
-    ):
-        with pytest.raises(error, match="the launcher"):
-            adapter.start(run)
-        assert launched[-1].returncode is not None
+    launched.kind = Late
+    clock = FakeClock(1000)
+    _at_first(clock, "monotonic_ms", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _with_fake_time(clock).start(run)
+    assert ended == [KILL_LAUNCHER, KILL_GROUP, REAP]
 
 
-# status and cancel, with real processes
+# start, status and cancel, with real processes
+
+BIN = Path(sys.executable).parent
+
+
+def _group_exists(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _recorded_pgid(run):
+    return int((run.task_dir / "run/harness.pgid").read_text().split()[0])
+
+
+@pytest.fixture
+def listener(short_tmp):
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(short_tmp / "s"))
+        listener.listen()
+        listener.settimeout(30)
+        yield listener
+
+
+def _child_command(listener, setup):
+    """A Python child that first runs ``setup``, then connects, then exits when told to."""
+    code = (
+        "import signal, socket, subprocess, sys\n"
+        f"{setup}\n"
+        "test = socket.socket(socket.AF_UNIX)\n"
+        f"test.connect({listener.getsockname()!r})\n"
+        "sys.exit(int(test.recv(9)))\n"
+    )
+    return [sys.executable, "-c", code]
 
 
 @dataclass
@@ -359,44 +489,27 @@ class Child:
         return self.adapter.status(self.handle)
 
     def group_exists(self):
-        try:
-            os.killpg(self.pgid, 0)
-        except ProcessLookupError:
-            return False
-        return True
+        return _group_exists(self.pgid)
 
 
 @pytest.fixture
-def child(run, short_tmp, monkeypatch):
-    """Start a child that first runs ``setup``, then connects, then exits when told to."""
-    listener = socket.socket(socket.AF_UNIX)
-    listener.bind(str(short_tmp / "s"))
-    listener.listen()
-    listener.settimeout(30)
-    adapter = ClaudeCode(
-        HOME, {"PATH": f"{Path(sys.executable).parent}:{os.defpath}"}, SystemClock()
-    )
+def child(run, listener, monkeypatch, printed):
+    """Start the child of ``_child_command``."""
+    adapter = ClaudeCode(HOME, {"PATH": f"{BIN}:{os.defpath}"}, SystemClock())
     started, connections = [], []
 
     def start(setup="", run=run):
-        code = (
-            "import signal, socket, subprocess, sys\n"
-            f"{setup}\n"
-            "test = socket.socket(socket.AF_UNIX)\n"
-            f"test.connect({str(short_tmp / 's')!r})\n"
-            "sys.exit(int(test.recv(9)))\n"
-        )
-        monkeypatch.setattr(claude_config, "command", lambda *_: [sys.executable, "-c", code])
+        argv = _child_command(listener, setup)
+        monkeypatch.setattr(claude_config, "command", lambda *_: argv)
         started.append(adapter.start(run))
         connections.append(listener.accept()[0])
-        pgid = int((run.task_dir / "run/harness.pgid").read_text().split()[0])
-        return Child(adapter, started[-1], connections[-1], pgid)
+        return Child(adapter, started[-1], connections[-1], _recorded_pgid(run))
 
     yield start
     for handle in started:
         adapter.cancel(handle, grace_s=0)
-    for open_socket in (listener, *connections):
-        open_socket.close()
+    for connection in connections:
+        connection.close()
 
 
 # A process of the child's group that outlives its parent, and that SIGTERM doesn't end.
@@ -404,6 +517,85 @@ GRANDCHILD = """
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
 """
+
+
+@pytest.fixture
+def failing_start(run, listener, monkeypatch, printed):
+    """Start a harness and run ``action`` once it has a child of its own. The start must fail.
+
+    ``action`` gets the connection to the harness. ``reading`` is the one of ``_at_first`` at
+    which the start waits for the child. Returns the error and the harness's group ID.
+    """
+    connections, pgids = [], []
+
+    def start(reading, action, path=BIN):
+        def wait_for_the_child():
+            connections.append(listener.accept()[0])
+            pgids.append(_recorded_pgid(run))
+            action(connections[-1])
+
+        clock = SystemClock()
+        _at_first(clock, reading, wait_for_the_child)
+        argv = _child_command(listener, GRANDCHILD)
+        monkeypatch.setattr(claude_config, "command", lambda *_: argv)
+        adapter = ClaudeCode(HOME, {"PATH": f"{path}:{os.defpath}"}, clock)
+        with pytest.raises((KeyboardInterrupt, RuntimeError)) as raised:
+            adapter.start(run)
+        return raised.value, pgids[-1]
+
+    yield start
+    for pgid in pgids:
+        if _group_exists(pgid):  # only if the test has failed
+            os.killpg(pgid, signal.SIGKILL)
+    for connection in connections:
+        connection.close()
+
+
+@pytest.mark.parametrize("reading", ["monotonic_ms", "now"], ids=["spawned", "group-recorded"])
+def test_an_interrupted_start_leaves_no_process_of_the_group(failing_start, reading):
+    error, pgid = failing_start(reading, lambda _: _interrupt())
+    assert isinstance(error, KeyboardInterrupt)
+    assert not _group_exists(pgid)
+
+
+def test_an_interrupted_start_ends_what_an_exited_harness_left_behind(failing_start, run):
+    def exit_and_interrupt(connection):
+        connection.sendall(b"0")
+        os.waitid(os.P_PID, _recorded_pgid(run), os.WEXITED | os.WNOWAIT)
+        _interrupt()
+
+    error, pgid = failing_start("now", exit_and_interrupt)
+    assert isinstance(error, KeyboardInterrupt)
+    assert not _group_exists(pgid)
+
+
+def _program(folder, text):
+    """Put a shell script named ``evalwright`` in the folder."""
+    folder.mkdir()
+    (folder / "evalwright").write_text(f"#!/bin/sh\n{text}\n")
+    (folder / "evalwright").chmod(0o755)
+    return folder
+
+
+def test_a_launcher_behind_a_wrapper_is_an_error_and_leaves_no_process(failing_start, tmp_path):
+    pid_file = tmp_path / "wrapper.pid"
+    real = shlex.quote(str(BIN / "evalwright"))
+    wrapper = f'echo $$ > {shlex.quote(str(pid_file))}\n{real} "$@"\nexit $?'
+    error, pgid = failing_start(
+        "monotonic_ms", lambda _: None, path=_program(tmp_path / "bin", wrapper)
+    )
+    wrapper_pid = int(pid_file.read_text())
+    assert str(error) == f"the launcher is {wrapper_pid} but recorded group {pgid}"
+    assert not _group_exists(pgid)
+    with pytest.raises(ProcessLookupError):
+        os.kill(wrapper_pid, 0)
+
+
+@pytest.mark.parametrize(("text", "code"), [("exit 3", 3), ("kill -9 $$", -9)])
+def test_a_launcher_that_ends_without_a_group_is_an_error(run, printed, tmp_path, text, code):
+    path = f"{_program(tmp_path / 'bin', text)}:{os.defpath}"
+    with pytest.raises(RuntimeError, match=f"exited with {code} and recorded no group"):
+        ClaudeCode(HOME, {"PATH": path}, SystemClock()).start(run)
 
 
 @pytest.mark.parametrize("code", [0, 7])
@@ -571,21 +763,70 @@ def test_the_version_is_the_bare_one_and_collect_reports_it(run, launched, print
     _, calls = printed
     adapter = ClaudeCode(HOME, PARENT_ENV, FakeClock(1000))
     assert adapter.version() == "2.1.358"
-    [(argv, env)] = calls
+    [(argv, kwargs)] = calls
     assert argv == ["claude", "--version"]
-    assert env == {
+    assert kwargs["env"] == {
         "PATH": "/example/bin",
         "HOME": "/example/home",
         "XDG_CACHE_HOME": str(HOME / "cache"),
     }
+    assert kwargs["timeout"] == 30
     assert adapter.collect(adapter.start(run)).usage == NO_USAGE
 
 
-@pytest.mark.parametrize("text", ["", "Claude Code\n", "not found: 2.1.358\n"])
-def test_an_output_without_a_version_is_an_error(printed, text):
-    printed[0][0] = text
-    with pytest.raises(RuntimeError, match="printed no version"):
-        ClaudeCode(HOME, PARENT_ENV, FakeClock(1000)).version()
+VERSION_FAILURES = [
+    pytest.param(answer, message, id=name)
+    for name, answer, message in [
+        ("no-claude", FileNotFoundError(2, "No such file"), "cannot run .*: No such file"),
+        ("not-executable", PermissionError(13, "Not permitted"), "cannot run .*: Not permitted"),
+        ("not-a-program", OSError(8, "Exec format error"), "cannot run .*: Exec format error"),
+        ("exit-code", (1, b"2.1.358 OUTPUT\n"), "ended with 1"),
+        ("time-limit", subprocess.TimeoutExpired("OUTPUT", 30, b"2.1.358 OUTPUT"), "over 30 s"),
+        ("not-utf-8", (0, b"2.1.358 OUTPUT \xff\n"), "isn't UTF-8"),
+        ("nothing", (0, b""), "printed no version"),
+        ("no-version", (0, b"OUTPUT\n"), "printed no version"),
+        ("version-not-first", (0, b"OUTPUT: 2.1.358\n"), "printed no version"),
+    ]
+]
+
+
+@pytest.mark.parametrize(("answer", "message"), VERSION_FAILURES)
+def test_without_a_version_start_fails_with_one_line_and_spawns_nothing(
+    run, launched, printed, answer, message
+):
+    printed[0][0] = answer
+    adapter = ClaudeCode(HOME, PARENT_ENV, FakeClock(1000))
+    for call in (adapter.version, lambda: adapter.start(run)):
+        with pytest.raises(RuntimeError, match=message) as raised:
+            call()
+        assert len(str(raised.value).splitlines()) == 1
+        assert "OUTPUT" not in str(raised.value)
+    assert launched == []
+
+
+@pytest.mark.parametrize(
+    "later", [(0, b"2.1.359 (Claude Code)\n"), (1, b""), FileNotFoundError(2, "No such file")]
+)
+def test_collect_reports_the_version_from_the_start_and_runs_nothing(run, launched, printed, later):
+    answer, calls = printed
+    adapter = ClaudeCode(HOME, PARENT_ENV, FakeClock(1000))
+    handle = adapter.start(run)
+    assert len(calls) == 1
+    answer[0] = later
+    launched[0].returncode = 7
+    result = adapter.collect(handle)
+    assert (result.exit_code, result.usage) == (7, NO_USAGE)
+    assert (len(calls), len(launched)) == (1, 1)
+
+
+# name and policy_hash
+
+
+def test_the_adapter_has_its_name_and_the_modules_policy_hash():
+    assert ClaudeCode.name == "claude_code"
+    adapter = ClaudeCode(HOME, PARENT_ENV, FakeClock(1000))
+    for tools, sandbox in ((PARSED_ONLY, False), (WITH_BASH, False), (WITH_BASH, True)):
+        assert adapter.policy_hash(tools, sandbox) == policy_hash(tools, sandbox)
 
 
 # trajectory

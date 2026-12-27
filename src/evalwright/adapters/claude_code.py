@@ -18,6 +18,7 @@ from typing import Protocol
 from evalwright.adapters.base import RunHandle, RunResult, RunSpec, RunStatus, Trajectory
 from evalwright.adapters.claude_settings import is_parsed_only, render_settings
 from evalwright.adapters.claude_stream import read_usage, to_trajectory
+from evalwright.cli.launch import process_start_time
 from evalwright.core.clock import Clock
 from evalwright.worker.env import build_env
 
@@ -119,13 +120,15 @@ class ClaudeCode:
         self._secret_values = tuple(secret_values)
         self._recording = recording
         self._sleep = sleep
-        self._runs: dict[RunHandle, _Run] = {}
+        self._runs: dict[RunHandle, tuple[_Run, str]] = {}  # each with its harness version
 
     def start(self, run: RunSpec) -> RunHandle:
         """Start the run and return once its process group is on disk.
 
         The caller has made ``work/tmp/`` and ``run/``, and ``run.mcp_config`` in it. Raises
-        ``ValueError``, with nothing started, if that file is missing or the run can't be prepared.
+        ``ValueError``, with nothing started, if that file is missing or the run can't be prepared,
+        and ``RuntimeError``, with nothing spawned, if ``version`` does. If it fails or is
+        interrupted after that, it first ends what it has spawned.
         """
         # Imported late: claude_config itself imports this module, for `command`.
         from evalwright.adapters import claude_config
@@ -133,27 +136,49 @@ class ClaudeCode:
         if not run.mcp_config.is_file():
             raise ValueError(f"there is no MCP config at {run.mcp_config}")
         claude_config.write_run_files(run, self._home)
-        started: _Run
+        version = self.version()  # now: Claude Code may update itself during the run
         if self._recording is not None:
             claude_config._replace(_stream(run.task_dir), self._recording.stream.read_bytes())
-            started = _Replay(self._recording, self._clock)
-        else:
-            argv = claude_config.launch_command(run)
-            env = claude_config.launch_env(run, self._home, self._parent_env)
-            claude_config._replace(_stream(run.task_dir), b"")
-            started = self._spawn(argv, env, run.task_dir)
+            return self._add(run, _Replay(self._recording, self._clock), version)
+        argv = claude_config.launch_command(run)
+        env = claude_config.launch_env(run, self._home, self._parent_env)
+        claude_config._replace(_stream(run.task_dir), b"")
+        pgid_file = run.task_dir / "run/harness.pgid"
+        # An earlier attempt's file would name a group that isn't this run's.
+        pgid_file.unlink(missing_ok=True)
+        process = None
+        try:
+            with open(_stream(run.task_dir), "ab") as stdout:
+                process = subprocess.Popen(
+                    argv,
+                    cwd=run.task_dir / "work",
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout,
+                )
+            self._wait_for_pgid(process, pgid_file)
+            group = _ProcessGroup(process, self._clock, self._sleep)
+            return self._add(run, group, version)
+        except BaseException:  # an interrupt too: without the handle, nobody could end the run
+            if process is not None:
+                self._abandon(process, pgid_file)
+            raise
+
+    def _add(self, run: RunSpec, started: "_Run", version: str) -> RunHandle:
         handle = RunHandle(task_dir=run.task_dir, started_at=self._clock.now())
-        self._runs[handle] = started
+        self._runs[handle] = (started, version)
         return handle
 
     def status(self, h: RunHandle) -> RunStatus:
-        return self._runs[h].status()
+        run, _ = self._runs[h]
+        return run.status()
 
     def collect(self, h: RunHandle) -> RunResult:
+        run, version = self._runs[h]
         transcript = _stream(h.task_dir)
         return RunResult(
-            exit_code=self.status(h).exit_code,
-            usage=read_usage(transcript, self.version()),
+            exit_code=run.status().exit_code,
+            usage=read_usage(transcript, version),
             transcript=transcript,
         )
 
@@ -170,61 +195,82 @@ class ClaudeCode:
 
         Raises ``TimeoutError`` if a process survives even SIGKILL.
         """
-        self._runs[h].cancel(grace_s)
+        run, _ = self._runs[h]
+        run.cancel(grace_s)
+
+    def policy_hash(self, tools: tuple[str, ...], sandbox: bool) -> str:
+        """What the module's ``policy_hash`` returns."""
+        return policy_hash(tools, sandbox)
 
     def version(self) -> str:
-        """The version of the ``claude`` that a run would start, such as ``2.1.358``."""
+        """The version of the ``claude`` that a run would start, such as ``2.1.358``.
+
+        Raises ``RuntimeError`` if that can't be found out. Its message is one line and holds
+        nothing of what the program printed.
+        """
         if self._recording is not None:
             return self._recording.version
         env = build_env(self._parent_env, self._home, self._home / "cache", {})
         del env["TMPDIR"]  # a run's own folder, and this is no run
-        done = subprocess.run(
-            ["claude", "--version"],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=_VERSION_WAIT_S,
-        )
-        version = re.match(r"\d+\.\d+\.\d+[-+.\w]*", done.stdout)
+        try:
+            done = subprocess.run(
+                ["claude", "--version"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_VERSION_WAIT_S,
+            )
+        except OSError as error:
+            raise RuntimeError(f"cannot run claude --version: {error.strerror}") from None
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"claude --version took over {_VERSION_WAIT_S} s") from None
+        if done.returncode != 0:
+            raise RuntimeError(f"claude --version ended with {done.returncode}")
+        try:
+            output = done.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise RuntimeError("claude --version printed something that isn't UTF-8") from None
+        version = re.match(r"\d+\.\d+\.\d+[-+.\w]*", output)
         if version is None:
             raise RuntimeError("claude --version printed no version")
         return version[0]
-
-    def _spawn(self, argv: list[str], env: dict[str, str], task_dir: Path) -> "_ProcessGroup":
-        pgid_file = task_dir / "run/harness.pgid"
-        # An earlier attempt's file would name a group that isn't this run's.
-        pgid_file.unlink(missing_ok=True)
-        with open(_stream(task_dir), "ab") as stdout:
-            process = subprocess.Popen(
-                argv, cwd=task_dir / "work", env=env, stdin=subprocess.DEVNULL, stdout=stdout
-            )
-        try:
-            self._wait_for_pgid(process, pgid_file)
-        except BaseException:
-            process.kill()
-            process.wait()
-            raise
-        return _ProcessGroup(process, self._clock, self._sleep)
 
     def _wait_for_pgid(self, process: subprocess.Popen, pgid_file: Path) -> None:
         """Return once the launcher, which leads the new group, has recorded it."""
         deadline = self._clock.monotonic_ms() + _LAUNCH_WAIT_S * 1000
         while True:
             # Looked at before the file, which the launcher writes before it can end.
-            exit_code = process.poll()
-            pgid = _recorded_pgid(pgid_file)
-            if pgid == process.pid:
-                return
-            if pgid is not None:
+            exit_code = _exit_code(process)
+            recorded = _recorded_group(pgid_file)
+            if recorded is not None:
+                pgid, _ = recorded
+                if pgid == process.pid:
+                    return
                 raise RuntimeError(f"the launcher is {process.pid} but recorded group {pgid}")
             if exit_code is not None:
                 raise RuntimeError(f"the launcher exited with {exit_code} and recorded no group")
             if self._clock.monotonic_ms() >= deadline:
                 raise TimeoutError(f"the launcher recorded no group within {_LAUNCH_WAIT_S} s")
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(_POLL_S)
+            self._sleep(_POLL_S)
+
+    def _abandon(self, process: subprocess.Popen, pgid_file: Path) -> None:
+        """SIGKILL what a failed ``start`` has spawned, and wait until it's gone.
+
+        The launcher isn't reaped before its group is killed, so nothing else can have its PID.
+        """
+        killed = {_kill_recorded_group(pgid_file, process.pid)}
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        # Until it was dead, the launcher could still record a group and become the harness.
+        killed.add(_kill_recorded_group(pgid_file, process.pid))
+        process.wait()
+        deadline = self._clock.monotonic_ms() + _KILL_WAIT_S * 1000
+        while any(_exists(os.killpg, pgid) for pgid in killed if pgid is not None):
+            if self._clock.monotonic_ms() >= deadline:
+                return  # the error that ended the start is the one to report
+            self._sleep(_POLL_S)
 
 
 class _Run(Protocol):
@@ -324,9 +370,45 @@ def _stream(task_dir: Path) -> Path:
     return task_dir / "run/harness.jsonl"
 
 
-def _recorded_pgid(path: Path) -> int | None:
-    """The group ID in the file, which appears complete or not at all."""
+def _recorded_group(path: Path) -> tuple[int, int] | None:
+    """The group ID and its leader's start time. The file appears complete or not at all."""
     try:
-        return int(path.read_text(encoding="ascii").split()[0])
+        pgid, started_at = path.read_text(encoding="ascii").split()
     except FileNotFoundError:
         return None
+    return int(pgid), int(started_at)
+
+
+def _exit_code(process: subprocess.Popen) -> int | None:
+    """``process.poll()``, but without reaping the process, so that its PID stays taken."""
+    try:
+        ended = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:  # already reaped by someone else, which poll() allows for
+        return process.poll()
+    if ended is None:
+        return None
+    return ended.si_status if ended.si_code == os.CLD_EXITED else -ended.si_status
+
+
+def _kill_recorded_group(pgid_file: Path, launcher: int) -> int | None:
+    """SIGKILL the group in the file and return its ID, or ``None`` if there is none to signal.
+
+    ``launcher`` is a child that isn't reaped, so a group with its PID is its own. Another group
+    counts only while its leader has the start time in the file.
+    """
+    try:
+        recorded = _recorded_group(pgid_file)
+        if recorded is None:
+            return None
+        pgid, started_at = recorded
+        # To killpg(), 0 is the caller's own group and 1 can be every process the user has.
+        if pgid <= 1 or pgid == os.getpgrp():
+            return None
+        if pgid != launcher and process_start_time(pgid) != started_at:
+            return None
+    except (OSError, ValueError, subprocess.SubprocessError):  # a bad file, or no such leader
+        return None
+    # macOS refuses to signal a group whose processes have all ended but aren't reaped.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    return pgid

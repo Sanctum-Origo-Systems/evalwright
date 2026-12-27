@@ -95,8 +95,8 @@ def to_trajectory(
     caller spells it, which a symlink can make differ from init's ``cwd``.
     """
     secret_values = tuple(secret_values)  # every call goes through them again
-    events = _read(harness_jsonl)
-    hook_lines = _read(hooks_jsonl)
+    events = _read_file(harness_jsonl)
+    hook_lines = _read_file(hooks_jsonl)
 
     index = _index(events)
     init = _init(events)
@@ -118,7 +118,7 @@ def to_trajectory(
 
 def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
     """What the final ``result`` event reports. Whatever it doesn't report is ``None``."""
-    events = _read(harness_jsonl)
+    events = _read_file(harness_jsonl)
     result = _final_result(events) or {}
     tokens = result.get("usage")
     if not isinstance(tokens, dict):
@@ -144,15 +144,17 @@ def to_jsonl(trajectory: Trajectory) -> bytes:
     return text.encode("utf-8", "backslashreplace")
 
 
-def _read(path: Path) -> list[_Line]:
-    """One object per line. A line that isn't a JSON object gives an empty one.
-
-    A missing file has no lines. The first hook to fire creates the hooks file.
-    """
+def _read_file(path: Path) -> list[_Line]:
+    """The lines of a file. A missing one has none: the first hook to fire creates its file."""
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        return []
+        data = b""
+    return _read(data)
+
+
+def _read(data: bytes) -> list[_Line]:
+    """One object per line. A line that isn't a JSON object gives an empty one."""
     return [_parse(line) for line in data.removesuffix(b"\n").split(b"\n")] if data else []
 
 
