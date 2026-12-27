@@ -1,9 +1,11 @@
 """The harness seam of SPEC.md#harness-adapter-contract: the protocol and the types it uses."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
+
+UNAVAILABLE = "unavailable"  # in a trajectory's lines, a value the harness doesn't expose
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,8 @@ class Trajectory:
     """The lines of ``trajectory.jsonl`` as objects, in order (SPEC.md#trajectory-format)."""
 
     events: tuple[Mapping[str, object], ...]
+    # The `trajectory` object of SPEC.md#workerfinish. A value the harness doesn't expose is None.
+    summary: Mapping[str, object] = field(default_factory=dict, kw_only=True)
 
 
 @dataclass(frozen=True)
