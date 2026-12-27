@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from guard import no_live_calls
 
+from evalwright.adapters.base import RunSpec
+
 
 @pytest.fixture(autouse=True)
 def _no_live_calls(request: pytest.FixtureRequest) -> Iterator[None]:
@@ -27,3 +29,19 @@ def short_tmp() -> Iterator[Path]:
         yield folder
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture
+def run_spec(tmp_path: Path) -> RunSpec:
+    """A run for a harness adapter. None of its folders exist yet."""
+    task_dir = tmp_path / "task"
+    return RunSpec(
+        task_dir=task_dir,
+        prompt="Summarize notes.txt.",
+        turn_cap=5,
+        allowed_tools=("Read", "Write"),
+        endpoint_env={},
+        mcp_config=task_dir / "run/mcp.json",
+        sandbox=False,
+        evidence_dir=tmp_path / "evidence",
+    )
