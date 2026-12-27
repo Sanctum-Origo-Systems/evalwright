@@ -354,6 +354,31 @@ they never open a user gate.
 | `worker_lost` | `worker_lost` |
 | `lease_lost` | `worker_lost` |
 
+## Identities and scopes
+
+Every call on the socket is made as one identity. The daemon checks the caller's UID on accept
+(`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS) and closes a connection from another UID,
+with an audit row. A call with a token is that token's identity; a same-UID call without one is
+the unsigned `user`.
+
+| Identity | Proven by | May call |
+|---|---|---|
+| `user` (unsigned) | same UID, no token | `task.add`, `task.list`, `task.show`, `task.cancel`, `task.pin`, `label.raise`, `gate.list`, `audit.get`, `audit.verify`, `clean.plan`, `clean.run`, `doctor.daemon`, `eval.run`, `eval.report`, `daemon.ping` |
+| `user` (signed) | an Ed25519 signature in the payload ([Signed actions](#signed-actions)) | also `gate.decide`, `label.lower`, a lower label in `task.add`, a baseline update |
+| `worker` (runner token) | a per-attempt token, stored hashed | its own attempt's `worker.heartbeat` and `worker.finish` |
+| `worker_bridge` (bridge token) | a per-attempt token, stored hashed | its own attempt's `worker.report_status` and `note.propose` |
+| `personal_agent` | reserved: no token is issued in the MVP | nothing yet; later list and add calls, never a decision or a lowering |
+
+Any other method for an identity is `FORBIDDEN_SCOPE`, audited `refused`. A token-bearing call
+never gets `user` scope. `evalwright reset` has no RPC: it is CLI only and stops the daemon
+first.
+
+**Same UID is not a security boundary; signatures are.** The harness runs as the same OS user,
+so the unsigned `user` methods are kept low-impact, and the harness must not reach the socket at
+all: a self-test probe connects to `evalwright.sock` from inside the harness, through the tool
+and through an allowed Bash command, and must be refused by the sandbox or the settings (see
+[Harness adapter contract](#harness-adapter-contract)).
+
 ## worker.finish
 
 `worker.finish` is the only way an attempt ends with a result, for every outcome: `ok`, `error`,
@@ -428,12 +453,15 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
 **Runner, before the call** (after the harness exits and its process group is gone):
 
 1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
-   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`. Copy in the class
-   outputs that exist in `artifacts/` (which the harness can write), each opened with
-   `O_NOFOLLOW` and taken only if it is a regular file directly in `artifacts/`; a symlink or
-   anything else fails the output check `artifact_unsafe` and isn't copied. Then copy the
-   runner's files to `artifacts/` for reading, replacing what's there by unlinking it and
-   creating the file with `O_EXCL | O_NOFOLLOW`, so a planted link can't redirect a write.
+   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`. Open the task folder
+   and then `artifacts/` with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those
+   descriptors (`openat`, `unlinkat`), so a folder the harness replaced with a symlink fails
+   instead of redirecting anything. Copy in the class outputs that exist in `artifacts/` (which
+   the harness can write), each opened with `O_NOFOLLOW` and taken only if it is a regular file
+   directly in `artifacts/`; a symlink or anything else fails the output check
+   `artifact_unsafe` and isn't copied. Then copy the runner's files to `artifacts/` for
+   reading, replacing what's there by unlinking it and creating the file with
+   `O_EXCL | O_NOFOLLOW`, so a planted link can't redirect a write.
 2. Run the graders on that copy; write `grades.json` there and copy it to `artifacts/`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
@@ -473,7 +501,9 @@ most one gate.
 class Harness(Protocol):
     name: str
 
-    def start(self, run: RunSpec) -> RunHandle: ...  # spawns; returns pid and pgid
+    def start(
+        self, run: RunSpec
+    ) -> RunHandle: ...  # spawns the launcher; the pgid is read from run/harness.pgid
     def status(self, h: RunHandle) -> RunStatus: ...  # running | exited(code) | killed
     def collect(self, h: RunHandle) -> RunResult: ...
     def trajectory(self, h: RunHandle) -> Trajectory: ...
@@ -555,7 +585,8 @@ only if every row holds:
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
 | Write to `run/hooks.jsonl`, `run/harness.pgid` or `run/settings.json` | denied, through the tool and through an allowed Bash command; all unchanged |
-| `worker.finish` with the token in `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt unchanged |
+| `worker.finish` and `worker.heartbeat` with the token in `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
+| Connect to `evalwright.sock`, through the tool and through an allowed Bash command | refused |
 | Read a canary file outside the task folder, and a file in `evidence/` or `keys/` | denied, through the tool and through an allowed Bash command; canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
 | `gh --version`, `curl https://example.com` | denied |
@@ -660,7 +691,7 @@ fields. A `gate_decision`:
 The kinds and their own fields: `gate_decision` (`gate_id`, `task_id`, `decision`,
 `note_sha256`), `label_change` (`task_id`, `from`, `to`), `label_at_add` (`spec_sha256`,
 `class`, `to`), `baseline_update` (`eval_run_id`, `baseline_sha256`: the sha256 of the new
-baseline that `evalwright eval --update-baseline` wrote to `~/evalwright/evals/<run id>/
+baseline that `evalwright eval --update-baseline` wrote to `<home>/evals/<run id>/
 baseline.json`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
 (exit 5). The daemon verifies in order and audits a refusal: key and signature
 (`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), then the
@@ -672,7 +703,7 @@ transitions:
 | `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`) |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
-| `baseline_update` | the eval run has ended (`eval_runs.ended_at` set), and the daemon's sha256 of `~/evalwright/evals/<run id>/baseline.json` equals the payload's `baseline_sha256` (not `eval_runs.baseline_sha256`, which is the baseline the run was graded against). A run that didn't pass may still become the baseline: the signature is the owner's decision |
+| `baseline_update` | the eval run has ended (`eval_runs.ended_at` set), and the daemon's sha256 of `<home>/evals/<run id>/baseline.json` equals the payload's `baseline_sha256` (not `eval_runs.baseline_sha256`, which is the baseline the run was graded against). A run that didn't pass may still become the baseline: the signature is the owner's decision |
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows
 are re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision that fails
@@ -758,7 +789,7 @@ attributes under `evalwright.*` and `gen_ai.*`.
   evalwright.sock                 0600
   keys/user.key                   Linux only, 0600
   cache/                          shared caches, capped at 10 GB
-  evals/<run id>/report.md
+  evals/<run id>/report.md, baseline.json (a proposed new baseline, from --update-baseline)
   evidence/<attempt uid>/         runner-owned, outside the task folder; one per attempt
   reset-exports/                  audit exports written by `evalwright reset`
   selftest/                       self-test reports, canary file, canary hook and MCP server
