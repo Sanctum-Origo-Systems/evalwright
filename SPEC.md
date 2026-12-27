@@ -251,7 +251,8 @@ is plain code, it only reads, and it is the only part that talks to a source hos
 - **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
   during a fetch, leaves files there.
 - **Failures** are `PREFLIGHT_FAILED`. `data.check` is the name the driver gives, such as
-  `diff_empty`, or else the preflight check's. A failed fetch leaves nothing in `work/`.
+  `diff_empty`, or else the preflight check's. A failed fetch may leave files in `work/`: the task
+  has ended, and retention deletes them with the rest.
 
 A driver for a real host also keeps these rules:
 
