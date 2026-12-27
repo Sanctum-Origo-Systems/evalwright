@@ -1,7 +1,8 @@
 """The contract every ``Store`` keeps. A new implementation joins by adding a line to FACTORIES."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
 import pytest
@@ -9,7 +10,9 @@ import pytest
 from evalwright.core.clock import Clock, FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import AuditEvent, TaskState
+from evalwright.store import db
 from evalwright.store.base import FakeStore, Store
+from evalwright.store.repo import SqliteStore
 
 TASK = 7
 OTHER_TASK = 8
@@ -26,13 +29,39 @@ class Subject:
     events: Callable[[], list[AuditEvent]]  # oldest first
 
 
-def _fake(clock: Clock) -> Subject:
+@contextmanager
+def _fake(clock: Clock) -> Iterator[Subject]:
     store = FakeStore(clock)
-    return Subject(store, store.seed, store.state, store.events)
+    yield Subject(store, store.seed, store.state, store.events)
+
+
+@contextmanager
+def _sqlite(clock: Clock) -> Iterator[Subject]:
+    with closing(db.connect(":memory:")) as conn:
+        db.migrate(conn)
+
+        def seed(task_id: int, state: TaskState) -> None:
+            conn.execute(
+                "INSERT INTO tasks (id, owner, class, template, spec_path, spec_sha256, label, "
+                "state, created_at) VALUES (?, 'user', 'research', 'research', 'spec.md', '', "
+                "'private', ?, 0)",
+                (task_id, state),
+            )
+            conn.commit()
+
+        def state(task_id: int) -> TaskState | None:
+            row = conn.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return TaskState(row[0]) if row else None
+
+        def events() -> list[AuditEvent]:
+            return [AuditEvent(*row) for row in conn.execute("SELECT * FROM audit ORDER BY seq")]
+
+        yield Subject(SqliteStore(conn, clock), seed, state, events)
 
 
 FACTORIES = [
     pytest.param(_fake, id="FakeStore"),
+    pytest.param(_sqlite, id="SqliteStore"),
 ]
 
 
@@ -42,8 +71,9 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture(params=FACTORIES)
-def subject(request: pytest.FixtureRequest, clock: FakeClock) -> Subject:
-    return request.param(clock)
+def subject(request: pytest.FixtureRequest, clock: FakeClock) -> Iterator[Subject]:
+    with request.param(clock) as subject:
+        yield subject
 
 
 def _start_preflight(subject: Subject, task_id: int = TASK, meta: dict | None = None) -> None:
