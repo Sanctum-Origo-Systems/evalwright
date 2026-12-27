@@ -257,7 +257,7 @@ A driver for a real host also keeps these rules:
 - It serves only the hosts its config key lists, each compared whole, ignoring case. An empty list
   serves none.
 - `meta.json`, `diff.patch` and `files/` show one head commit. A diff is complete or refused, never
-  cut: over 1,000 files or 5 MB is `diff_too_large`, no change at all is `diff_empty`.
+  cut: over 1,000 files or 5 MiB is `diff_too_large`, no change at all is `diff_empty`.
 - `files/` holds plain files and folders with the bytes git stores. A symlink becomes a regular file
   that holds the link's target, a submodule an empty folder, and a Git LFS file stays a pointer. A
   path that isn't UTF-8, is absolute, has a `..` or `.git` part (in any letter case), or names the
@@ -555,17 +555,16 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
 **Runner, before the call** (after the harness exits and its process group is gone):
 
 1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
-   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`, and on a fixture task
-   `scope.json` ([Fixtures and graders](#fixtures-and-graders)). Open the task folder
-   and then `artifacts/` with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those
-   descriptors (`openat`, `unlinkat`), so a folder the harness replaced with a symlink fails
-   instead of redirecting anything. Copy in the class outputs that exist in `artifacts/` (which
-   the harness can write), each opened with `O_NOFOLLOW` and taken only if it is a regular file
-   directly in `artifacts/`; a symlink or anything else fails the output check
-   `artifact_unsafe` and isn't copied. Then copy the runner's files to `artifacts/` for
-   reading, replacing what's there by unlinking it and creating the file with
-   `O_EXCL | O_NOFOLLOW`, so a planted link can't redirect a write.
-2. Run the graders on that copy; write `grades.json` there and copy it to `artifacts/`.
+   own files there first: `scores.json`, `trajectory.jsonl`, and on a fixture task `scope.json`
+   ([Fixtures and graders](#fixtures-and-graders)). Open the task folder and then `artifacts/`
+   with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those descriptors (`openat`,
+   `unlinkat`), so a folder replaced with a symlink fails. Copy in the class outputs (at most 8)
+   that exist in `artifacts/`, which the harness can write, each opened with `O_NOFOLLOW`. One that
+   isn't a regular file directly there, is over 1 MiB or would bring them over 4 MiB in total fails
+   the output check `artifact_unsafe`, and no part of it is kept. Then copy the runner's files to `artifacts/`
+   for reading: unlink what's there and create the file with `O_EXCL | O_NOFOLLOW`.
+2. Only now is the outcome known: write `run.json` there and copy it the same way. Run the graders
+   on the evidence, then do the same with `grades.json`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
 **`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the token
@@ -1159,8 +1158,9 @@ FR-12. What the runner does with a review, in plain code, after the harness has 
 evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps.
 
 1. `artifacts/review.json` must be valid `review.v1` ([format](#reviewv1-and-expectedjson)) with the
-   task's `source`, at most 1 MB and 200 comments. Otherwise the output check `review_schema` fails,
-   and the harness's files are staged as they are.
+   task's `source` and at most 200 comments. Otherwise the output check `review_schema` fails, and
+   the harness's files are staged like any class output. The file is opened by the rules of
+   [finalize](#finalize), so one over the size limit there is `artifact_unsafe` instead.
 2. A comment stays only if its `file` is a new path in `diff.patch` and its `line` is an added or
    context line of that file's hunks. Any other comment is dropped and counted, which never fails the
    attempt.
