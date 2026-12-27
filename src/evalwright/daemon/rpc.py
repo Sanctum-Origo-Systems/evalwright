@@ -13,6 +13,7 @@ from typing import BinaryIO
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Identity, IdentityKind
+from evalwright.daemon.scopes import SCOPES
 
 # JSON-RPC's own codes. The package's are in ErrorCode.
 PARSE_ERROR = -32700
@@ -28,36 +29,11 @@ _DISCARD_BYTES = 65_536  # how much of an oversized line is read, and dropped, a
 Handler = Callable[[dict[str, object], Identity], object]
 """Takes the request's ``params`` (empty if absent) and the caller; returns the ``result``."""
 
-_USER = frozenset({IdentityKind.USER})
-_WORKER = frozenset({IdentityKind.WORKER})
-_WORKER_BRIDGE = frozenset({IdentityKind.WORKER_BRIDGE})
-_SIGNED_ONLY: frozenset[IdentityKind] = frozenset()
-
-# SPEC.md#identities-and-scopes. It holds every method, built or not, so that a call outside the
-# caller's scope is refused as such even before the method has a handler.
+# Every method in ``SCOPES``, with the identity kinds that may call it. One that needs a
+# signature has none: no kind stands for a signed ``user``.
 METHOD_SCOPES: dict[str, frozenset[IdentityKind]] = {
-    "task.add": _USER,
-    "task.list": _USER,
-    "task.show": _USER,
-    "task.cancel": _USER,
-    "task.pin": _USER,
-    "label.raise": _USER,
-    "gate.list": _USER,
-    "audit.get": _USER,
-    "audit.verify": _USER,
-    "clean.plan": _USER,
-    "clean.run": _USER,
-    "doctor.daemon": _USER,
-    "eval.run": _USER,
-    "eval.report": _USER,
-    "daemon.ping": _USER,
-    # These need a signature, which no identity kind stands for.
-    "gate.decide": _SIGNED_ONLY,
-    "label.lower": _SIGNED_ONLY,
-    "worker.heartbeat": _WORKER,
-    "worker.finish": _WORKER,
-    "worker.report_status": _WORKER_BRIDGE,
-    "note.propose": _WORKER_BRIDGE,
+    method: frozenset(kind for kind in IdentityKind if method in SCOPES[kind])
+    for method in sorted(frozenset().union(*SCOPES.values()))
 }
 
 
