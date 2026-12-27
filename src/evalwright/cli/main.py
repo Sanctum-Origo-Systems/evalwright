@@ -35,7 +35,9 @@ def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="evalwright", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="evalwright", description="A local agent runtime with built-in evals."
+    )
     _global_flags(parser, top=True)
     commands = parser.add_subparsers(dest="command", metavar="<command>")
     commands.required = True
