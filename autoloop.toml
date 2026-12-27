@@ -42,6 +42,10 @@ protected_paths = [
   "tests/fixtures/",
   "scripts/verify.sh",
   "scripts/eval-live.sh",
+  "scripts/sanitize_stream.py",
+  "SPEC.md",
+  "CLAUDE.md",
+  "tests/test_spec.py",
 ]
 
 auto_merge = false
