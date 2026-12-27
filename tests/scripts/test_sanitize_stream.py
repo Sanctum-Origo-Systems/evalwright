@@ -137,9 +137,13 @@ def test_the_user_name_inside_a_longer_word_is_left_alone():
     assert json.loads(out[0])["text"] == "jordanian"
 
 
-def test_an_email_address_fails_the_check():
-    line = json.dumps({"type": "x", "text": "mail sam@example.org"})
+def test_an_email_address_fails_the_check_and_is_rewritten():
+    line = json.dumps({"type": "x", "text": "mail sam@example.org, then Sam@Example.org, kim@x.io"})
     assert list(san.leftovers([line], HOME, USER)) == ["line 1: e-mail address"]
+    out, _ = san.sanitize_lines([line], HOME, USER)
+    text = json.loads(out[0])["text"]
+    assert text == "mail user1@example.com, then user1@example.com, user2@example.com"
+    assert list(san.leftovers(out, HOME, USER)) == []
 
 
 def test_cli_writes_sanitized_output(tmp_path, capsys):
@@ -148,6 +152,9 @@ def test_cli_writes_sanitized_output(tmp_path, capsys):
     out = tmp_path / "clean.jsonl"
     assert san.main([str(recording), str(out), "--home", HOME, "--user", USER]) == 0
     assert list(san.leftovers(out.read_text().splitlines(), HOME, USER)) == []
+    assert capsys.readouterr().out.strip() == (
+        "sanitized 4 lines: 2 IDs replaced, 4 setup entries dropped"
+    )
 
 
 def test_cli_refuses_and_writes_nothing_when_something_is_left(tmp_path, monkeypatch):
@@ -237,3 +244,53 @@ def test_the_slug_form_of_a_home_without_the_user_name_is_replaced():
     out, _ = san.sanitize_lines([raw], "/srv/u1001", USER)
     assert out == ["projects/-home-example-evalwright/s.jsonl"]
     assert list(san.leftovers([raw], "/srv/u1001", USER)) == ["line 1: home path"]
+
+
+def test_a_dotted_user_name_and_its_slug_home_are_replaced():
+    home, user = "/home/jordan.blake", "jordan.blake"
+    raw = [
+        "projects/-home-jordan-blake-evalwright/s.jsonl",
+        "cd /home/jordan.blake/x",
+        "owner jordan.blake",
+        "tag jordan-blake",
+    ]
+    out, _ = san.sanitize_lines(raw, home, user)
+    assert out == [
+        "projects/-home-example-evalwright/s.jsonl",
+        "cd /home/example/x",
+        "owner example",
+        "tag example",
+    ]
+    assert list(san.leftovers(out, home, user)) == []
+
+
+def test_a_part_of_the_user_name_is_flagged_but_not_guessed_at():
+    line = "Author: Jordan B"
+    out, _ = san.sanitize_lines([line], "/home/jordan.blake", "jordan.blake")
+    assert out == [line]
+    assert list(san.leftovers(out, "/home/jordan.blake", "jordan.blake")) == [
+        "line 1: part of the user name"
+    ]
+
+
+def test_a_request_id_in_free_text_is_replaced():
+    lines = [
+        json.dumps({"type": "x", "request_id": "req_011CExample"}),
+        json.dumps({"type": "y", "error": "failed, request ID req_011CExample"}),
+        json.dumps({"type": "z", "error": "another: req_022DOther99"}),
+    ]
+    out, _ = san.sanitize_lines(lines, HOME, USER)
+    fake = json.loads(out[0])["request_id"]
+    assert json.loads(out[1])["error"] == f"failed, request ID {fake}"
+    assert "req_022DOther99" not in out[2]
+    assert list(san.leftovers(lines, HOME, USER))
+    assert list(san.leftovers(out, HOME, USER)) == []
+
+
+@pytest.mark.parametrize("user", ["example", "home", "Example"])
+def test_cli_rejects_a_user_that_is_part_of_the_fakes(tmp_path, user):
+    recording = tmp_path / "raw.jsonl"
+    recording.write_text("{}\n")
+    with pytest.raises(SystemExit) as exc:
+        san.main([str(recording), str(tmp_path / "o"), "--home", "/srv/x1", "--user", user])
+    assert exc.value.code == 2

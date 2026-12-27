@@ -9,6 +9,12 @@ event and its order, and refuses to write output that still holds any of it.
 
     python3 scripts/sanitize_stream.py RECORDING OUT --home /home/someone --user someone
 
+E-mail addresses are rewritten to `user1@example.com`, `user2@example.com`, and so on. The
+check is stricter than the rewriting: it also flags any part (3 characters or more) of a user
+name like `jordan.blake`, such as a first name on its own, which the script doesn't guess at.
+Edit those by hand in the raw recording and run it again. A short user name that is also a
+common word (`dev`) gets rewritten wherever it stands alone, so read the output.
+
 Exit 0 when the output was written and passed the check, 1 when the check failed (nothing is
 written), 2 on a usage error. Standard library only.
 """
@@ -55,24 +61,42 @@ SETUP_LISTS = ("slash_commands", "agents", "skills", "plugins")
 ID_KEYS = frozenset({"session_id", "uuid", "parent_uuid", "request_id"})
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _FAKE_UUID = re.compile(r"\b00000000-0000-4000-8000-[0-9]{12}\b")
-_MESSAGE_ID = re.compile(r"\bmsg_[0-9A-Za-z]{8,}\b")
-_FAKE_MESSAGE_ID = re.compile(r"\bmsg_example[0-9]{6}\b")
+# Provider message and request IDs, in any field or in free text.
+_MESSAGE_ID = re.compile(r"\b(?:msg|req)_[0-9A-Za-z]{8,}\b")
+_FAKE_MESSAGE_ID = re.compile(r"\b(?:msg|req)_example[0-9]{6}\b")
+_FAKE_EMAIL = re.compile(r"\buser[0-9]+@example\.com\b")
 # A domain must end in a letters-only top-level label, so `pkg@1.2.3` pins don't count.
 _EMAIL = re.compile(r"\b[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
 
 
+def _slug(text: str) -> str:
+    """The form harnesses use for folder names: every character but a letter or digit is '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", text)
+
+
+def _word(*forms: str) -> re.Pattern[str]:
+    """Any of forms as a whole word, any case: next to '-' or '.' counts, inside a word doesn't."""
+    alternatives = "|".join(re.escape(f) for f in sorted(set(forms), key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])", re.I)
+
+
 def _user_pattern(user: str) -> re.Pattern[str]:
-    """The user name as a whole word, any case: `-home-jordan-x` and `Jordan` match,
-    `jordanian` doesn't."""
-    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(user)}(?![A-Za-z0-9])", re.I)
+    """The user name, and its slug form (`jordan-blake` for `jordan.blake`)."""
+    return _word(user, _slug(user))
+
+
+def _user_parts_pattern(user: str) -> re.Pattern[str] | None:
+    """Each part of a user name with separators (`jordan`, `blake`), for the check only."""
+    parts = [part for part in re.split(r"[^A-Za-z0-9]", user) if len(part) >= 3]
+    return _word(*parts) if len(parts) > 1 else None
 
 
 def _home_pattern(home: str) -> re.Pattern[str]:
     """The home folder as a path (`/home/jordan`, `/home/jordan/x`, not `/home/jordanb`), or
-    in the slug form some harnesses use for project folders (`-home-jordan`)."""
+    in its slug form (`-home-jordan-blake` for `/home/jordan.blake`)."""
     home = home.rstrip("/")
-    forms = [re.escape(home), re.escape(home.replace("/", "-"))]
-    return re.compile(rf"(?:{'|'.join(forms)})(?![A-Za-z0-9_.])")
+    forms = sorted({re.escape(home), re.escape(_slug(home))}, key=len, reverse=True)
+    return re.compile(rf"(?:{'|'.join(forms)})(?![A-Za-z0-9_])")
 
 
 def _tool_name(tool: object) -> str:
@@ -94,9 +118,24 @@ class Sanitizer:
     user: str
     ids: dict[str, str] = field(default_factory=dict)
     message_ids: dict[str, str] = field(default_factory=dict)
+    emails: dict[str, str] = field(default_factory=dict)
+    raw_ids: dict[str, str] = field(default_factory=dict)  # ID-key values, found in a first pass
     dropped: int = 0
 
+    def collect_ids(self, value: object, key: str | None = None) -> None:
+        """First pass: note every ID-key value, so the same ID in free text is replaced too."""
+        if isinstance(value, str) and key in ID_KEYS and len(value) >= 8:
+            self.raw_ids.setdefault(value, self.fake_id(value.lower()))
+        elif isinstance(value, list):
+            for item in value:
+                self.collect_ids(item)
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                self.collect_ids(v, k)
+
     def fake_id(self, value: str) -> str:
+        if _FAKE_UUID.fullmatch(value):
+            return value  # already replaced
         if value not in self.ids:
             self.ids[value] = f"00000000-0000-4000-8000-{len(self.ids) + 1:012d}"
         return self.ids[value]
@@ -104,10 +143,22 @@ class Sanitizer:
     def fake_message_id(self, match: re.Match[str]) -> str:
         value = match.group(0)
         if value not in self.message_ids:
-            self.message_ids[value] = f"msg_example{len(self.message_ids) + 1:06d}"
+            prefix = value.split("_", 1)[0]
+            self.message_ids[value] = f"{prefix}_example{len(self.message_ids) + 1:06d}"
         return self.message_ids[value]
 
+    def fake_email(self, match: re.Match[str]) -> str:
+        value = match.group(0).lower()
+        if _FAKE_EMAIL.fullmatch(value):
+            return value
+        if value not in self.emails:
+            self.emails[value] = f"user{len(self.emails) + 1}@example.com"
+        return self.emails[value]
+
     def text(self, value: str) -> str:
+        for raw in sorted(self.raw_ids, key=len, reverse=True):
+            value = value.replace(raw, self.raw_ids[raw])
+        value = _EMAIL.sub(self.fake_email, value)
         value = _home_pattern(self.home).sub(
             lambda m: FAKE_HOME if m.group(0).startswith("/") else FAKE_HOME.replace("/", "-"),
             value,
@@ -152,6 +203,11 @@ class Sanitizer:
 def sanitize_lines(lines: list[str], home: str, user: str) -> tuple[list[str], Sanitizer]:
     """Sanitize each line. A line that isn't JSON is kept, as text, with the same rewriting."""
     sanitizer = Sanitizer(home=home, user=user)
+    for line in lines:
+        try:
+            sanitizer.collect_ids(json.loads(line))
+        except json.JSONDecodeError:
+            pass
     out = []
     for line in lines:
         stripped = line.rstrip("\n")
@@ -170,17 +226,20 @@ def sanitize_lines(lines: list[str], home: str, user: str) -> tuple[list[str], S
 def leftovers(lines: list[str], home: str, user: str) -> Iterator[str]:
     """What still identifies the machine, one line per finding, or nothing."""
     user_word = _user_pattern(user)
+    user_part = _user_parts_pattern(user)
     home_path = _home_pattern(home)
     for n, line in enumerate(lines, 1):
         if home_path.search(line):
             yield f"line {n}: home path"
         if user_word.search(line):
             yield f"line {n}: user name"
+        elif user_part and user_part.search(line):
+            yield f"line {n}: part of the user name"
         if any(not _FAKE_UUID.fullmatch(m.group(0)) for m in _UUID.finditer(line)):
             yield f"line {n}: session or message UUID"
         if any(not _FAKE_MESSAGE_ID.fullmatch(m.group(0)) for m in _MESSAGE_ID.finditer(line)):
             yield f"line {n}: message ID"
-        if _EMAIL.search(line):
+        if any(not _FAKE_EMAIL.fullmatch(m.group(0).lower()) for m in _EMAIL.finditer(line)):
             yield f"line {n}: e-mail address"
         try:
             event = json.loads(line) if line else None
@@ -206,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if len(args.user) < 3 or args.home.rstrip("/") in ("", "/"):
         parser.error("--home must be a folder and --user at least 3 characters")
+    if args.user.lower() in re.split(r"[^a-z0-9]", FAKE_HOME + "/" + FAKE_USER):
+        parser.error(f"--user {args.user!r} is part of the fake home or user it would write")
     lines = args.recording.read_text(encoding="utf-8").splitlines()
     out, sanitizer = sanitize_lines(lines, args.home, args.user)
     found = list(leftovers(out, args.home, args.user))
