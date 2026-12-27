@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 from evalwright import API_VERSION
@@ -12,6 +13,12 @@ from evalwright.config.schema import ConfigError
 from evalwright.core.errors import ErrorCode, EvalwrightError
 
 DEFAULT_HOME = "~/evalwright"
+
+MAX_ANSWER_BYTES = 16 * 1_048_576
+"""The longest answer line, counting its newline."""
+
+_PIECE_BYTES = 65_536  # how much of an answer is read at a time
+_RETRY_SECONDS = 0.05  # the wait before connecting again to a daemon whose backlog is full
 
 
 class ClientError(Exception):
@@ -49,10 +56,14 @@ def call(
     *,
     config: Config | None = None,
     home: Path | None = None,
+    timeout: float | None = None,
 ) -> dict[str, object]:
     """Call a method of the daemon and return its ``result``.
 
     The daemon is the one of ``config``, or else of ``home``, or else of ``~/evalwright``.
+
+    ``timeout`` is how many seconds connecting, sending and reading the whole answer may take
+    together. Without it, there is no limit.
 
     Raises ``EvalwrightError`` if the daemon answers with one of the package's error codes,
     ``DaemonNotRunningError`` if there is no daemon, ``ConfigError`` if the config is wrong or
@@ -64,7 +75,7 @@ def call(
         _check_socket_path(config)
     # The daemon's name for the version member is "rpc" (see daemon/rpc.py), not "jsonrpc".
     request = {"rpc": "2.0", "api": API_VERSION, "id": 1, "method": method, "params": params}
-    return _result(_exchange(config.socket_path(), json.dumps(request).encode() + b"\n"))
+    return _result(_exchange(config.socket_path(), json.dumps(request).encode() + b"\n", timeout))
 
 
 def _check_socket_path(config: Config) -> None:
@@ -73,11 +84,14 @@ def _check_socket_path(config: Config) -> None:
         raise ConfigError(f"config: {check.hint}")
 
 
-def _exchange(path: Path, request: bytes) -> bytes:
+def _exchange(path: Path, request: bytes, timeout: float | None) -> bytes:
     """Send one line to the socket at ``path`` and return the line that comes back."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         try:
-            sock.connect(str(path))
+            _connect(sock, path, deadline)
+        except TimeoutError as error:
+            raise _out_of_time() from error
         except (FileNotFoundError, ConnectionRefusedError) as error:
             raise DaemonNotRunningError(
                 f"no daemon is running on {path}: "
@@ -88,9 +102,11 @@ def _exchange(path: Path, request: bytes) -> bytes:
                 f"cannot connect to {path}: {error.strerror}: check that socket and its permissions"
             ) from error
         try:
+            sock.settimeout(_remaining(deadline))
             sock.sendall(request)
-            with sock.makefile("rb") as stream:
-                line = stream.readline()
+            line = _read_answer(sock, deadline)
+        except TimeoutError as error:
+            raise _out_of_time() from error
         except OSError as error:
             raise ClientError(
                 f"lost the connection to the daemon: {error.strerror}: "
@@ -104,11 +120,60 @@ def _exchange(path: Path, request: bytes) -> bytes:
     return line
 
 
+def _connect(sock: socket.socket, path: Path, deadline: float | None) -> None:
+    while True:
+        sock.settimeout(_remaining(deadline))
+        try:
+            sock.connect(str(path))
+            return
+        except BlockingIOError:
+            # With a time limit, Linux doesn't wait for room in a full backlog.
+            if deadline is None:
+                raise
+        time.sleep(min(_RETRY_SECONDS, _remaining(deadline)))
+
+
+def _read_answer(sock: socket.socket, deadline: float | None) -> bytes:
+    """The first line that comes back, or what there is of it when the daemon closes."""
+    line = bytearray()
+    while len(line) < MAX_ANSWER_BYTES:
+        sock.settimeout(_remaining(deadline))  # each time: it limits one recv(), not all of them
+        piece = sock.recv(min(_PIECE_BYTES, MAX_ANSWER_BYTES - len(line)))
+        end = piece.find(b"\n") + 1
+        line += piece[:end] if end else piece
+        if end or not piece:
+            return bytes(line)
+    raise _not_a_response()
+
+
+def _remaining(deadline: float | None) -> float | None:
+    """The seconds until ``deadline``, more than 0. Raises ``TimeoutError`` if it has passed."""
+    if deadline is None:
+        return None
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+def _out_of_time() -> ClientError:
+    return ClientError(
+        "the daemon did not answer in time: check the daemon's output, then try again"
+    )
+
+
+def _not_a_response() -> ClientError:
+    return ClientError(
+        "the daemon's answer is not a JSON-RPC response: "
+        "it may be another version of evalwright, so restart it"
+    )
+
+
 def _result(line: bytes) -> dict[str, object]:
     """The ``result`` in a response line. Raises the error that the line holds instead."""
     try:
         response = json.loads(line)
-    except ValueError:
+    except Exception:  # whatever went wrong: one nested too deeply is a RecursionError
         response = None
     api = response.get("api") if isinstance(response, dict) else None
     if type(api) is not int or api != API_VERSION:  # in Python True == 1 and 1.0 == 1
@@ -118,10 +183,7 @@ def _result(line: bytes) -> dict[str, object]:
             raise _error(code, message, rest.get("data"))
         case {"result": dict(result)}:
             return result
-    raise ClientError(
-        "the daemon's answer is not a JSON-RPC response: "
-        "it may be another version of evalwright, so restart it"
-    )
+    raise _not_a_response()
 
 
 def _error(code: int, message: str, data: object) -> Exception:

@@ -8,12 +8,14 @@ import base64
 import hashlib
 import hmac
 import secrets
+import sqlite3
 from collections.abc import Callable
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Identity, IdentityKind
 from evalwright.store.base import Store
+from evalwright.store.repo import add_worker_identity_rows
 
 TOKEN_BYTES = 32
 
@@ -45,20 +47,42 @@ def issue_tokens(
     """Make an attempt's ``(runner_token, bridge_token)`` and store their hashes.
 
     This is the only time the tokens can be read. ``rng(n)`` returns ``n`` random bytes; it is
-    called for the runner token first.
+    called for the runner token first. The rows are a transaction of their own: inside an open
+    one, use ``issue_tokens_in``.
     """
-    runner_token, bridge_token = _new_token(rng), _new_token(rng)
+    tokens, token_hashes = _new_pair(rng)
     store.add_worker_identities(
         owner=_OWNER,
         task_id=task_id,
         attempt_id=attempt_id,
-        token_hashes={
-            IdentityKind.WORKER: _hash(runner_token),
-            IdentityKind.WORKER_BRIDGE: _hash(bridge_token),
-        },
+        token_hashes=token_hashes,
         at=clock.now(),
     )
-    return runner_token, bridge_token
+    return tokens
+
+
+def issue_tokens_in(
+    conn: sqlite3.Connection,
+    task_id: int,
+    attempt_id: int,
+    *,
+    at: int,
+    rng: Callable[[int], bytes] = secrets.token_bytes,
+) -> tuple[str, str]:
+    """``issue_tokens`` as part of the caller's transaction on ``conn``, created ``at``.
+
+    Committing is up to the caller. Raises ``RuntimeError`` if no transaction is open.
+    """
+    tokens, token_hashes = _new_pair(rng)
+    add_worker_identity_rows(
+        conn,
+        owner=_OWNER,
+        task_id=task_id,
+        attempt_id=attempt_id,
+        token_hashes=token_hashes,
+        at=at,
+    )
+    return tokens
 
 
 def resolve(store: Store, token: object) -> Identity:
@@ -85,6 +109,18 @@ def resolve(store: Store, token: object) -> Identity:
 def revoke_attempt(store: Store, attempt_id: int, clock: Clock) -> None:
     """Revoke both tokens of an attempt. One that is already revoked keeps its first time."""
     store.revoke_identities(attempt_id, at=clock.now())
+
+
+def _new_pair(
+    rng: Callable[[int], bytes],
+) -> tuple[tuple[str, str], dict[IdentityKind, str]]:
+    """A new ``(runner_token, bridge_token)``, and the hash to store for each."""
+    runner_token, bridge_token = _new_token(rng), _new_token(rng)
+    token_hashes = {
+        IdentityKind.WORKER: _hash(runner_token),
+        IdentityKind.WORKER_BRIDGE: _hash(bridge_token),
+    }
+    return (runner_token, bridge_token), token_hashes
 
 
 def _new_token(rng: Callable[[int], bytes]) -> str:

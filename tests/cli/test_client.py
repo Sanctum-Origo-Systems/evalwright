@@ -5,6 +5,7 @@ import socket
 import threading
 
 import pytest
+from fake_daemon import MIB, dripping, endless, fake_daemon, full_daemon, saying, silent
 
 from evalwright.cli import main as main_module
 from evalwright.cli.client import ClientError, DaemonNotRunningError, call
@@ -203,6 +204,81 @@ def test_an_answer_in_another_api_version_is_refused(short_tmp, serve, api, body
     serve(json.dumps({"rpc": "2.0", "id": 1} | api | body).encode() + b"\n")
     with pytest.raises(ClientError, match="is not a JSON-RPC response"):
         call("daemon.ping", {}, home=short_tmp)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"[" * 200_000 + b"\n", b'{"rpc": "2.0", "api": 1, "id": 1, "result": ' + b"[" * 200_000],
+    ids=["array", "in-a-response"],
+)
+def test_an_answer_nested_too_deeply_is_refused(short_tmp, serve, answer):
+    serve(answer)
+    with pytest.raises(ClientError, match="is not a JSON-RPC response"):
+        call("daemon.ping", {}, home=short_tmp)
+
+
+def test_an_answer_of_16_mib_is_read_and_a_longer_one_refused(short_tmp):
+    path = short_tmp / "evalwright.sock"
+    line = _response(result={"ok": True})
+    longest = line[:-1].ljust(16 * MIB - 1) + b"\n"
+    with fake_daemon(path, saying(longest)):
+        assert call("daemon.ping", {}, home=short_tmp) == {"ok": True}
+    path.unlink()
+    with fake_daemon(path, saying(b" " + longest)):
+        with pytest.raises(ClientError, match="is not a JSON-RPC response"):
+            call("daemon.ping", {}, home=short_tmp)
+
+
+def test_the_rest_of_a_too_long_answer_is_not_read(short_tmp):
+    with fake_daemon(short_tmp / "evalwright.sock", endless) as daemon:
+        with pytest.raises(ClientError, match="is not a JSON-RPC response"):
+            call("daemon.ping", {}, home=short_tmp)
+    assert daemon.sent < 32 * MIB  # more than was read: some of it is in the socket's buffer
+
+
+@pytest.mark.parametrize("answer", [silent, dripping])
+def test_a_daemon_that_does_not_answer_in_time_is_an_error(short_tmp, answer):
+    with fake_daemon(short_tmp / "evalwright.sock", answer):
+        with pytest.raises(ClientError, match="in time") as caught:
+            call("daemon.ping", {}, home=short_tmp, timeout=0.2)
+    assert len(str(caught.value).splitlines()) == 1
+
+
+def test_a_request_that_is_not_read_in_time_is_an_error(short_tmp):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(short_tmp / "evalwright.sock"))
+        listener.listen()
+        with pytest.raises(ClientError, match="in time"):
+            call("daemon.ping", {"text": "x" * 8 * MIB}, home=short_tmp, timeout=0.2)
+
+
+def test_a_full_backlog_is_an_error(short_tmp):
+    with full_daemon(short_tmp / "evalwright.sock"):
+        with pytest.raises(ClientError) as caught:
+            call("daemon.ping", {}, home=short_tmp, timeout=0.2)
+    assert len(str(caught.value).splitlines()) == 1
+
+
+@pytest.mark.parametrize("full_for", [2, None], ids=["for-a-while", "for-ever"])
+def test_with_a_time_limit_it_waits_for_room_in_the_backlog(
+    short_tmp, serve, monkeypatch, full_for
+):
+    connect, attempts = socket.socket.connect, []
+
+    def full_at_first(self, address):  # as on Linux
+        attempts.append(address)
+        if full_for is None or len(attempts) <= full_for:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", full_at_first)
+    if full_for is None:
+        with pytest.raises(ClientError, match="in time"):
+            call("daemon.ping", {}, home=short_tmp, timeout=0.2)
+    else:
+        serve(_response(result={"ok": True}))
+        assert call("daemon.ping", {}, home=short_tmp, timeout=WAIT_SECONDS) == {"ok": True}
+        assert len(attempts) == full_for + 1
 
 
 def test_a_connect_that_fails_otherwise_is_exit_1(run_main, monkeypatch, capsys):
