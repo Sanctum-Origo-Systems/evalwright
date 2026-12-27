@@ -1,7 +1,8 @@
 """The folders of one attempt: the task folder it runs in, and its evidence folder.
 
-Before the harness starts, ``remove_run_files``, ``prepare_harness_folders`` and
-``write_run_file`` make the task folder ready. ``snapshot_scope`` records what is in it.
+Preflight calls ``empty_work_folder`` before it fetches the source. Before the harness starts,
+``remove_run_files``, ``prepare_harness_folders`` and ``write_run_file`` make the task folder
+ready. ``snapshot_scope`` records what is in it.
 
 After it has exited come the runner's steps 1 and 3 of SPEC.md#finalize. ``stage_evidence`` and
 ``seal_evidence`` are separate calls, so the graders (step 2) can run between them.
@@ -68,6 +69,20 @@ def write_run_file(task_dir: Path, name: str, data: bytes) -> None:
     """Write a file in ``run/`` that only the owner can read, replacing what is there."""
     with _open_run(task_dir) as run:
         _replace(run, name, data)
+
+
+def empty_work_folder(task_dir: Path) -> None:
+    """Remove everything in ``work/``, a symlink as itself, or make ``work/`` if it's missing.
+
+    Raises ``OSError`` if that can't be done, or if the task folder or ``work/`` is not a real
+    folder, and ``RecursionError`` if ``work/`` is nested too deeply.
+    """
+    with _open_folder(task_dir) as task:
+        with suppress(FileExistsError):
+            os.mkdir("work", 0o700, dir_fd=task)
+        if not stat.S_ISDIR(_mode(task, "work")):
+            raise NotADirectoryError(errno.ENOTDIR, "not a real folder", "work")
+        _empty_folder(task, "work")
 
 
 def prepare_harness_folders(task_dir: Path) -> None:

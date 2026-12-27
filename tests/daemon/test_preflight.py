@@ -1,12 +1,31 @@
-"""The preflight pipeline (SPEC.md#task-lifecycle), run with fake checks only."""
+"""The preflight pipeline (SPEC.md#task-lifecycle), and its checks of the fetched source."""
 
+import json
+import os
+import random
+from contextlib import closing
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
 
+from evalwright.config.load import load
+from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import Check, Task, TaskLabel, TaskState
-from evalwright.daemon.preflight import Preflight
+from evalwright.core.types import Check, FetchResult, Task, TaskLabel, TaskState
+from evalwright.daemon import preflight
+from evalwright.daemon.leases import FakeSpawner
+from evalwright.daemon.preflight import Preflight, fetch_source, no_git_in_work
+from evalwright.daemon.scheduler import Scheduler
+from evalwright.drivers.fixture import FixtureDriver
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore
+
+FIXTURE = Path(__file__).resolve().parents[2] / "evals/fixtures/mr-none-check"
+URL = "fixture://mr-none-check"
+OTHER_URL = "https://github.com/o/r/pull/1"
+MARKER = "marker-7f3a"
 
 TASK = Task(
     id=1,
@@ -99,3 +118,292 @@ def test_a_check_that_raises_is_not_a_pass(calls):
     with pytest.raises(OSError, match="could not run"):
         Preflight([broken, calls.check("later")]).run(TASK, PATH)
     assert calls.names == []
+
+
+# The checks of the fetched source
+
+
+class Driver:
+    """Handles every URL. ``fetch`` records the URL, writes one file and then calls ``then``."""
+
+    def __init__(self, then=lambda work: None):
+        self.fetched = []
+        self._then = then
+
+    def handles(self, url):
+        return True
+
+    def fetch(self, url, dest):
+        self.fetched.append(url)
+        (dest / "files").mkdir()
+        (dest / "files/app.py").write_text("x = 1\n")
+        self._then(dest)
+        return FetchResult(dest / "meta.json", dest / "diff.patch", dest / "files")
+
+
+def _raiser(error):
+    def then(work):
+        raise error
+
+    return then
+
+
+@pytest.fixture
+def task_dir(tmp_path):
+    folder = tmp_path / "tasks/1"
+    folder.mkdir(parents=True)
+    return folder
+
+
+@pytest.fixture
+def outside(tmp_path):
+    """A folder outside the task, that holds a repository."""
+    (tmp_path / "outside/.git").mkdir(parents=True)
+    (tmp_path / "outside/.git/config").write_text("outside\n")
+    return tmp_path / "outside"
+
+
+def _tree(folder):
+    """Every entry under ``folder``: a file's content, a symlink's target, None for a folder."""
+    tree = {}
+    for path in folder.rglob("*"):
+        name = path.relative_to(folder).as_posix()
+        if path.is_symlink():
+            tree[name] = os.readlink(path)
+        else:
+            tree[name] = None if path.is_dir() else path.read_bytes()
+    return tree
+
+
+def _checks(*drivers):
+    """Both checks, with these drivers, or with the registered ones if there are none."""
+    fetch = partial(fetch_source, drivers=drivers) if drivers else fetch_source
+    return Preflight([fetch, no_git_in_work])
+
+
+def _fetch(task_dir, *drivers, url=URL):
+    return fetch_source(replace(TASK, source=url), task_dir, drivers=drivers)
+
+
+def _tick(home, checks, url=URL):
+    """Dispatch a task for ``url`` and tick again an hour later. Returns the task and its audit.
+
+    If it failed, it was for good: it has no attempt or lease, and was not requeued.
+    """
+    clock = FakeClock(1_800_000_000)
+    spawner = FakeSpawner(clock)
+    with closing(db.connect(home / "evalwright.db")) as conn:
+        db.migrate(conn)
+        store = SqliteStore(conn, clock)
+        task_id = store.insert_task(
+            owner="user",
+            class_="mr_review",
+            template="mr",
+            spec_path="spec.md",
+            spec_sha256="a" * 64,
+            label=TaskLabel.PUBLIC,
+            source=url,
+        )
+        assert task_id == 1  # so its folder is task_dir
+        scheduler = Scheduler(
+            conn,
+            clock,
+            load(home),
+            checks,
+            spawner,
+            endpoint="fake",
+            harness="fake",
+            harness_version="1",
+            rng=random.Random(0).randbytes,
+        )
+        scheduler.tick()
+        clock.advance(3600)
+        scheduler.tick()
+        task = store.get_task(task_id)
+        if task.state is TaskState.FAILED:
+            for table in ("attempts", "leases", "identities"):
+                assert conn.execute(f"SELECT * FROM {table}").fetchall() == []
+            assert spawner.spawns == []
+        audit = conn.execute("SELECT action, meta FROM audit ORDER BY seq").fetchall()
+        return task, [(action, json.loads(meta)) for action, meta in audit]
+
+
+def _assert_fails(home, task_dir, checks, name, url=URL):
+    """The pipeline raises ``PREFLIGHT_FAILED`` for ``name``, and the scheduler fails the task."""
+    with pytest.raises(EvalwrightError) as caught:
+        checks.run(replace(TASK, source=url), task_dir)
+    assert caught.value.code is ErrorCode.PREFLIGHT_FAILED
+    assert caught.value.data["check"] == name
+    hint = caught.value.data["hint"]
+    assert hint and MARKER not in hint and str(home) not in hint
+
+    task, audit = _tick(home, checks, url)
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "PREFLIGHT_FAILED", name)
+    assert audit == [
+        ("preflight_started", {}),
+        ("preflight_failed", {"check": name, "code": "PREFLIGHT_FAILED"}),
+    ]
+
+
+def test_a_fixture_is_fetched_into_the_work_folder(tmp_path, task_dir):
+    task, _ = _tick(tmp_path, _checks())
+    assert task.state is TaskState.RUNNING
+    work = task_dir / "work"
+    assert {path.name for path in work.iterdir()} == {"meta.json", "diff.patch", "files"}
+    assert (work / "meta.json").read_bytes() == (FIXTURE / "pr.json").read_bytes()
+    assert (work / "diff.patch").read_bytes() == (FIXTURE / "diff.patch").read_bytes()
+    assert _tree(work / "files") == _tree(FIXTURE / "files") != {}
+
+
+@pytest.mark.parametrize(
+    ("error", "name"),
+    [
+        (EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER), "fetch_source"),
+        (OSError(MARKER), "fetch_source"),
+        (
+            EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, {"hint": MARKER}),
+            "fetch_source",
+        ),
+        (
+            EvalwrightError(
+                ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": "fixture_manifest", "hint": MARKER}
+            ),
+            "fixture_manifest",
+        ),
+    ],
+    ids=["no-data", "os-error", "no-check", "names-its-check"],
+)
+def test_a_failed_fetch_fails_the_task(tmp_path, task_dir, error, name):
+    _assert_fails(tmp_path, task_dir, _checks(Driver(_raiser(error))), name)
+
+
+def test_a_bug_in_a_driver_is_raised(task_dir):
+    with pytest.raises(ValueError, match=MARKER):
+        _fetch(task_dir, Driver(_raiser(ValueError(MARKER))))
+
+
+def test_a_retry_starts_from_a_clean_work_folder(task_dir, outside):
+    for name in ("artifacts", "run"):
+        (task_dir / name).mkdir()
+        (task_dir / name / "kept.txt").write_text("kept\n")
+    task, checks, work = replace(TASK, source=URL), _checks(), task_dir / "work"
+    checks.run(task, task_dir)
+    first = _tree(task_dir)
+
+    (work / "extra.txt").write_text("extra\n")
+    (work / "tmp/sub").mkdir(parents=True)
+    (work / "tmp/sub/extra.txt").write_text("extra\n")
+    (work / "files/linked").symlink_to(outside)
+    (work / "files/src/greet.py").write_text("changed\n")
+    before = _tree(outside)
+    checks.run(task, task_dir)
+
+    assert _tree(task_dir) == first
+    assert _tree(outside) == before
+
+
+def test_a_linked_work_folder_is_not_fetched_into(tmp_path, task_dir, outside):
+    (task_dir / "work").symlink_to(outside)
+    before = _tree(outside)
+    driver = Driver()
+    _assert_fails(tmp_path, task_dir, _checks(driver), "fetch_source")
+    assert driver.fetched == []
+    assert _tree(outside) == before
+
+
+@pytest.mark.parametrize("error", [OSError(MARKER), RecursionError(MARKER)], ids=["os", "deep"])
+def test_nothing_is_fetched_if_the_work_folder_cannot_be_emptied(task_dir, monkeypatch, error):
+    monkeypatch.setattr(preflight, "empty_work_folder", _raiser(error))
+    driver = Driver()
+    check = _fetch(task_dir, driver)
+    assert (check.ok, check.name) == (False, "fetch_source")
+    assert MARKER not in check.hint
+    assert driver.fetched == []
+
+
+def test_the_fixture_driver_is_not_selected_for_another_url(tmp_path, task_dir, monkeypatch):
+    fetched = []
+    monkeypatch.setattr(FixtureDriver, "fetch", lambda self, url, dest: fetched.append(url))
+    _assert_fails(tmp_path, task_dir, _checks(), "fetch_source", OTHER_URL)
+    assert fetched == []
+
+
+def test_a_task_without_a_source_fails(task_dir):
+    driver = Driver()
+    check = _fetch(task_dir, driver, url=None)
+    assert (check.ok, check.name) == (False, "fetch_source")
+    assert driver.fetched == []
+
+
+def test_the_first_driver_that_handles_the_url_is_used(task_dir):
+    fixtures, first, second = FixtureDriver(FIXTURE.parent), Driver(), Driver()
+    assert _fetch(task_dir, fixtures, first, second, url=OTHER_URL).ok is True
+    assert (first.fetched, second.fetched) == ([OTHER_URL], [])
+
+
+def _git_folder(work):
+    (work / "files/sub/.git").mkdir(parents=True)
+
+
+def _git_file(work):
+    (work / "files/sub").mkdir()
+    (work / "files/sub/.git").write_text("gitdir: elsewhere\n")
+
+
+def _git_link(work):
+    (work / ".git").symlink_to("files")
+
+
+def _dangling_git_link(work):
+    (work / ".git").symlink_to("nowhere")
+
+
+def _upper_case_git_folder(work):
+    (work / ".GIT").mkdir()
+
+
+@pytest.mark.parametrize(
+    "plant", [_git_folder, _git_file, _git_link, _dangling_git_link, _upper_case_git_folder]
+)
+def test_a_git_entry_in_the_source_fails_the_task(tmp_path, task_dir, plant):
+    _assert_fails(tmp_path, task_dir, _checks(Driver(plant)), "no_git_in_work")
+
+
+def test_the_walk_for_git_follows_no_symlink(task_dir, outside):
+    driver = Driver(lambda work: (work / "linked").symlink_to(outside))
+    assert _fetch(task_dir, driver).ok is True
+    assert (task_dir / "work/linked/.git").is_dir()  # so following it would find one
+    assert no_git_in_work(TASK, task_dir) == Check(True, "no_git_in_work", "")
+
+
+def _make_no_work(work, target):
+    pass
+
+
+def _make_linked_work(work, target):
+    target.mkdir()
+    work.symlink_to(target)
+
+
+@pytest.mark.parametrize("make", [_make_no_work, _make_linked_work])
+def test_a_work_folder_that_cannot_be_walked_fails_the_git_check(tmp_path, task_dir, make):
+    make(task_dir / "work", tmp_path / "elsewhere")
+    check = no_git_in_work(TASK, task_dir)
+    assert (check.ok, check.name) == (False, "no_git_in_work")
+    assert str(tmp_path) not in check.hint
+
+
+def test_a_folder_that_cannot_be_read_fails_the_git_check(task_dir, monkeypatch):
+    locked = task_dir / "work/locked"
+    locked.mkdir(parents=True)
+    scandir = os.scandir
+
+    def refuse(path):
+        if Path(path) == locked:
+            raise PermissionError(MARKER)
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    check = no_git_in_work(TASK, task_dir)
+    assert (check.ok, check.name) == (False, "no_git_in_work")
+    assert MARKER not in check.hint
