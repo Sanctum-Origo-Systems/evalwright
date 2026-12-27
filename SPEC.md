@@ -140,7 +140,7 @@ Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR
 (FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
 `doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
-internal `mcp worker` (FR-6) and `hook <event>` (FR-8), and in Phase 4 `service install|remove`
+internal `mcp worker` (FR-6), `hook <event>` and `launch` (FR-8), and in Phase 4 `service install|remove`
 (FR-2).
 
 ## Error codes
@@ -239,6 +239,7 @@ they never open a user gate.
 |---|---|---|---|
 | (new) | `queued` | `task.add` | user |
 | `queued` | `preflight` | scheduler pick | core |
+| `preflight` | `queued` | daemon start finds it with no attempt (the daemon died mid-preflight); audited `requeued`, not an attempt | core |
 | `preflight` | `running` | checks pass; attempt and lease created | core |
 | `preflight` | `failed` | a check fails; no retry | core |
 | `running` | `waiting_gate` | `worker.finish` with a gate request, output checks pass | core |
@@ -295,11 +296,15 @@ they never open a user gate.
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
   spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
 - **Who holds a lease.** The lease records the runner (`holder_pid` with `holder_started_at`, the
-  process's start time) and the harness process group (`harness_pgid`). The runner spawns the
-  harness in a new session and sends its pgid in a `worker.heartbeat` at once, before it waits
-  on the harness for anything. The runner is "alive" only if a
-  process with that PID exists and has that start time, so a reused PID never counts. The
-  harness group is "gone" when `os.killpg(pgid, 0)` fails with `ESRCH`.
+  process's start time) and the harness process group (`harness_pgid`). The runner starts the
+  harness through the internal launcher `evalwright launch <pgid file> -- <harness argv>`,
+  which calls `os.setsid()`, writes its own PID (the new group's ID) to
+  `work/.evalwright/harness.pgid` with fsync, and only then execs the harness. The runner sends
+  that pgid in a `worker.heartbeat` at once. So a harness never runs without its pgid on disk:
+  the daemon reads `harness_pgid` from the lease, or from the file when the lease has none, and
+  no file means the harness never started, so its group counts as gone. The runner is "alive"
+  only if a process with that PID exists and has that start time, so a reused PID never counts.
+  The harness group is "gone" when `os.killpg(pgid, 0)` fails with `ESRCH`.
 - **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired,
   in one transaction (check and update), so a second daemon start can't end it twice. It
   revokes the token, sets the terminal reason (`lease_lost` if the runner is alive,
@@ -307,12 +312,10 @@ they never open a user gate.
   to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`.
   The timing comes from that column, so a daemon restart mid-way picks up where it was. The
   lease row **stays** until the runner is not alive and the harness group is gone; only then is
-  it deleted and the retry rule applied, on a later tick. A lease whose `harness_pgid` is still
-  NULL when its runner is gone can't prove the harness stopped: it goes straight to the stuck
-  case below. If anything still exists 90 s after `stop_started_at`, the task ends `failed` with
-  `fail_code`
-  `LEASE_LOST`, no retry, the lease row is deleted (so its `source_key` lock is freed) and the
-  stuck PID and group go into the `lease_stuck` audit row, which doctor reports.
+  it deleted and the retry rule applied, on a later tick. If anything still exists 90 s after
+  `stop_started_at`, the task ends `failed` with `fail_code` `LEASE_LOST`, no retry, the lease
+  row is deleted (so its `source_key` lock is freed) and the stuck PID and group go into the
+  `lease_stuck` audit row, which doctor reports.
   A task already `cancelled` stays `cancelled` either way; nothing is retried.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
   `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
@@ -384,7 +387,8 @@ Payload (`params`):
 - `gate` belongs on a real task with outcome `ok` and on no other; its artifacts are a subset of
   the evidence paths. A real `ok` finish without it is recorded as `error` (`gate_request`), and
   a fixture finish with it as `error` (`INVALID_STATE`); neither is refused (see
-  [Task lifecycle](#task-lifecycle)).
+  [Task lifecycle](#task-lifecycle)). On a real finish with any other outcome, a `gate` is
+  ignored, since the outcome already fails, and the `attempt_ended` audit row notes it.
 - Result: `{state, gate_id?, terminal_reason}`.
 
 **Who may finish.** `rpc.py` hashes the token and finds its identity row, revoked or not:
@@ -621,7 +625,7 @@ transitions:
 
 | Kind | Its own check |
 |---|---|
-| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged |
+| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`) |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
 
@@ -755,6 +759,9 @@ signing: { key_store: auto, key_id: "", public_key: "" }
 notes: { enabled: false }
 ```
 
+`--home <path>` runs against another evalwright home: its `config.yaml`, with the socket and
+store at `<path>/evalwright.sock` and `<path>/evalwright.db` unless that config names others.
+
 An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud_profile` (a
 cloud model provider, through the variables in its `env`); the self-test's auth path uses the
 same names. An endpoint may add `env` (the provider variables it passes to the harness) and
@@ -762,9 +769,11 @@ same names. An endpoint may add `env` (the provider variables it passes to the h
 Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
 
 **Socket path length.** A Unix socket path must fit the platform's `sun_path`: at most 103
-bytes on macOS and 107 on Linux, encoded, plus the terminating NUL. The default socket is the
-home folder plus `/evalwright/evalwright.sock` (27 bytes), so it fits for a home folder of up to
-76 bytes on macOS and 80 on Linux. A longer path, from `socket:` or `--home`, is a config error,
+bytes on macOS and 107 on Linux, encoded, plus the terminating NUL. The socket is
+`<evalwright home>/evalwright.sock` unless `socket:` names another path. With the default home,
+that's the user's home folder plus `/evalwright/evalwright.sock` (27 bytes), so it fits for a
+user home folder of up to 76 bytes on macOS and 80 on Linux. A longer path, from `socket:` or
+`--home`, is a config error,
 checked before anything binds or connects: `evalwright init`, `daemon`, `doctor` and every
 command that needs the daemon fail with exit 1 and one line naming the path, its length and the
 limit, with the hint to set `socket:` in `config.yaml` to a shorter path. Doctor reports it as
