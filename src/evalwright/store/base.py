@@ -40,7 +40,11 @@ class Store(Protocol):
         token_hashes: Mapping[IdentityKind, str],
         at: int,
     ) -> None:
-        """Add one identity per kind in ``token_hashes``, created ``at``, all or none."""
+        """Add one identity per kind in ``token_hashes``, created ``at``, all or none.
+
+        An attempt gets its identities only once. Raises ``INVALID_STATE``, adding nothing, if it
+        already has one, revoked or not.
+        """
         ...
 
     def identity_by_token_hash(self, token_hash: str) -> Identity | None:
@@ -100,6 +104,9 @@ class FakeStore:
         token_hashes: Mapping[IdentityKind, str],
         at: int,
     ) -> None:
+        if any(i.attempt_id == attempt_id for i in self._identities):
+            message = f"attempt {attempt_id} already has its tokens"
+            raise EvalwrightError(ErrorCode.INVALID_STATE, message)
         for kind, token_hash in token_hashes.items():
             identity = Identity(
                 id=len(self._identities) + 1,
