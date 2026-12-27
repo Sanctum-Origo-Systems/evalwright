@@ -3,13 +3,19 @@
 import json
 import re
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 from fake_tokens import FAKE_TOKENS
 
 from evalwright.adapters.base import Trajectory
-from evalwright.adapters.claude_stream import StreamTrajectory, to_jsonl, to_trajectory
+from evalwright.adapters.claude_stream import (
+    StreamTrajectory,
+    read_usage,
+    to_jsonl,
+    to_trajectory,
+)
 from evalwright.core.errors import ErrorCode
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -305,6 +311,29 @@ def test_only_a_path_inside_the_task_folder_is_made_relative(build, path, shown)
     assert _args(build(INIT, _assistant("m1", _call("c1", "Read", file_path=path)))) == [shown]
 
 
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        ("{link}/task/work/notes.txt", "work/notes.txt"),
+        ("{real}/task/work/notes.txt", "work/notes.txt"),
+        ("{link}/task/work/out/a.txt", "work/out/a.txt"),  # `out` leads out of the task folder
+        ("{link}/task/../x", "{link}/task/../x"),
+        ("{real}/task/../x", "{real}/task/../x"),
+        ("{link}/task0/x", "{link}/task0/x"),
+        ("/etc/hostname", "/etc/hostname"),
+    ],
+)
+@pytest.mark.parametrize("cwd", ["{link}/task/work", "{real}/task/work", None])
+def test_the_task_folder_is_known_by_its_link_and_by_its_target(build, tmp_path, cwd, path, shown):
+    real, link = tmp_path.resolve() / "real", tmp_path.resolve() / "link"
+    (real / "task/work").mkdir(parents=True)
+    (real / "task/work/out").symlink_to("/etc")
+    link.symlink_to(real)
+    cwd, path, shown = (text and text.format(real=real, link=link) for text in (cwd, path, shown))
+    events = ({**INIT, "cwd": cwd}, _assistant("m1", _call("c1", "Read", file_path=path)))
+    assert _args(build(*events, task_dir=link / "task")) == [shown]
+
+
 def test_each_tool_shows_its_pinned_input(build):
     trajectory = build(
         INIT,
@@ -445,6 +474,106 @@ def test_a_result_that_is_not_the_final_one_does_not_complete_the_run(build):
     assert build(INIT, RESULT, more).complete == 0
     assert build(INIT, RESULT, more, RESULT).complete == 1
     assert build(INIT, RESULT, {"type": "system", "subtype": "status"}).complete == 1
+
+
+def test_a_missing_stream_file_is_like_an_empty_one(tmp_path):
+    trajectory = to_trajectory(tmp_path / "harness.jsonl", tmp_path / "hooks.jsonl")
+    assert (trajectory.events, trajectory.complete, trajectory.hooks) == ((), 0, {})
+    assert trajectory.summary["complete"] == 0
+    assert trajectory.error_code is ErrorCode.TRAJECTORY_INCOMPLETE
+
+
+# Usage
+
+REPORTED = {
+    "cost_usd": 0.41,
+    "input_tokens": 342,
+    "output_tokens": 17,
+    "duration_ms": 9000,
+    "num_turns": 2,
+    "model": "model-a",
+    "harness_version": "1.2.3",
+}
+FULL_RESULT = {**RESULT, "duration_ms": 9000, "usage": USAGE, "modelUsage": {"model-a": {}}}
+NOTHING = {**dict.fromkeys(REPORTED), "harness_version": "1.2.3"}
+
+
+@pytest.fixture
+def usage(tmp_path):
+    """The usage of a stream of these events, as a dict."""
+
+    def usage(*events):
+        path = tmp_path / "harness.jsonl"
+        path.write_text("".join(f"{json.dumps(event)}\n" for event in events))
+        return asdict(read_usage(path, "1.2.3"))
+
+    return usage
+
+
+def test_usage_comes_from_the_final_result(usage):
+    earlier = {**FULL_RESULT, "total_cost_usd": 0.1, "num_turns": 1}
+    turn = _assistant("m1", _text(), usage=dict.fromkeys(USAGE, 5))
+    assert usage(INIT, turn, earlier, turn, FULL_RESULT) == REPORTED
+
+
+@pytest.mark.parametrize(
+    ("key", "unreported"),
+    [
+        ("total_cost_usd", ["cost_usd"]),
+        ("usage", ["input_tokens", "output_tokens"]),
+        ("duration_ms", ["duration_ms"]),
+        ("num_turns", ["num_turns"]),
+        ("modelUsage", ["model"]),
+    ],
+)
+@pytest.mark.parametrize("value", ["missing", None, "text", -1])
+def test_what_the_result_does_not_report_is_none(usage, key, unreported, value):
+    result = {k: v for k, v in FULL_RESULT.items() if k != key}
+    if value != "missing":
+        result[key] = value
+    assert usage(INIT, result) == {**REPORTED, **dict.fromkeys(unreported)}
+
+
+@pytest.mark.parametrize("key", USAGE)
+def test_a_missing_token_count_leaves_its_sum_unknown(usage, key):
+    tokens = {k: v for k, v in USAGE.items() if k != key}
+    shown_as = "output_tokens" if key == "output_tokens" else "input_tokens"
+    assert usage({**FULL_RESULT, "usage": tokens}) == {**REPORTED, shown_as: None}
+
+
+def test_a_reported_zero_is_zero_in_the_usage(usage):
+    zeros = {
+        "total_cost_usd": 0,
+        "num_turns": 0,
+        "duration_ms": 0,
+        "usage": dict.fromkeys(USAGE, 0),
+    }
+    assert usage({**FULL_RESULT, **zeros}) == {
+        **dict.fromkeys(REPORTED, 0),
+        "model": "model-a",
+        "harness_version": "1.2.3",
+    }
+
+
+def test_without_a_final_result_nothing_is_reported(usage, tmp_path):
+    turn = _assistant("m1", _text())
+    assert usage() == NOTHING
+    assert usage(INIT, turn) == NOTHING
+    assert usage(INIT, FULL_RESULT, turn) == NOTHING
+    assert asdict(read_usage(tmp_path / "absent", "1.2.3")) == NOTHING
+
+
+@pytest.mark.parametrize(
+    ("used", "model"),
+    [
+        (["model-a", "model-b"], "model-b"),  # the one init names
+        (["model-a", "model-c"], None),
+        ([], None),
+    ],
+)
+def test_the_model_of_several_is_the_one_the_run_was_started_with(usage, used, model):
+    result = {**FULL_RESULT, "modelUsage": dict.fromkeys(used, {})}
+    assert usage({**INIT, "model": "model-b"}, result)["model"] == model
 
 
 # Unknown input

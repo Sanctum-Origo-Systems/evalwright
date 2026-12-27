@@ -1,4 +1,4 @@
-"""Claude Code's stream and hook lines as a trajectory.
+"""Claude Code's stream and hook lines as a trajectory, and what its last event says was used.
 
 SPEC.md#claude-code-stream-map says how the stream is read, SPEC.md#trajectory-lines how each
 line is written. ``trajectory_counters.py`` adds the ``retry`` lines and the summary. A hook or
@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from evalwright.adapters.base import UNAVAILABLE, Trajectory
+from evalwright.adapters.base import UNAVAILABLE, Trajectory, Usage
 from evalwright.adapters.redact import redact_args
 from evalwright.adapters.trajectory_counters import Call, add_retries, summarize
 from evalwright.core.errors import ErrorCode
@@ -82,40 +82,56 @@ class _Index:
 
 
 def to_trajectory(
-    harness_jsonl: Path, hooks_jsonl: Path, *, secret_values: Iterable[str] = ()
+    harness_jsonl: Path,
+    hooks_jsonl: Path,
+    *,
+    secret_values: Iterable[str] = (),
+    task_dir: Path | None = None,
 ) -> StreamTrajectory:
     """The trajectory of the run that wrote these two files, finished or cut off.
 
     ``secret_values`` holds the values of the configured secret environment variables. They are
-    redacted from every call's ``args`` and kept nowhere.
+    redacted from every call's ``args`` and kept nowhere. ``task_dir`` is the task folder as the
+    caller spells it, which a symlink can make differ from init's ``cwd``.
     """
     secret_values = tuple(secret_values)  # every call goes through them again
-    events = _read(harness_jsonl.read_bytes())
-    try:
-        hook_lines = _read(hooks_jsonl.read_bytes())
-    except FileNotFoundError:  # the first hook to fire creates it
-        hook_lines = []
+    events = _read(harness_jsonl)
+    hook_lines = _read(hooks_jsonl)
 
     index = _index(events)
-    init = next((event for event in events if _is_init(event)), {})
+    init = _init(events)
     start = _time(init.get("written_at"))
-    cwd = _text(init.get("cwd"))
-    task_dir = PurePosixPath(os.path.normpath(cwd)).parent if cwd else None
+    task_dirs = _task_dirs(_text(init.get("cwd")), task_dir)
 
     lines: list[_Line] = []
-    complete = 0
     for position, event in enumerate(events):
         t_ms = _t_ms(event, start)
-        for line in _event_lines(position, event, index, task_dir, secret_values):
+        for line in _event_lines(position, event, index, task_dirs, secret_values):
             lines.append({"v": 1, "seq": len(lines) + 1, "t_ms": t_ms, **line})
-        # A run that goes on after a `result` needs another one.
-        if event.get("type") in ("assistant", "user", "result"):
-            complete = int(event["type"] == "result")
+    complete = int(_final_result(events) is not None)
     calls = _calls(events)
     lines = add_retries(lines, calls)
     summary = summarize(lines, calls, source="claude_stream", complete=complete)
     hooks = _join(hook_lines, index)
     return StreamTrajectory(tuple(lines), complete, summary["caps_hit"], hooks, summary=summary)
+
+
+def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
+    """What the final ``result`` event reports. Whatever it doesn't report is ``None``."""
+    events = _read(harness_jsonl)
+    result = _final_result(events) or {}
+    tokens = result.get("usage")
+    if not isinstance(tokens, dict):
+        tokens = {}
+    return Usage(
+        cost_usd=_reported(_cost(result.get("total_cost_usd"))),
+        input_tokens=_reported(_input_tokens(tokens)),
+        output_tokens=_reported(_count(tokens.get("output_tokens"))),
+        duration_ms=_reported(_count(result.get("duration_ms"))),
+        num_turns=_reported(_count(result.get("num_turns"))),
+        model=_model(result, _init(events)),
+        harness_version=harness_version,
+    )
 
 
 def to_jsonl(trajectory: Trajectory) -> bytes:
@@ -128,8 +144,15 @@ def to_jsonl(trajectory: Trajectory) -> bytes:
     return text.encode("utf-8", "backslashreplace")
 
 
-def _read(data: bytes) -> list[_Line]:
-    """One object per line. A line that isn't a JSON object gives an empty one."""
+def _read(path: Path) -> list[_Line]:
+    """One object per line. A line that isn't a JSON object gives an empty one.
+
+    A missing file has no lines. The first hook to fire creates the hooks file.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return []
     return [_parse(line) for line in data.removesuffix(b"\n").split(b"\n")] if data else []
 
 
@@ -143,6 +166,37 @@ def _parse(line: bytes) -> _Line:
 
 def _not_json(constant: str) -> None:
     raise ValueError(f"{constant} is not JSON")
+
+
+def _init(events: list[_Line]) -> _Line:
+    return next((event for event in events if _is_init(event)), {})
+
+
+def _final_result(events: list[_Line]) -> _Line | None:
+    """The ``result`` the run ended with. A run that goes on after one needs another."""
+    for event in reversed(events):
+        if event.get("type") in ("assistant", "user", "result"):
+            return event if event["type"] == "result" else None
+    return None
+
+
+def _model(result: _Line, init: _Line) -> str | None:
+    """The model in ``modelUsage``. If there are several, the one the run was started with."""
+    used = result.get("modelUsage")
+    if not isinstance(used, dict):
+        return None
+    if len(used) == 1:
+        return _text(next(iter(used)))
+    started_with = _text(init.get("model"))
+    return started_with if started_with in used else None
+
+
+def _task_dirs(cwd: str | None, task_dir: Path | None) -> tuple[PurePosixPath, ...]:
+    """Every known spelling of the task folder. Init's ``cwd`` is a folder inside it."""
+    paths = [PurePosixPath(os.path.normpath(cwd)).parent] if cwd else []
+    if task_dir is not None:
+        paths += [PurePosixPath(os.path.normpath(task_dir)), PurePosixPath(task_dir.resolve())]
+    return tuple(paths)
 
 
 def _index(events: list[_Line]) -> _Index:
@@ -186,7 +240,7 @@ def _event_lines(
     position: int,
     event: _Line,
     index: _Index,
-    task_dir: PurePosixPath | None,
+    task_dirs: tuple[PurePosixPath, ...],
     secret_values: tuple[str, ...],
 ) -> Iterator[_Line]:
     """The lines of one event, without the keys that every line has."""
@@ -199,7 +253,7 @@ def _event_lines(
             if _is_call(event, block):
                 parent = _text(event.get("parent_tool_use_id"))
                 number = index.event_turns[position]
-                line = _call_line(block, number, parent, task_dir, secret_values)
+                line = _call_line(block, number, parent, task_dirs, secret_values)
                 if line["call_id"] not in index.results:
                     line["unmatched"] = True
                 yield line
@@ -220,11 +274,10 @@ def _event_lines(
         yield _unknown(event)
 
     for turn in index.ends.get(position, ()):
-        counts = [_count(turn.usage.get(key)) for key in _INPUT_TOKENS]
         yield {
             "type": "turn_end",
             "turn": turn.number,
-            "input_tokens": UNAVAILABLE if UNAVAILABLE in counts else _count(sum(counts)),
+            "input_tokens": _input_tokens(turn.usage),
             "output_tokens": _count(turn.usage.get("output_tokens")),
         }
 
@@ -246,7 +299,7 @@ def _call_line(
     block: _Line,
     turn: int | str,
     parent: str | None,
-    task_dir: PurePosixPath | None,
+    task_dirs: tuple[PurePosixPath, ...],
     secret_values: tuple[str, ...],
 ) -> _Line:
     tool = _text(block.get("name"))
@@ -255,7 +308,7 @@ def _call_line(
         "turn": turn,
         "call_id": _text(block.get("id")) or UNAVAILABLE,
         "tool": tool or UNAVAILABLE,
-        "args": _args(tool, block.get("input"), task_dir, secret_values),
+        "args": _args(tool, block.get("input"), task_dirs, secret_values),
         "parent": parent,
     }
 
@@ -263,7 +316,7 @@ def _call_line(
 def _args(
     tool: str | None,
     given: object,
-    task_dir: PurePosixPath | None,
+    task_dirs: tuple[PurePosixPath, ...],
     secret_values: tuple[str, ...],
 ) -> str:
     """The summary of a call's input. File contents and unlisted values never get here."""
@@ -275,10 +328,12 @@ def _args(
     value = given.get(key)
     if not isinstance(value, str):
         return UNAVAILABLE
-    if key == "file_path" and task_dir is not None:
-        # Normalized first: `<task>/../x` isn't inside the task folder.
+    if key == "file_path":
+        # Normalized first: `<task>/../x` isn't inside the task folder. Never resolved: where a
+        # link leads doesn't change what the call asked for.
         path = PurePosixPath(os.path.normpath(value))
-        if path.is_relative_to(task_dir):
+        task_dir = next((folder for folder in task_dirs if path.is_relative_to(folder)), None)
+        if task_dir is not None:
             relative = str(path.relative_to(task_dir))
             # A secret that the shorter form breaks up, as in `a//b`, could no longer be found.
             if not any(secret in value and secret not in relative for secret in secret_values):
@@ -371,6 +426,17 @@ def _text(value: object) -> str | None:
 
 def _count(value: object) -> int | str:
     return value if type(value) is int and 0 <= value <= _MAX_COUNT else UNAVAILABLE
+
+
+def _input_tokens(usage: Mapping[str, object]) -> int | str:
+    """Every input token the model read, cached or not."""
+    counts = [_count(usage.get(key)) for key in _INPUT_TOKENS]
+    return UNAVAILABLE if UNAVAILABLE in counts else _count(sum(counts))
+
+
+def _reported[T](value: T) -> T | None:
+    """A count or cost for ``Usage``, where a missing one is ``None``."""
+    return None if value == UNAVAILABLE else value
 
 
 def _cost(value: object) -> int | float | str:
