@@ -1,5 +1,6 @@
 """``evalwright daemon --foreground`` (FR-6a), mostly as a real process on a ``short_tmp`` home."""
 
+import errno
 import os
 import select
 import selectors
@@ -9,6 +10,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -220,6 +222,42 @@ def test_a_signal_whose_handler_has_not_run_ends_the_wait(run_steps, monkeypatch
     monkeypatch.setattr(Daemon, "shutdown", lambda self: None)
     code = run_steps(lambda: signal.raise_signal(signum))
     assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", "")
+
+
+def test_a_signal_whose_handler_has_not_run_ends_the_wait_of_a_shortage(
+    short_tmp, monkeypatch, capsys
+):
+    path = short_tmp / "evalwright.sock"
+    signalled_at = []
+
+    def fail(self):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+
+        class Selector(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                if timeout is None:  # the wait for clients
+                    if not signalled_at:
+                        client.connect(str(path))
+                else:  # the pause after accept() failed
+                    assert timeout == 1.0
+                    assert not signalled_at, "the signal did not end the serve loop"
+                    signalled_at.append(time.monotonic())
+                    signal.raise_signal(signal.SIGTERM)
+                return super().select(timeout)
+
+        monkeypatch.setattr(Daemon, "shutdown", lambda self: None)  # what the handler calls
+        monkeypatch.setattr(socket.socket, "accept", fail)
+        monkeypatch.setattr(selectors, "DefaultSelector", Selector)
+        code = main([*FOREGROUND, "--home", str(short_tmp)])
+        returned_at = time.monotonic()
+
+    assert code == 0
+    assert "EMFILE" in capsys.readouterr().err
+    [start] = signalled_at
+    assert returned_at - start < 0.5
+    assert not os.path.lexists(path)
 
 
 def test_another_signal_leaves_it_serving(short_tmp, run_steps, capsys):
