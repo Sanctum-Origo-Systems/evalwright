@@ -7,10 +7,12 @@ import base64
 from pathlib import Path
 
 import pytest
+from security.conftest import FakeSecurity
 
 from evalwright.core.errors import EvalwrightError
 from evalwright.security.keystore import FakeKeyStore, KeyStore
 from evalwright.security.keystore_linux import LinuxFileKeyStore
+from evalwright.security.keystore_macos import MacKeychainKeyStore
 from evalwright.security.tty import FakeTty
 
 FACTORIES = [
@@ -19,6 +21,10 @@ FACTORIES = [
         # Twice to create, once to sign.
         lambda home: LinuxFileKeyStore(home, FakeTty(["fictitious passphrase"] * 3)),
         id="LinuxFileKeyStore",
+    ),
+    pytest.param(
+        lambda home: MacKeychainKeyStore("", FakeTty(), run=FakeSecurity()),
+        id="MacKeychainKeyStore",
     ),
 ]
 
