@@ -1,0 +1,313 @@
+"""Evidence staging: nothing the harness plants in the task folder redirects a read or a write."""
+
+import hashlib
+import os
+import signal
+import socket
+from pathlib import Path
+
+import pytest
+
+from evalwright.worker.folders import (
+    EvidenceEntry,
+    StagedEvidence,
+    add_runner_file,
+    seal_evidence,
+    stage_evidence,
+)
+
+RUNNER_FILES = {
+    "scores.json": b'{"comments": 4}\n',
+    "trajectory.jsonl": b'{"turn": 1}\n{"turn": 2}\n',
+    "run.json": b'{"exit_code": 0}\n',
+}
+CLASS_OUTPUTS = {"review.md": b"# Review\n", "review.json": b'{"comments": []}\x00\xff'}
+GRADES = b'[{"grader": "scope", "passed": true}]\n'
+OUTSIDE = b"outside the task\n"
+
+
+@pytest.fixture
+def task_dir(short_tmp: Path) -> Path:
+    """A task folder as the harness leaves it, with both class outputs."""
+    artifacts = short_tmp / "task/artifacts"
+    artifacts.mkdir(parents=True)
+    for name, data in CLASS_OUTPUTS.items():
+        (artifacts / name).write_bytes(data)
+    return short_tmp / "task"
+
+
+@pytest.fixture
+def evidence_dir(short_tmp: Path) -> Path:
+    """Where the evidence goes. It doesn't exist yet."""
+    return short_tmp / "evidence"
+
+
+@pytest.fixture
+def outside(short_tmp: Path) -> Path:
+    """A folder outside the task, with files named like the runner's and the class's."""
+    folder = short_tmp / "outside"
+    folder.mkdir()
+    for name in [*RUNNER_FILES, *CLASS_OUTPUTS, "grades.json"]:
+        (folder / name).write_bytes(OUTSIDE)
+    return folder
+
+
+@pytest.fixture
+def no_hang():
+    """Fail a test that blocks, instead of hanging the whole run."""
+
+    def fail(signum, frame):
+        raise AssertionError("the call blocked")
+
+    previous = signal.signal(signal.SIGALRM, fail)
+    signal.alarm(5)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+def snapshot(folder: Path) -> dict[str, tuple[bytes, int, int]]:
+    """Each file's content, inode and modification time."""
+    return {
+        path.name: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+        for path in folder.iterdir()
+    }
+
+
+def contents(folder: Path) -> dict[str, bytes]:
+    """Each file's content. Fails on anything but a regular file."""
+    paths = list(folder.iterdir())
+    assert all(path.is_file(follow_symlinks=False) for path in paths)
+    return {path.name: path.read_bytes() for path in paths}
+
+
+def stage(task_dir: Path, evidence_dir: Path, outputs=tuple(CLASS_OUTPUTS)) -> StagedEvidence:
+    return stage_evidence(task_dir, evidence_dir, RUNNER_FILES, outputs)
+
+
+def test_staging_collects_all_files_and_copies_the_runners_to_artifacts(task_dir, evidence_dir):
+    assert stage(task_dir, evidence_dir) == StagedEvidence(unsafe=())
+    assert contents(evidence_dir) == RUNNER_FILES | CLASS_OUTPUTS
+    assert contents(task_dir / "artifacts") == RUNNER_FILES | CLASS_OUTPUTS
+
+
+def test_the_evidence_is_private_to_the_owner(task_dir, evidence_dir):
+    previous = os.umask(0)
+    try:
+        stage(task_dir, evidence_dir)
+    finally:
+        os.umask(previous)
+    assert evidence_dir.stat().st_mode & 0o777 == 0o700
+    assert {path.stat().st_mode & 0o777 for path in evidence_dir.iterdir()} == {0o600}
+
+
+def test_a_file_in_artifacts_that_is_no_class_output_is_not_copied(task_dir, evidence_dir):
+    (task_dir / "artifacts/extra.txt").write_bytes(b"extra")
+    assert stage(task_dir, evidence_dir).unsafe == ()
+    assert contents(evidence_dir) == RUNNER_FILES | CLASS_OUTPUTS
+
+
+def test_an_existing_evidence_folder_is_refused_and_unchanged(task_dir, evidence_dir):
+    evidence_dir.mkdir()
+    (evidence_dir / "run.json").write_bytes(b"first attempt")
+    before = snapshot(evidence_dir)
+    with pytest.raises(FileExistsError):
+        stage(task_dir, evidence_dir)
+    assert snapshot(evidence_dir) == before
+    assert contents(task_dir / "artifacts") == CLASS_OUTPUTS
+
+
+def test_a_linked_artifacts_folder_is_refused(task_dir, evidence_dir, outside):
+    (task_dir / "artifacts").rename(task_dir / "moved")
+    (task_dir / "artifacts").symlink_to(outside)
+    before = snapshot(outside)
+    with pytest.raises(OSError):
+        stage(task_dir, evidence_dir)
+    assert snapshot(outside) == before
+    assert contents(evidence_dir) == RUNNER_FILES
+
+
+def test_a_linked_task_folder_is_refused(task_dir, evidence_dir):
+    real = task_dir.rename(task_dir.with_name("moved"))
+    task_dir.symlink_to(real)
+    before = snapshot(real / "artifacts")
+    with pytest.raises(OSError):
+        stage(task_dir, evidence_dir)
+    assert snapshot(real / "artifacts") == before
+    assert contents(evidence_dir) == RUNNER_FILES
+
+
+@pytest.mark.parametrize("name", ["task", "task/artifacts"])
+def test_a_file_in_place_of_a_folder_is_refused(task_dir, evidence_dir, name):
+    path = task_dir.parent / name
+    path.rename(task_dir.parent / "moved")
+    path.write_bytes(b"not a folder")
+    with pytest.raises(NotADirectoryError):
+        stage(task_dir, evidence_dir)
+    assert path.read_bytes() == b"not a folder"
+    assert contents(evidence_dir) == RUNNER_FILES
+
+
+def plant_link(path: Path) -> None:
+    path.symlink_to(path.parents[2] / "outside/review.md")
+
+
+def plant_dangling_link(path: Path) -> None:
+    path.symlink_to("nowhere")
+
+
+def plant_locked_fifo(path: Path) -> None:
+    os.mkfifo(path)
+    path.chmod(0)
+
+
+def plant_socket(path: Path) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.bind(str(path))
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [plant_link, plant_dangling_link, os.mkfifo, plant_locked_fifo, os.mkdir, plant_socket],
+)
+def test_an_unsafe_class_output_is_reported_and_not_copied(
+    task_dir, evidence_dir, outside, no_hang, plant
+):
+    (task_dir / "artifacts/review.md").unlink()
+    plant(task_dir / "artifacts/review.md")
+    # The unsafe one comes first, so the safe one shows that staging went on.
+    assert stage(task_dir, evidence_dir, ["review.md", "review.json"]).unsafe == ("review.md",)
+    assert contents(evidence_dir) == RUNNER_FILES | {"review.json": CLASS_OUTPUTS["review.json"]}
+    for name, data in RUNNER_FILES.items():
+        assert (task_dir / "artifacts" / name).read_bytes() == data
+
+
+def test_every_unsafe_class_output_is_reported(task_dir, evidence_dir):
+    (task_dir / "artifacts/a").mkdir()
+    (task_dir / "artifacts/b").symlink_to("review.md")
+    assert stage(task_dir, evidence_dir, ["b", "review.md", "a"]).unsafe == ("b", "a")
+
+
+def test_an_error_that_says_nothing_about_the_files_type_is_raised(task_dir, evidence_dir):
+    with pytest.raises(OSError):
+        stage(task_dir, evidence_dir, ["x" * 300])  # ENAMETOOLONG
+
+
+def test_a_missing_class_output_is_left_out(task_dir, evidence_dir):
+    (task_dir / "artifacts/review.md").unlink()
+    assert stage(task_dir, evidence_dir).unsafe == ()
+    assert contents(evidence_dir) == RUNNER_FILES | {"review.json": CLASS_OUTPUTS["review.json"]}
+
+
+def test_staging_replaces_a_planted_link(task_dir, evidence_dir, outside):
+    planted = task_dir / "artifacts/scores.json"
+    planted.symlink_to(outside / "scores.json")
+    before = snapshot(outside)
+    stage(task_dir, evidence_dir)
+    assert not planted.is_symlink()
+    assert planted.read_bytes() == RUNNER_FILES["scores.json"]
+    assert snapshot(outside) == before
+
+
+def test_staging_replaces_a_hard_link_and_not_the_file_it_shares(task_dir, evidence_dir, outside):
+    planted = task_dir / "artifacts/scores.json"
+    planted.hardlink_to(outside / "scores.json")
+    stage(task_dir, evidence_dir)
+    assert planted.read_bytes() == RUNNER_FILES["scores.json"]
+    assert (outside / "scores.json").read_bytes() == OUTSIDE
+
+
+def test_a_folder_with_a_runner_files_name_is_an_error_and_not_deleted(task_dir, evidence_dir):
+    planted = task_dir / "artifacts/scores.json"
+    planted.mkdir()
+    with pytest.raises(OSError):
+        stage(task_dir, evidence_dir)
+    assert planted.is_dir()
+    assert contents(evidence_dir) == RUNNER_FILES | CLASS_OUTPUTS
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../review.md", "sub/review.md", "/review.md"])
+def test_a_name_that_is_no_plain_file_name_is_refused(task_dir, evidence_dir, name):
+    with pytest.raises(ValueError, match="plain file name"):
+        stage_evidence(task_dir, evidence_dir, RUNNER_FILES, [name])
+    with pytest.raises(ValueError, match="plain file name"):
+        stage_evidence(task_dir, evidence_dir, {name: b""}, [])
+    assert not evidence_dir.exists()
+    evidence_dir.mkdir()
+    with pytest.raises(ValueError, match="plain file name"):
+        add_runner_file(task_dir, evidence_dir, name, GRADES)
+
+
+@pytest.mark.parametrize("outputs", [["scores.json"], ["review.md", "review.md"]])
+def test_a_name_used_twice_is_refused(task_dir, evidence_dir, outputs):
+    with pytest.raises(ValueError, match="named twice"):
+        stage(task_dir, evidence_dir, outputs)
+    assert not evidence_dir.exists()
+
+
+def test_a_later_runner_file_is_in_both_folders_and_sealed(task_dir, evidence_dir):
+    stage(task_dir, evidence_dir)
+    add_runner_file(task_dir, evidence_dir, "grades.json", GRADES)
+    assert (evidence_dir / "grades.json").read_bytes() == GRADES
+    assert (task_dir / "artifacts/grades.json").read_bytes() == GRADES
+    assert "grades.json" in [entry.path for entry in seal_evidence(evidence_dir)]
+
+
+def test_a_later_runner_file_replaces_a_planted_link(task_dir, evidence_dir, outside):
+    stage(task_dir, evidence_dir)
+    planted = task_dir / "artifacts/grades.json"
+    planted.symlink_to(outside / "grades.json")
+    before = snapshot(outside)
+    add_runner_file(task_dir, evidence_dir, "grades.json", GRADES)
+    assert not planted.is_symlink()
+    assert planted.read_bytes() == GRADES
+    assert snapshot(outside) == before
+
+
+def test_a_later_runner_file_never_overwrites_evidence(task_dir, evidence_dir):
+    stage(task_dir, evidence_dir)
+    with pytest.raises(FileExistsError):
+        add_runner_file(task_dir, evidence_dir, "scores.json", b"changed")
+    assert contents(evidence_dir) == RUNNER_FILES | CLASS_OUTPUTS
+    assert contents(task_dir / "artifacts") == RUNNER_FILES | CLASS_OUTPUTS
+
+
+def test_an_artifacts_folder_swapped_after_staging_is_refused(task_dir, evidence_dir, outside):
+    stage(task_dir, evidence_dir)
+    (task_dir / "artifacts").rename(task_dir / "moved")
+    (task_dir / "artifacts").symlink_to(outside)
+    before = snapshot(outside)
+    with pytest.raises(OSError):
+        add_runner_file(task_dir, evidence_dir, "grades.json", GRADES)
+    assert snapshot(outside) == before
+
+
+def test_sealing_lists_every_regular_file_once(task_dir, evidence_dir, outside):
+    stage(task_dir, evidence_dir)
+    late = {"late.txt": b"written by a grader", "sub/empty": b""}
+    (evidence_dir / "sub").mkdir()
+    for name, data in late.items():
+        (evidence_dir / name).write_bytes(data)
+    (evidence_dir / "link").symlink_to(outside / "run.json")
+    expected = RUNNER_FILES | CLASS_OUTPUTS | late
+    assert seal_evidence(evidence_dir) == [
+        EvidenceEntry(path=name, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+        for name, data in sorted(expected.items())
+    ]
+
+
+def test_sealing_syncs_every_file_and_then_the_folders(task_dir, evidence_dir, monkeypatch):
+    stage(task_dir, evidence_dir)
+    (evidence_dir / "sub").mkdir()
+    (evidence_dir / "sub/late.txt").write_bytes(b"late")
+    synced = []
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(os.fstat(fd).st_ino))
+    seal_evidence(evidence_dir)
+    files = [evidence_dir / name for name in [*RUNNER_FILES, *CLASS_OUTPUTS, "sub/late.txt"]]
+    assert sorted(synced[:-2]) == sorted(path.stat().st_ino for path in files)
+    assert synced[-2:] == [(evidence_dir / "sub").stat().st_ino, evidence_dir.stat().st_ino]
+
+
+def test_sealing_a_missing_folder_is_an_error(evidence_dir):
+    with pytest.raises(FileNotFoundError):
+        seal_evidence(evidence_dir)
