@@ -7,9 +7,10 @@ is written nowhere except to the daemon's socket.
 """
 
 import json
-import queue
+import select
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from typing import BinaryIO
 
@@ -35,6 +36,9 @@ CALL_SECONDS = 5.0
 
 DRAIN_SECONDS = 2.0
 """How long after stdin ends a call that is still waiting its turn may start."""
+
+MAX_QUEUED_BYTES = 2 * 1_048_576
+"""How much input may wait its turn before no more is read. The last line may go over it."""
 
 # What the harness's model reads when a status isn't reported. It reads nothing else about it: no
 # path, no command, no token and no text from the daemon.
@@ -68,6 +72,42 @@ class _RequestError(Exception):
         self.message = message
 
 
+class _Queue:
+    """The lines of ``stdin`` that wait for their answer, from one thread to another."""
+
+    def __init__(self, stdin: BinaryIO) -> None:
+        self._stdin = stdin
+        self._lines: deque[bytes | None] = deque()
+        self._bytes = 0
+        self._changed = threading.Condition()
+
+    def put(self, line: bytes | None) -> None:
+        """Add a line, or None for the end."""
+        with self._changed:
+            self._lines.append(line)
+            self._bytes += _size(line)
+            self._changed.notify_all()
+
+    def get(self) -> bytes | None:
+        with self._changed:
+            self._changed.wait_for(lambda: self._lines)
+            line = self._lines.popleft()
+            self._bytes -= _size(line)
+            self._changed.notify_all()
+            return line
+
+    def wait_for_room(self) -> None:
+        """Return when the next line may be read. A full queue checks again after each ``get``.
+
+        The limit doesn't count once the sender has closed its end: what is left in the pipe is
+        little then, and the end of ``stdin`` comes only after it.
+        """
+        with self._changed:
+            self._changed.wait_for(
+                lambda: self._bytes < MAX_QUEUED_BYTES or _sender_is_gone(self._stdin)
+            )
+
+
 class WorkerServer:
     """Answers the MCP messages of one attempt's harness. The daemon is the one of ``config``."""
 
@@ -80,30 +120,37 @@ class WorkerServer:
     def serve(self, stdin: BinaryIO, stdout: BinaryIO) -> None:
         """Answer one message at a time until ``stdin`` ends and every request has its answer.
 
-        A second thread answers, so that the end of ``stdin`` is seen while a call waits for the
+        A second thread reads, so that the end of ``stdin`` is seen while a call waits for the
         daemon. After it, no call starts later than ``DRAIN_SECONDS``: with a stuck daemon, each
-        of those still waiting would take its own ``CALL_SECONDS``.
+        of those still waiting would take its own ``CALL_SECONDS``. That thread stops reading
+        while ``MAX_QUEUED_BYTES`` wait for their answer, which slows the sender down.
+
+        A failed write is raised at once, even if the second thread is blocked in a read. It then
+        still holds the lock of ``stdin``, so nothing else may read or close ``stdin``.
         """
-        lines: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        lines = _Queue(stdin)
         failures: list[BaseException] = []
 
-        def answer_all() -> None:
+        def read_all() -> None:
             try:
-                while (line := lines.get()) is not None:
-                    response = self._answer(line)
-                    if response is not None:
-                        stdout.write(json.dumps(response, allow_nan=False).encode() + b"\n")
-                        stdout.flush()
+                while True:
+                    lines.wait_for_room()
+                    line = read_line(stdin)
+                    if line is None:
+                        break
+                    lines.put(line)
             except BaseException as error:  # raised again below, in the caller's thread
                 failures.append(error)
+            finally:
+                self._stdin_ended_at = time.monotonic()
+                lines.put(None)
 
-        answering = threading.Thread(target=answer_all, daemon=True)
-        answering.start()
-        while not failures and (line := read_line(stdin)) is not None:
-            lines.put(line)
-        self._stdin_ended_at = time.monotonic()
-        lines.put(None)
-        answering.join()
+        threading.Thread(target=read_all, daemon=True).start()
+        while (line := lines.get()) is not None:
+            response = self._answer(line)
+            if response is not None:
+                stdout.write(json.dumps(response, allow_nan=False).encode() + b"\n")
+                stdout.flush()
         if failures:
             raise failures[0]
 
@@ -181,6 +228,21 @@ def server_from_env(config: Config, env: Mapping[str, str]) -> WorkerServer:
         # "from None": the original message quotes the value, and --debug would print it.
         raise BridgeError(f"{ATTEMPT_VARIABLE} is not an integer: {hint}") from None
     return WorkerServer(config, attempt_id, token)
+
+
+def _size(line: bytes | None) -> int:
+    return 0 if line is None else len(line) + 1  # its newline, so that empty lines count too
+
+
+def _sender_is_gone(stream: BinaryIO) -> bool:
+    """Whether the other end of a pipe or socket is closed, even if there is still data to read."""
+    try:
+        fd = stream.fileno()
+    except OSError:  # it is no real file
+        return False
+    poll = select.poll()
+    poll.register(fd, select.POLLHUP)
+    return any(events & select.POLLHUP for _, events in poll.poll(0))
 
 
 def _tool_result(text: str) -> dict[str, object]:

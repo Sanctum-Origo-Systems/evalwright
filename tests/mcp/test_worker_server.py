@@ -16,6 +16,7 @@ import pytest
 from fake_daemon import dripping, endless, fake_daemon, full_daemon, saying, silent
 
 import evalwright
+from evalwright.cli.client import ClientError
 from evalwright.cli.main import build_parser, main
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
@@ -400,6 +401,91 @@ def test_a_stdout_that_cannot_be_written_ends_it(short_tmp):
         server.serve(io.BytesIO(json.dumps(LIST).encode() + b"\n"), Closed())
 
 
+def test_a_failed_read_is_raised_after_the_answers(short_tmp):
+    class Broken(io.BytesIO):
+        def readline(self, size=-1):
+            line = super().readline(size)
+            if not line:
+                raise OSError(5, "Input/output error")
+            return line
+
+    server = worker_server.WorkerServer(load(short_tmp), ATTEMPT, FAKE_TOKEN)
+    stdout = io.BytesIO()
+    with pytest.raises(OSError, match="Input/output error"):
+        server.serve(Broken(json.dumps(LIST).encode() + b"\n"), stdout)
+    assert json.loads(stdout.getvalue())["id"] == "list"
+
+
+def padded_reports(count, size):
+    """The lines of ``count`` requests, with IDs from 0 and a little more than ``size`` bytes."""
+    lines = []
+    for id_ in range(count):
+        message = report(id_, "x")
+        message["params"]["_meta"] = {"padding": "x" * size}
+        lines.append(json.dumps(message).encode() + b"\n")
+    return b"".join(lines)
+
+
+def send_until_blocked(fd, data):
+    """Write ``data`` to a pipe until nobody reads it any more. Returns how much was accepted."""
+    os.set_blocking(fd, False)
+    sent = 0
+    while sent < len(data) and select.select([], [fd], [], 1.0)[1]:
+        sent += os.write(fd, data[sent : sent + 65_536])
+    os.set_blocking(fd, True)
+    return sent
+
+
+@pytest.fixture
+def serving(short_tmp):
+    """The server, answering in a thread what is written to the pipe ``stdin``."""
+    server = worker_server.WorkerServer(load(short_tmp), ATTEMPT, FAKE_TOKEN)
+    read_end, write_end = os.pipe()
+    with open(read_end, "rb") as stdin, open(write_end, "wb", buffering=0) as sender:
+        stdout = io.BytesIO()
+        thread = threading.Thread(target=server.serve, args=(stdin, stdout), daemon=True)
+        thread.start()
+        yield SimpleNamespace(stdin=sender, stdout=stdout, thread=thread)
+        sender.close()
+        thread.join(WAIT_SECONDS)
+
+
+def test_a_full_queue_sees_the_end_of_stdin_when_the_call_has_ended(monkeypatch, serving):
+    made = []
+
+    def call(*args, **kwargs):  # to a daemon that never answers
+        made.append(args)
+        threading.Event().wait(0.5)
+        raise ClientError("out of time")
+
+    monkeypatch.setattr(worker_server, "call", call)
+    monkeypatch.setattr(worker_server, "DRAIN_SECONDS", 0)
+    data = padded_reports(6000, 1000)
+    sent = send_until_blocked(serving.stdin.fileno(), data)
+    assert sent < len(data)
+    # Each of the dozens of requests that the pipe still holds would take a call of its own.
+    serving.stdin.close()
+    serving.thread.join(WAIT_SECONDS)
+    assert not serving.thread.is_alive(), "the end of stdin was not seen"
+    assert len(serving.stdout.getvalue().splitlines()) == len(data[:sent].splitlines())
+    assert len(made) < 10
+
+
+def test_empty_lines_fill_the_queue_too(monkeypatch, serving):
+    answered = threading.Event()
+
+    def call(*args, **kwargs):
+        answered.wait(WAIT_SECONDS)
+        return {"ok": True}
+
+    monkeypatch.setattr(worker_server, "call", call)
+    monkeypatch.setattr(worker_server, "MAX_QUEUED_BYTES", 10_000)
+    data = padded_reports(1, 1) + b"\n" * 1_000_000
+    sent = send_until_blocked(serving.stdin.fileno(), data)
+    answered.set()
+    assert sent < len(data)
+
+
 @pytest.mark.parametrize(
     "env",
     [
@@ -480,3 +566,35 @@ def test_the_process_exits_0_soon_after_stdin_closes_during_a_call(short_tmp, pr
     assert [response["id"] for response in responses] == ids
     for response in responses:
         assert_tool_error(response)
+
+
+def test_a_stuck_daemon_blocks_the_sender_and_no_accepted_request_is_lost(short_tmp, process):
+    works_again = threading.Event()
+
+    def answer(daemon, conn):
+        works_again.wait(WAIT_SECONDS)
+        conn.sendall(_response(result={"ok": True}))
+
+    data = padded_reports(500, 100_000)  # 50 MB
+    with fake_daemon(short_tmp / "evalwright.sock", answer):
+        accepted = send_until_blocked(process.stdin.fileno(), data)
+        works_again.set()
+        assert accepted < 5 * 1_048_576
+        end = data.index(b"\n", accepted - 1) + 1  # of the request that is only partly sent
+        out, err = process.communicate(data[accepted:end], timeout=WAIT_SECONDS)
+    assert (process.returncode, err) == (0, b"")
+    responses = [json.loads(line) for line in out.splitlines()]
+    assert [response["id"] for response in responses] == list(range(data[:end].count(b"\n")))
+    assert all("result" in response for response in responses)
+
+
+def test_the_process_ends_when_its_stdout_is_closed_and_stdin_is_not(process):
+    message = json.dumps(LIST).encode() + b"\n"
+    process.stdin.write(message)
+    process.stdin.flush()
+    assert process.stdout.readline()
+    process.stdout.close()
+    process.stdin.write(message)
+    process.stdin.flush()
+    assert process.wait(WAIT_SECONDS) > 0  # it would be negative if Python aborted
+    assert b"Broken pipe" in process.stderr.read()

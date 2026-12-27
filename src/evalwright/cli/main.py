@@ -148,7 +148,8 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
 def _cmd_mcp_worker(args: argparse.Namespace) -> int:
     server = server_from_env(load_config(args.home), os.environ)
-    server.serve(sys.stdin.buffer, sys.stdout.buffer)
+    # Detached: at exit Python closes sys.stdin, and aborts if a thread is still reading it.
+    server.serve(sys.stdin.detach(), sys.stdout.buffer)
     return 0
 
 
