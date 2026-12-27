@@ -76,6 +76,11 @@ class SqliteStore:
         self._conn = conn
         self._clock = clock
 
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """The connection the store works on, for ``transaction`` and the functions below."""
+        return self._conn
+
     def insert_task(
         self,
         *,

@@ -1,20 +1,24 @@
 name: CI
 
 # Replay only, by construction: no job has a model credential or a secret, and no job calls a
-# model. CI runs the same gate as AutoLoop and the maintainer (scripts/verify.sh), on both
-# platforms, then a secrets scan of the full history. The eval-replay and adapter-contract jobs
-# arrive with their recorded fixtures.
+# model. CI runs the same gate as AutoLoop and the maintainer (scripts/verify.sh), then a secrets
+# scan of the full history. Pull requests and main run the gate on Ubuntu only: GitHub's macOS
+# runners are scarce. A run started by hand and a version tag add macOS (CONTRIBUTING.md,
+# "Releases"). The eval-replay and adapter-contract jobs arrive with their recorded fixtures.
 
 on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# The event name keeps a push to main from cancelling a run started by hand on main.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -26,7 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        # Chosen here, not with a job-level `if`, so a pull request shows no skipped macOS check.
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && '["ubuntu-24.04", "macos-15"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:

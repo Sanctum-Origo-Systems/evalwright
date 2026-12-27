@@ -18,3 +18,12 @@ When contributions open up:
 
 By contributing, you agree that your contribution is licensed under the
 [Apache License 2.0](LICENSE).
+
+## Releases
+
+Pull requests and pushes to `main` run CI on Ubuntu only, so before a release the maintainer runs it
+by hand with macOS added (`gh workflow run ci.yml --ref main`), checks that the run is on the commit
+to be released, and tags that commit only if the run is green. A pull request that changes something
+that behaves differently on macOS (Keychain, sockets, signals, starting processes, file handling, git
+over SSH) gets the `macos-check` label: it merges without waiting, then the maintainer starts the
+same run on `main`. If that run fails, merging stops until it's fixed.
