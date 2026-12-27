@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import selectors
+import signal
 import socket
 import sys
 import threading
@@ -24,6 +25,7 @@ from evalwright.store.base import Store
 from evalwright.store.repo import append_audit, transaction
 
 MAX_CONNECTIONS = 16
+STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
 
 # The caller without a token. It has no row in ``identities``.
 _UNSIGNED_USER = Identity(
@@ -68,10 +70,18 @@ class Daemon:
         self._wake_receiver, self._wake_sender = socket.socketpair()
         self._wake_sender.setblocking(False)
 
-    def serve_forever(self, *, on_ready: Callable[[], object] | None = None) -> None:
+    def serve_forever(
+        self,
+        *,
+        on_ready: Callable[[], object] | None = None,
+        signals: socket.socket | None = None,
+    ) -> None:
         """Bind the socket and serve until ``shutdown``, then remove the socket file.
 
         ``on_ready`` is called once, in this thread, as soon as clients can connect.
+
+        ``signals`` is the other end of the socket given to ``signal.set_wakeup_fd``. A signal
+        in ``STOP_SIGNALS`` that arrives on it ends the loop too, and any other is ignored.
 
         Raises ``DaemonStartError``, or its subclass ``DaemonRunningError``, if it can't start.
         """
@@ -80,7 +90,7 @@ class Daemon:
             try:
                 if on_ready is not None:
                     on_ready()
-                self._accept_until_shutdown(listener)
+                self._accept_until_shutdown(listener, signals)
             finally:
                 self._end_connections()
                 # Before the listener closes: after that, the file could be another daemon's.
@@ -95,16 +105,24 @@ class Daemon:
         with contextlib.suppress(OSError):  # already shut down
             self._wake_sender.send(b"x")
 
-    def _accept_until_shutdown(self, listener: socket.socket) -> None:
+    def _accept_until_shutdown(
+        self, listener: socket.socket, signals: socket.socket | None
+    ) -> None:
         listener.setblocking(False)  # a client may be gone between select and accept
         with selectors.DefaultSelector() as selector:
             selector.register(listener, selectors.EVENT_READ)
             selector.register(self._wake_receiver, selectors.EVENT_READ)
+            if signals is not None:
+                selector.register(signals, selectors.EVENT_READ)
             while True:
                 ready = [key.fileobj for key, _ in selector.select()]
                 if self._wake_receiver in ready:
                     return
-                self._accept(listener)
+                # Each byte is the number of one signal.
+                if signals in ready and not STOP_SIGNALS.isdisjoint(signals.recv(4096)):
+                    return
+                if listener in ready:
+                    self._accept(listener)
 
     def _accept(self, listener: socket.socket) -> None:
         try:

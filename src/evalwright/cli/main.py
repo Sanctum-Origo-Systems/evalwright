@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import signal
+import socket
 import sqlite3
 import sys
 import traceback
@@ -20,7 +21,7 @@ from evalwright.config.schema import ConfigError
 from evalwright.core.clock import SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.daemon.listener import DaemonStartError
-from evalwright.daemon.server import Daemon
+from evalwright.daemon.server import STOP_SIGNALS, Daemon
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError
 from evalwright.store import db
@@ -54,8 +55,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     with closing(_open_database(config.db_path())) as conn:
         clock = SystemClock()
         daemon = Daemon(config, SqliteStore(conn, clock), clock)
-        with _on_stop_signals(daemon.shutdown):
-            daemon.serve_forever(on_ready=lambda: print("evalwright daemon ready", flush=True))
+        with _on_stop_signals(daemon.shutdown) as signals:
+            daemon.serve_forever(
+                on_ready=lambda: print("evalwright daemon ready", flush=True), signals=signals
+            )
     return 0
 
 
@@ -77,21 +80,29 @@ def _open_database(path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
-def _on_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
+def _on_stop_signals(stop: Callable[[], None]) -> Iterator[socket.socket]:
     """Call ``stop`` on SIGINT or SIGTERM, in place of what they did before.
 
     Python runs the handler in the main thread, on top of whatever that is doing, so ``stop``
     must not wait for it or take a lock that it may hold.
+
+    A handler that is due just before a blocking call only runs after it. So this also yields a
+    socket that gets the number of each signal, as one byte, the moment the signal arrives: wait
+    on it too. It gets every signal that has a Python handler, not only these two.
     """
-    before = {
-        signum: signal.signal(signum, lambda *_: stop())
-        for signum in (signal.SIGINT, signal.SIGTERM)
-    }
-    try:
-        yield
-    finally:
-        for signum, handler in before.items():
-            signal.signal(signum, handler)
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        receiver.setblocking(False)
+        sender.setblocking(False)
+        before = {signum: signal.signal(signum, lambda *_: stop()) for signum in STOP_SIGNALS}
+        # A full buffer needs no warning: the bytes in it already wake the reader.
+        wakeup_fd = signal.set_wakeup_fd(sender.fileno(), warn_on_full_buffer=False)
+        try:
+            yield receiver
+        finally:
+            signal.set_wakeup_fd(wakeup_fd)
+            for signum, handler in before.items():
+                signal.signal(signum, handler)
 
 
 def _one_line(text: str) -> str:

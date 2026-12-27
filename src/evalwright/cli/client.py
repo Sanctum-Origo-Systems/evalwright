@@ -110,6 +110,9 @@ def _result(line: bytes) -> dict[str, object]:
         response = json.loads(line)
     except ValueError:
         response = None
+    api = response.get("api") if isinstance(response, dict) else None
+    if type(api) is not int or api != API_VERSION:  # in Python True == 1 and 1.0 == 1
+        response = None
     match response:
         case {"error": {"code": int(code), "message": str(message), **rest}}:
             raise _error(code, message, rest.get("data"))

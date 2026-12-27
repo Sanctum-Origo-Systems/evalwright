@@ -2,11 +2,13 @@
 
 import os
 import select
+import selectors
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ import evalwright
 from evalwright.cli import main as main_module
 from evalwright.cli.client import call
 from evalwright.cli.main import build_parser, main
+from evalwright.daemon.server import Daemon
 
 WAIT_SECONDS = 30
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
@@ -65,6 +68,29 @@ def no_socket_use(monkeypatch):
     monkeypatch.setattr(socket.socket, "bind", lambda self, address: used.append(address))
     monkeypatch.setattr(socket.socket, "connect", lambda self, address: used.append(address))
     return used
+
+
+@pytest.fixture
+def run_steps(short_tmp, monkeypatch):
+    """Run the daemon in this process, calling one of ``steps`` right before each wait."""
+
+    def run(*steps):
+        left = list(steps)
+
+        class Selector(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                assert left, "the serve loop woke up more often than expected"
+                left.pop(0)()
+                ready = super().select(WAIT_SECONDS)
+                assert ready, "nothing woke the serve loop"
+                return ready
+
+        monkeypatch.setattr(selectors, "DefaultSelector", Selector)
+        code = main([*FOREGROUND, "--home", str(short_tmp)])
+        assert left == [], "the serve loop ended early"
+        return code
+
+    return run
 
 
 def _long_home(folder: Path) -> Path:
@@ -186,3 +212,49 @@ def test_the_signal_handlers_are_put_back():
         signal.raise_signal(signal.SIGTERM)
     assert stops == [1, 1]
     assert [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)] == before
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_whose_handler_has_not_run_ends_the_wait(run_steps, monkeypatch, capsys, signum):
+    # Python may only run the handler after the wait. Here the handler never does anything.
+    monkeypatch.setattr(Daemon, "shutdown", lambda self: None)
+    code = run_steps(lambda: signal.raise_signal(signum))
+    assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", "")
+
+
+def test_another_signal_leaves_it_serving(short_tmp, run_steps, capsys):
+    handled = []
+    answers = []
+
+    def ping_then_stop():
+        try:
+            answers.append(call("daemon.ping", {}, home=short_tmp))
+        finally:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    client = threading.Thread(target=ping_then_stop, daemon=True)
+    before = signal.signal(signal.SIGUSR1, lambda *_: handled.append(1))
+    try:
+        # It wakes up for SIGUSR1, then for the client, then for SIGTERM.
+        code = run_steps(lambda: signal.raise_signal(signal.SIGUSR1), client.start, lambda: None)
+    finally:
+        signal.signal(signal.SIGUSR1, before)
+    assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", "")
+    client.join(WAIT_SECONDS)
+    assert handled == [1]
+    assert answers == [PING_RESULT]
+
+
+def test_the_command_puts_the_handlers_and_the_wakeup_fd_back(run_steps):
+    signums = (signal.SIGINT, signal.SIGTERM)
+    handlers = [signal.getsignal(signum) for signum in signums]
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        sender.setblocking(False)
+        original = signal.set_wakeup_fd(sender.fileno())
+        try:
+            assert run_steps(lambda: signal.raise_signal(signal.SIGTERM)) == 0
+        finally:
+            after = signal.set_wakeup_fd(original)
+        assert after == sender.fileno()
+    assert [signal.getsignal(signum) for signum in signums] == handlers

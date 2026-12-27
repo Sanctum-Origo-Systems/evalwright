@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from evalwright.cli import main as main_module
-from evalwright.cli.client import DaemonNotRunningError, call
+from evalwright.cli.client import ClientError, DaemonNotRunningError, call
 from evalwright.cli.main import main
 from evalwright.config.load import load
 from evalwright.config.schema import ConfigError
@@ -184,10 +184,10 @@ def test_a_line_break_in_an_error_message_stays_on_one_line(serve, run_main, cap
         b"not json\n",
         b"\xff\n",
         b"[]\n",
-        b'{"rpc": "2.0", "id": 1}\n',
-        b'{"rpc": "2.0", "id": 1, "result": 7}\n',
-        b'{"rpc": "2.0", "id": 1, "error": "no"}\n',
-        b'{"rpc": "2.0", "id": 1, "result": {',
+        b'{"rpc": "2.0", "api": 1, "id": 1}\n',
+        b'{"rpc": "2.0", "api": 1, "id": 1, "result": 7}\n',
+        b'{"rpc": "2.0", "api": 1, "id": 1, "error": "no"}\n',
+        b'{"rpc": "2.0", "api": 1, "id": 1, "result": {',
         _error(1015),  # reserved: not one of the package's codes yet
     ],
 )
@@ -195,6 +195,14 @@ def test_no_usable_answer_is_exit_1(serve, run_main, capsys, answer):
     serve(answer)
     assert run_main() == 1
     assert "daemon" in _one_line(capsys)
+
+
+@pytest.mark.parametrize("body", [{"result": {}}, {"error": {"code": 1006, "message": "no"}}])
+@pytest.mark.parametrize("api", [{"api": 2}, {"api": True}, {"api": 1.0}, {}], ids=str)
+def test_an_answer_in_another_api_version_is_refused(short_tmp, serve, api, body):
+    serve(json.dumps({"rpc": "2.0", "id": 1} | api | body).encode() + b"\n")
+    with pytest.raises(ClientError, match="is not a JSON-RPC response"):
+        call("daemon.ping", {}, home=short_tmp)
 
 
 def test_a_connect_that_fails_otherwise_is_exit_1(run_main, monkeypatch, capsys):
