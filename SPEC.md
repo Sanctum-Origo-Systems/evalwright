@@ -870,14 +870,15 @@ Payload: canonical JSON (UTF-8, sorted keys, no spaces). Every kind carries `v` 
 fields. A `gate_decision`:
 
 ```json
-{"decision":"accepted","gate_id":12,"key_id":"9f2c...","kind":"gate_decision",
- "nonce":"<32 hex>","note_sha256":"e3b0...","task_id":7,"ts":1766160000,"v":1}
+{"artifacts":{"review.json":"<64 hex>","review.md":"<64 hex>"},"decision":"accepted",
+ "gate_id":12,"key_id":"9f2c...","kind":"gate_decision","nonce":"<32 hex>",
+ "note_sha256":"e3b0...","task_id":7,"ts":1766160000,"v":1}
 ```
 
 (Shown wrapped; the signed bytes are one line.)
 
 The kinds and their own fields: `gate_decision` (`gate_id`, `task_id`, `decision`,
-`note_sha256`), `label_change` (`task_id`, `from`, `to`), `label_at_add` (`spec_sha256`,
+`note_sha256`, `artifacts`), `label_change` (`task_id`, `from`, `to`), `label_at_add` (`spec_sha256`,
 `class`, `to`), `baseline_update` (`eval_run_id`, `baseline_sha256`: the sha256 of the new
 baseline that `evalwright eval --update-baseline` wrote to `<home>/evals/<run id>/
 baseline.json`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
@@ -888,10 +889,22 @@ transitions:
 
 | Kind | Its own check |
 |---|---|
-| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`) |
+| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged (a purged task is `INVALID_STATE`); `artifacts` names exactly the gate's artifacts and matches their files; for `accepted` its hashes also equal the `evidence_files` rows (a changed draft needs `edited`) |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on, and `to` is lower than the label derived for the source (a label at or above it needs no signature, so a signed one is refused) |
 | `baseline_update` | the eval run has ended (`eval_runs.ended_at` set), and the daemon's sha256 of `<home>/evals/<run id>/baseline.json` equals the payload's `baseline_sha256` (not `eval_runs.baseline_sha256`, which is the baseline the run was graded against). A run that didn't pass may still become the baseline: the signature is the owner's decision |
+
+**The signature covers the approved text.** `artifacts` maps the path of each of the gate's
+artifacts to its sha256. They are the class outputs in the `evidence_files` rows of the gate's
+attempt: every path except the runner's own `scores.json`, `trajectory.jsonl`, `run.json`,
+`grades.json` and `scope.json`. A gate has at least one. Paths are plain file names, compared
+exactly as stored. The hashes are of the files in `tasks/<id>/artifacts/`, where the user reads
+the draft and changes it for `edited`. `gate.list` returns the paths with their
+`evidence_files` hashes; the CLI hashes the files itself, prints each path and hash before it asks
+for the key, and signs those. The daemon hashes the files again for the decision and at every
+re-verification, following no symlink. A missing, unsafe or changed file fails, so a later edit
+needs a new decision. Only a purged task's files may be missing: one that's still there must
+match. So a purge sets `purged_at` before it deletes the first file.
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows
 are re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision that fails
