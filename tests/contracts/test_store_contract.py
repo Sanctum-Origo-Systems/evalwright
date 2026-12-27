@@ -3,13 +3,13 @@
 import json
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
 from evalwright.core.clock import Clock, FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import AuditEvent, TaskState
+from evalwright.core.types import AuditEvent, Identity, IdentityKind, TaskState
 from evalwright.store import db
 from evalwright.store.base import FakeStore, Store
 from evalwright.store.repo import SqliteStore
@@ -17,6 +17,8 @@ from evalwright.store.repo import SqliteStore
 TASK = 7
 OTHER_TASK = 8
 UNKNOWN_TASK = 99
+ATTEMPT = 41
+OTHER_ATTEMPT = 42
 
 
 @dataclass(frozen=True)
@@ -27,12 +29,14 @@ class Subject:
     seed: Callable[[int, TaskState], None]
     state: Callable[[int], TaskState | None]  # None if there is no such task
     events: Callable[[], list[AuditEvent]]  # oldest first
+    seed_attempt: Callable[[int, int], None]  # its ID, then its task's, already seeded
 
 
 @contextmanager
 def _fake(clock: Clock) -> Iterator[Subject]:
     store = FakeStore(clock)
-    yield Subject(store, store.seed, store.state, store.events)
+    # The fake keeps no attempts, so there is nothing to seed.
+    yield Subject(store, store.seed, store.state, store.events, lambda attempt_id, task_id: None)
 
 
 @contextmanager
@@ -56,7 +60,16 @@ def _sqlite(clock: Clock) -> Iterator[Subject]:
         def events() -> list[AuditEvent]:
             return [AuditEvent(*row) for row in conn.execute("SELECT * FROM audit ORDER BY seq")]
 
-        yield Subject(SqliteStore(conn, clock), seed, state, events)
+        def seed_attempt(attempt_id: int, task_id: int) -> None:
+            conn.execute(
+                "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, "
+                "state, started_at, evidence_dir) "
+                "VALUES (?, ?, ?, 1, 'fake', 'fake', '1.0.0', 'running', 0, 'e')",
+                (attempt_id, f"uid-{attempt_id}", task_id),
+            )
+            conn.commit()
+
+        yield Subject(SqliteStore(conn, clock), seed, state, events, seed_attempt)
 
 
 FACTORIES = [
@@ -187,3 +200,60 @@ def test_a_meta_that_is_not_json_changes_nothing(subject):
 
     assert subject.state(TASK) is TaskState.QUEUED
     assert subject.events() == before
+
+
+def _add_identities(subject: Subject, task_id: int, attempt_id: int) -> tuple[str, str]:
+    """Seed an attempt and add its two identities; return the worker's hash and the bridge's."""
+    subject.seed(task_id, TaskState.RUNNING)
+    subject.seed_attempt(attempt_id, task_id)
+    worker, bridge = f"worker-hash-{attempt_id}", f"bridge-hash-{attempt_id}"
+    subject.store.add_worker_identities(
+        owner="user",
+        task_id=task_id,
+        attempt_id=attempt_id,
+        token_hashes={IdentityKind.WORKER: worker, IdentityKind.WORKER_BRIDGE: bridge},
+        at=500,
+    )
+    return worker, bridge
+
+
+def test_an_added_identity_is_found_by_its_token_hash(subject):
+    hashes = _add_identities(subject, TASK, ATTEMPT)
+    worker, bridge = (subject.store.identity_by_token_hash(h) for h in hashes)
+    assert worker == Identity(
+        id=worker.id,
+        kind=IdentityKind.WORKER,
+        owner="user",
+        task_id=TASK,
+        attempt_id=ATTEMPT,
+        token_hash=hashes[0],
+        public_key=None,
+        key_id=None,
+        created_at=500,
+        revoked_at=None,
+    )
+    assert bridge == replace(
+        worker, id=bridge.id, kind=IdentityKind.WORKER_BRIDGE, token_hash=hashes[1]
+    )
+    assert worker.id != bridge.id
+    # A StrEnum equals its plain string, so the comparisons above don't cover the type.
+    assert type(worker.kind) is IdentityKind
+
+
+def test_an_unknown_token_hash_finds_nothing(subject):
+    _add_identities(subject, TASK, ATTEMPT)
+    assert subject.store.identity_by_token_hash("other") is None
+
+
+def test_revoking_changes_only_that_attempts_identities_and_only_once(subject):
+    hashes = _add_identities(subject, TASK, ATTEMPT)
+    others = _add_identities(subject, OTHER_TASK, OTHER_ATTEMPT)
+    find = subject.store.identity_by_token_hash
+    before = [find(h) for h in hashes]
+    others_before = [find(h) for h in others]
+
+    subject.store.revoke_identities(ATTEMPT, at=600)
+    subject.store.revoke_identities(ATTEMPT, at=700)
+
+    assert [find(h) for h in hashes] == [replace(i, revoked_at=600) for i in before]
+    assert [find(h) for h in others] == others_before
