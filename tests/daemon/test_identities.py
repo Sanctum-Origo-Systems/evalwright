@@ -163,6 +163,31 @@ def test_any_other_string_is_a_bad_token_and_writes_nothing(conn, store, tasks, 
     assert _rows(conn, "audit") == audit
 
 
+@pytest.mark.parametrize("token", [5, 0, True, False, 1.5, ["x"], [], {"a": 1}, {}])
+def test_a_token_that_is_not_a_string_is_a_bad_token(store, token):
+    with pytest.raises(EvalwrightError) as caught:
+        resolve(store, token)
+    assert caught.value.code is ErrorCode.BAD_TOKEN
+
+
+def test_a_token_whose_row_has_an_unknown_kind_is_a_bad_token(conn, store, tasks, clock):
+    runner, bridge = issue_tokens(store, tasks[ATTEMPT], ATTEMPT, clock)
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    with transaction(conn):
+        conn.execute("UPDATE identities SET kind = 'ghost' WHERE kind = 'worker'")
+    with pytest.raises(EvalwrightError) as caught:
+        resolve(store, runner)
+    assert caught.value.code is ErrorCode.BAD_TOKEN
+    assert resolve(store, bridge).kind is IdentityKind.WORKER_BRIDGE
+
+
+def test_a_database_error_is_not_a_bad_token(conn, store, tasks, clock):
+    runner, _ = issue_tokens(store, tasks[ATTEMPT], ATTEMPT, clock)
+    conn.execute("DROP TABLE identities")
+    with pytest.raises(sqlite3.OperationalError):
+        resolve(store, runner)
+
+
 def test_a_row_with_another_hash_is_a_bad_token(store, tasks, clock, monkeypatch):
     """``resolve`` compares the hashes itself, whatever row the store's lookup returns."""
     runner, bridge = issue_tokens(store, tasks[ATTEMPT], ATTEMPT, clock)

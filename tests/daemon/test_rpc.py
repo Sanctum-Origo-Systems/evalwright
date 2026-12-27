@@ -187,6 +187,11 @@ def test_a_token_never_gets_user_scope(kind):
     _assert_error(rpc.dispatch(_request(), _identity(kind)), 1001)
 
 
+def test_a_token_that_cannot_be_looked_up_is_refused_not_ignored():
+    line = _line(params={"auth": {"token": "unknown"}})
+    _assert_error(rpc.handle_line(line, USER), 1002)
+
+
 def test_the_scopes_match_the_spec_table():
     text = SPEC.read_text(encoding="utf-8")
 

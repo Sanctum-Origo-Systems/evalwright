@@ -1,7 +1,7 @@
-"""The JSON-RPC protocol: reading lines, checking scope and calling handlers.
+"""The JSON-RPC protocol: reading lines, checking the caller and calling handlers.
 
 Nothing here knows about sockets, the store or the clock. The server reads each request with
-``read_line`` and answers it with ``handle_line``.
+``read_line`` and answers it with ``handle_line``, which it gives a way to look up a token.
 """
 
 import json
@@ -13,7 +13,7 @@ from typing import BinaryIO
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Identity, IdentityKind
-from evalwright.daemon.scopes import SCOPES
+from evalwright.daemon.scopes import SCOPES, authorize
 
 # JSON-RPC's own codes. The package's are in ErrorCode.
 PARSE_ERROR = -32700
@@ -37,6 +37,10 @@ METHOD_SCOPES: dict[str, frozenset[IdentityKind]] = {
 }
 
 
+class InvalidParamsError(Exception):
+    """Raised by a handler for params it can't use. The caller gets the message."""
+
+
 @dataclass(frozen=True)
 class _Method:
     handler: Handler
@@ -49,26 +53,53 @@ _methods: dict[str, _Method] = {}
 def register(name: str, handler: Handler, scopes: Iterable[IdentityKind]) -> None:
     """Add a method that the identity kinds in ``scopes`` may call.
 
-    For a method in ``METHOD_SCOPES``, ``scopes`` replaces what the table says.
+    For a method in ``METHOD_SCOPES``, ``scopes`` isn't used: ``authorize`` decides who may call
+    it.
     """
     _methods[name] = _Method(handler, frozenset(scopes))
+
+
+def is_known(name: str) -> bool:
+    """Whether ``name`` is a method's, built or not, rather than any text from a caller."""
+    return name in METHOD_SCOPES or name in _methods
 
 
 def dispatch(request: object, identity: Identity) -> dict[str, object]:
     """Answer one parsed request, made as ``identity``.
 
-    Scope is checked before the handler is looked up, so a method the caller may not call is
-    ``FORBIDDEN_SCOPE`` whether or not it has a handler. Only a name that is neither in
-    ``METHOD_SCOPES`` nor registered, or one the caller may call that has no handler yet, is
-    "method not found".
+    The caller is checked before the handler is looked up, so a method it may not call is
+    ``FORBIDDEN_SCOPE`` whether or not it has a handler. "Method not found" is only for a method
+    the caller may call that has no handler yet, and for an unknown name in a call without a
+    token.
 
     Refusals: this function has no store, so it writes no audit row. The server must check each
-    response for ``error.code == 1001`` (``FORBIDDEN_SCOPE``) and write the ``refused`` audit
-    row itself, from the request and identity it already holds.
+    response for the codes ``FORBIDDEN_SCOPE`` and ``BAD_TOKEN`` and write the ``refused`` audit
+    row itself.
 
-    A handler reports a failure by raising ``EvalwrightError``. Anything else it raises is a bug
-    and propagates.
+    A handler reports a failure by raising ``EvalwrightError`` or ``InvalidParamsError``.
+    Anything else it raises is a bug and propagates.
     """
+    invalid = _envelope_error(request)
+    if invalid is not None:
+        return invalid
+    request_id, name, params = request.get("id"), request["method"], request.get("params", {})
+    try:
+        _check_caller(identity, name, params if isinstance(params, dict) else {})
+        method = _methods.get(name)
+        if method is None:
+            return _error(request_id, METHOD_NOT_FOUND, "method not found")
+        if not isinstance(params, dict):
+            return _error(request_id, INVALID_PARAMS, "params is not an object")
+        result = method.handler(params, identity)
+    except InvalidParamsError as error:
+        return _error(request_id, INVALID_PARAMS, str(error))
+    except EvalwrightError as error:
+        return _failure(request_id, error)
+    return _response(request_id, "result", result)
+
+
+def _envelope_error(request: object) -> dict[str, object] | None:
+    """The answer to a request that is malformed outside its ``params``, or None."""
     if not isinstance(request, dict):
         return _error(None, INVALID_REQUEST, "the request is not a JSON object")
     request_id = request.get("id")
@@ -76,30 +107,32 @@ def dispatch(request: object, identity: Identity) -> dict[str, object]:
         return _error(None, INVALID_REQUEST, "id is not a string, a number or null")
     if request.get("rpc") != "2.0":
         return _error(request_id, INVALID_REQUEST, 'rpc is not "2.0"')
-    name = request.get("method")
-    if not isinstance(name, str):
+    if not isinstance(request.get("method"), str):
         return _error(request_id, INVALID_REQUEST, "method is missing or not a string")
     api = request.get("api", API_VERSION)
     if type(api) is not int or api != API_VERSION:  # in Python True == 1 and 1.0 == 1
         message = f"this daemon speaks API version {API_VERSION} only"
         return _error(request_id, ErrorCode.SCHEMA_MISMATCH, message)
+    return None
 
-    method = _methods.get(name)
-    scopes = method.scopes if method else METHOD_SCOPES.get(name)
-    if scopes is not None and identity.kind not in scopes:
-        message = "this identity may not call this method"
-        return _error(request_id, ErrorCode.FORBIDDEN_SCOPE, message)
-    if method is None:
-        return _error(request_id, METHOD_NOT_FOUND, "method not found")
 
-    params = request.get("params", {})
-    if not isinstance(params, dict):
-        return _error(request_id, INVALID_PARAMS, "params is not an object")
-    try:
-        result = method.handler(params, identity)
-    except EvalwrightError as error:
-        return _error(request_id, error.code, error.message or error.code.name, error.data)
-    return _response(request_id, "result", result)
+def _check_caller(identity: Identity, name: str, params: dict[str, object]) -> None:
+    """Return if ``identity`` may make this call, else raise ``BAD_TOKEN`` or ``FORBIDDEN_SCOPE``.
+
+    A revoked token is a bad one whatever its scope, except on ``worker.finish``: there the table
+    in SPEC.md#workerfinish refuses a bridge token and another attempt's token by scope first.
+    """
+    revoked = identity.revoked_at is not None
+    if not revoked or name == "worker.finish":
+        method = _methods.get(name)
+        if method is not None and name not in METHOD_SCOPES:
+            if identity.kind not in method.scopes:
+                message = "this identity may not call this method"
+                raise EvalwrightError(ErrorCode.FORBIDDEN_SCOPE, message)
+        elif name in METHOD_SCOPES or identity.token_hash is not None:
+            authorize(identity, name, params)  # it refuses a token on an unknown name too
+    if revoked:
+        raise EvalwrightError(ErrorCode.BAD_TOKEN, "the token was revoked")
 
 
 def read_line(stream: BinaryIO) -> bytes | None:
@@ -120,11 +153,20 @@ def read_line(stream: BinaryIO) -> bytes | None:
     return line
 
 
-def handle_line(line: bytes, identity: Identity) -> dict[str, object]:
+def _refuse_token(token: object) -> Identity:
+    raise EvalwrightError(ErrorCode.BAD_TOKEN, "unknown token")
+
+
+def handle_line(
+    line: bytes, identity: Identity, resolve: Callable[[object], Identity] = _refuse_token
+) -> dict[str, object]:
     """Answer one raw request line, as ``read_line`` returns it.
 
-    See ``dispatch`` for what the server does about a refusal. A refused line did parse, so the
-    server can read the method's name from it.
+    A call without a token is made as ``identity``. For any other, ``resolve`` gets the token,
+    which can be any JSON value but null, and returns the caller or raises ``BAD_TOKEN``.
+
+    See ``dispatch`` for what the server does about a refusal. A refused line did parse and its
+    method is a string, but maybe not a known name: the token is checked first.
     """
     if len(line) > MAX_LINE_BYTES:
         message = f"the request is over {MAX_LINE_BYTES} bytes"
@@ -134,7 +176,30 @@ def handle_line(line: bytes, identity: Identity) -> dict[str, object]:
         request = json.loads(line.decode("utf-8"), parse_constant=_refuse_constant)
     except (ValueError, RecursionError):  # RecursionError: nested too deeply
         return _error(None, PARSE_ERROR, "the request is not valid UTF-8 JSON")
+    invalid = _envelope_error(request)
+    if invalid is not None:
+        return invalid
+    try:
+        token = _token(request)
+        if token is not None:
+            identity = resolve(token)
+    except EvalwrightError as error:
+        return _failure(request.get("id"), error)
     return dispatch(request, identity)
+
+
+def _token(request: dict[str, object]) -> object:
+    """The request's ``params.auth.token``, of whatever type, or None if it has none.
+
+    Raises ``BAD_TOKEN`` for an ``auth`` that isn't an object.
+    """
+    params = request.get("params")
+    if not isinstance(params, dict) or "auth" not in params:
+        return None
+    auth = params["auth"]
+    if not isinstance(auth, dict):
+        raise EvalwrightError(ErrorCode.BAD_TOKEN, "auth is not an object")
+    return auth.get("token")
 
 
 def _refuse_constant(name: str) -> None:
@@ -160,6 +225,10 @@ def _error(
     if allowed:
         error["data"] = allowed
     return _response(request_id, "error", error)
+
+
+def _failure(request_id: object, error: EvalwrightError) -> dict[str, object]:
+    return _error(request_id, error.code, error.message or error.code.name, error.data)
 
 
 def _ping(params: dict[str, object], identity: Identity) -> dict[str, object]:
