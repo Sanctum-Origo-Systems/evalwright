@@ -1,0 +1,104 @@
+"""The peer UID readers (SPEC.md#identities-and-scopes)."""
+
+import errno
+import os
+import socket
+import struct
+import sys
+
+import pytest
+
+from evalwright.daemon import peer
+
+UID = 4242
+UCRED = struct.pack("iII", 101, UID, 303)
+
+
+def _xucred(version: int = 0) -> bytes:
+    """A macOS ``struct xucred``, with its two bytes of padding before the 16 groups."""
+    return struct.pack("=IIh2x16I", version, UID, 2, 501, 502, *[0] * 14)
+
+
+class FakeSocket:
+    """A socket whose ``getsockopt`` returns or raises ``result`` and records its calls."""
+
+    def __init__(self, result: bytes | OSError):
+        self.result = result
+        self.calls = []
+
+    def getsockopt(self, level, option, size):
+        self.calls.append((level, option, size))
+        if isinstance(self.result, OSError):
+            raise self.result
+        return self.result
+
+
+def test_each_end_of_a_socket_pair_reads_this_user():
+    ends = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with ends[0], ends[1]:
+        assert [peer.peer_uid(end) for end in ends] == [os.getuid()] * 2
+
+
+def test_a_socket_without_a_peer_is_an_error():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, pytest.raises(OSError):
+        peer.peer_uid(sock)
+
+
+def test_linux_reads_the_uid_field():
+    sock = FakeSocket(UCRED)
+    assert peer.linux_peer_uid(sock) == UID
+    assert sock.calls == [(socket.SOL_SOCKET, peer.SO_PEERCRED, 12)]
+
+
+def test_linux_no_peer_uid_is_an_error():
+    with pytest.raises(OSError):
+        peer.linux_peer_uid(FakeSocket(struct.pack("iII", 0, 0xFFFF_FFFF, 0xFFFF_FFFF)))
+
+
+def test_macos_reads_the_uid_field():
+    sock = FakeSocket(_xucred())
+    assert peer.macos_peer_uid(sock) == UID
+    assert sock.calls == [(0, 1, 76)]
+
+
+def test_macos_unknown_version_is_an_error():
+    with pytest.raises(OSError):
+        peer.macos_peer_uid(FakeSocket(_xucred(version=1)))
+
+
+@pytest.mark.parametrize(
+    ("reader", "full"), [(peer.linux_peer_uid, UCRED), (peer.macos_peer_uid, _xucred())]
+)
+@pytest.mark.parametrize("keep", [0, 8, -1])  # 8 bytes hold the whole UID field in both layouts
+def test_a_truncated_result_is_an_error(reader, full, keep):
+    with pytest.raises(OSError):
+        reader(FakeSocket(full[:keep]))
+
+
+@pytest.mark.parametrize("reader", [peer.linux_peer_uid, peer.macos_peer_uid])
+def test_a_getsockopt_failure_reaches_the_caller(reader):
+    with pytest.raises(OSError) as caught:
+        reader(FakeSocket(OSError(errno.ENOTCONN, "not connected")))
+    assert caught.value.errno == errno.ENOTCONN
+
+
+@pytest.mark.parametrize(
+    ("platform", "result", "requested"),
+    [
+        ("linux", UCRED, (socket.SOL_SOCKET, peer.SO_PEERCRED)),
+        ("darwin", _xucred(), (peer.SOL_LOCAL, peer.LOCAL_PEERCRED)),
+    ],
+)
+def test_the_default_reader_follows_the_platform(monkeypatch, platform, result, requested):
+    monkeypatch.setattr(sys, "platform", platform)
+    sock = FakeSocket(result)
+    assert peer.peer_uid(sock) == UID
+    assert [call[:2] for call in sock.calls] == [requested]
+
+
+def test_an_unsupported_platform_is_an_error(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    sock = FakeSocket(UCRED)
+    with pytest.raises(OSError):
+        peer.peer_uid(sock)
+    assert sock.calls == []
