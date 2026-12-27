@@ -1,8 +1,8 @@
 """Claude Code's stream and hook lines as a trajectory.
 
 SPEC.md#claude-code-stream-map says how the stream is read, SPEC.md#trajectory-lines how each
-line is written. ``retry`` lines, the summary's counters and ``tests_before_done`` aren't built
-here. Nor is a hook or sandbox ``refusal``: SPEC.md doesn't pin where one goes.
+line is written. ``trajectory_counters.py`` adds the ``retry`` lines and the summary. A hook or
+sandbox ``refusal`` isn't built: SPEC.md doesn't pin where one goes.
 """
 
 import json
@@ -15,11 +15,10 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from evalwright.adapters.base import Trajectory
+from evalwright.adapters.base import UNAVAILABLE, Trajectory
 from evalwright.adapters.redact import redact_args
+from evalwright.adapters.trajectory_counters import Call, add_retries, summarize
 from evalwright.core.errors import ErrorCode
-
-UNAVAILABLE = "unavailable"
 
 # The largest count or sum of counts. A larger one is treated like a missing one.
 _MAX_COUNT = 2**53
@@ -49,7 +48,10 @@ type _Line = dict[str, object]
 
 @dataclass(frozen=True)
 class StreamTrajectory(Trajectory):
-    """A trajectory, and what the runner has to know about the run besides its lines."""
+    """A trajectory, and what the runner has to know about the run besides its lines.
+
+    ``complete`` and ``caps_hit`` always equal the summary's.
+    """
 
     complete: int  # 0 when the stream has no final `result` event, else 1
     caps_hit: Literal["turns"] | None  # "turns" means the turn cap, whatever the exit code
@@ -102,17 +104,18 @@ def to_trajectory(
 
     lines: list[_Line] = []
     complete = 0
-    caps_hit: Literal["turns"] | None = None
     for position, event in enumerate(events):
         t_ms = _t_ms(event, start)
         for line in _event_lines(position, event, index, task_dir, secret_values):
             lines.append({"v": 1, "seq": len(lines) + 1, "t_ms": t_ms, **line})
-            if line["type"] == "cap_hit":
-                caps_hit = "turns"
         # A run that goes on after a `result` needs another one.
         if event.get("type") in ("assistant", "user", "result"):
             complete = int(event["type"] == "result")
-    return StreamTrajectory(tuple(lines), complete, caps_hit, _join(hook_lines, index))
+    calls = _calls(events)
+    lines = add_retries(lines, calls)
+    summary = summarize(lines, calls, source="claude_stream", complete=complete)
+    hooks = _join(hook_lines, index)
+    return StreamTrajectory(tuple(lines), complete, summary["caps_hit"], hooks, summary=summary)
 
 
 def to_jsonl(trajectory: Trajectory) -> bytes:
@@ -224,6 +227,19 @@ def _event_lines(
             "input_tokens": UNAVAILABLE if UNAVAILABLE in counts else _count(sum(counts)),
             "output_tokens": _count(turn.usage.get("output_tokens")),
         }
+
+
+def _calls(events: list[_Line]) -> list[Call]:
+    """The call behind each ``tool_call`` and ``subagent`` line, in the order of the lines.
+
+    It holds the full input, which must never be stored or logged.
+    """
+    return [
+        (_text(block.get("name")), block.get("input"))
+        for event in events
+        for block in _blocks(event) or ()
+        if _is_call(event, block)
+    ]
 
 
 def _call_line(
