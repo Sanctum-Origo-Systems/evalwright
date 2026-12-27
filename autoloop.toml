@@ -73,5 +73,34 @@ max_mutants = 60
 timeout = 60
 threshold = 80
 
+[eval]
+# `autoloop eval` reports AutoLoop's own build metrics (first-try success, retries, fix-ups,
+# review rounds) per module. Longest matching prefix wins; anything else counts as "other".
+fixup_ignore = ["uv.lock"]
+module_prefixes = [
+  "src/evalwright/core/",
+  "src/evalwright/config/",
+  "src/evalwright/store/",
+  "src/evalwright/daemon/",
+  "src/evalwright/security/",
+  "src/evalwright/worker/",
+  "src/evalwright/adapters/",
+  "src/evalwright/drivers/",
+  "src/evalwright/classes/",
+  "src/evalwright/retention/",
+  "src/evalwright/audit/",
+  "src/evalwright/mcp/",
+  "src/evalwright/platform/",
+  "src/evalwright/doctor/",
+  "src/evalwright/reset/",
+  "src/evalwright/cli/",
+  "evals/",
+  "scripts/",
+  "tests/",
+]
+
 [jev]
+# Off for anyone who clones the repo. To shadow locally, set two env vars (never in the repo):
+#   JEV_MODE=shadow          logs a Jev prediction next to each triage and auto-merge decision, changes nothing
+#   OPENROUTER_API_KEY=...   the key Jev calls OpenRouter with
 mode = "off"
