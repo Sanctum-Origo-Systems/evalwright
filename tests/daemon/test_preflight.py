@@ -270,8 +270,35 @@ def test_a_fixture_is_fetched_into_the_work_folder(tmp_path, task_dir):
             ),
             "fixture_manifest",
         ),
+        (
+            EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": 7}),
+            "fetch_source",
+        ),
+        (
+            EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": ""}),
+            "fetch_source",
+        ),
+        (
+            EvalwrightError(
+                ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": f"https://example.com/{MARKER}"}
+            ),
+            "fetch_source",
+        ),
+        (
+            EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": "x\udcff"}),
+            "fetch_source",
+        ),
     ],
-    ids=["no-data", "os-error", "no-check", "names-its-check"],
+    ids=[
+        "no-data",
+        "os-error",
+        "no-check",
+        "names-its-check",
+        "number",
+        "empty",
+        "url",
+        "lone-surrogate",
+    ],
 )
 def test_a_failed_fetch_fails_the_task(tmp_path, task_dir, error, name):
     _assert_fails(tmp_path, task_dir, _checks(Driver(_raiser(error))), name)
@@ -407,3 +434,49 @@ def test_a_folder_that_cannot_be_read_fails_the_git_check(task_dir, monkeypatch)
     check = no_git_in_work(TASK, task_dir)
     assert (check.ok, check.name) == (False, "no_git_in_work")
     assert MARKER not in check.hint
+
+
+class _UntypedEntry:
+    """An entry of a listing without types, in a folder where a ``stat`` is refused."""
+
+    def __init__(self, entry):
+        self.name, self.path = entry.name, entry.path
+
+    def is_dir(self, *, follow_symlinks=True):
+        raise PermissionError(MARKER)
+
+
+class _Listing:
+    """Stands in for what ``os.scandir`` returns: an iterator that is a context manager."""
+
+    def __init__(self, entries):
+        self._entries = iter(entries)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._entries)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return None
+
+
+def test_an_entry_whose_type_cannot_be_read_fails_the_git_check(task_dir, monkeypatch):
+    locked = task_dir / "work/locked"
+    (locked / "sub/.git").mkdir(parents=True)  # not visible: sub can't be told to be a folder
+    scandir = os.scandir
+
+    def untyped(path):
+        if Path(path) != locked:
+            return scandir(path)
+        with scandir(path) as entries:
+            return _Listing([_UntypedEntry(entry) for entry in entries])
+
+    monkeypatch.setattr(os, "scandir", untyped)
+    check = no_git_in_work(TASK, task_dir)
+    assert (check.ok, check.name) == (False, "no_git_in_work")
+    assert check.hint and MARKER not in check.hint

@@ -6,6 +6,7 @@ wrote, so it goes after it.
 """
 
 import os
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -26,6 +27,8 @@ PreflightCheck = Callable[[Task, Path], Check]
 
 _FETCH_SOURCE = "fetch_source"  # data.check of each check below
 _NO_GIT_IN_WORK = "no_git_in_work"
+
+_CHECK_NAME = re.compile(r"[a-z0-9_]{1,64}")  # what a driver may name its check
 
 
 class Preflight:
@@ -53,8 +56,9 @@ class Preflight:
 def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DRIVERS) -> Check:
     """Empty ``work/`` in the task folder ``path``, and fetch the task's source into it.
 
-    If the driver's error names a check, the result has that name. A hint never holds an error's
-    text, because it may name a path. A task without a source fails, as no driver handles it.
+    If the driver's error names a check, the result has that name. The name is stored, so any
+    other text there is not used. A hint never holds an error's text, because it may name a path.
+    A task without a source fails, as no driver handles it.
     """
     source = task.source
     driver = None
@@ -70,7 +74,8 @@ def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DR
         driver.fetch(source, path / "work")
     except EvalwrightError as error:
         check = (error.data or {}).get("check")
-        name = check if isinstance(check, str) and check else _FETCH_SOURCE
+        named = isinstance(check, str) and _CHECK_NAME.fullmatch(check)
+        name = check if named else _FETCH_SOURCE
         return Check(False, name, "the driver can't serve the task's source")
     except OSError:
         return Check(False, _FETCH_SOURCE, "the task's source can't be read or written")
@@ -91,13 +96,15 @@ def no_git_in_work(task: Task, path: Path) -> Check:
 
 
 def _holds_git(folder: Path) -> bool:
-    def refuse(error: OSError) -> None:
-        raise error  # by default, os.walk skips what it can't read
-
-    if folder.is_symlink():  # os.walk would follow this one
+    if folder.is_symlink():  # os.scandir would follow this one
         raise NotADirectoryError
-    return any(
-        name.casefold() == ".git"
-        for _, folders, files in os.walk(folder, onerror=refuse)
-        for name in (*folders, *files)  # a symlink to a folder is in folders, but isn't walked
-    )
+    unread = [os.fspath(folder)]  # not a recursive function: a tree may be nested deeply
+    while unread:
+        with os.scandir(unread.pop()) as entries:
+            for entry in entries:
+                if entry.name.casefold() == ".git":
+                    return True
+                # This may raise. os.walk would take the entry for a file then.
+                if entry.is_dir(follow_symlinks=False):
+                    unread.append(entry.path)
+    return False
