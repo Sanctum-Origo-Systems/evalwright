@@ -351,3 +351,58 @@ def test_an_unexpected_internal_error_fails_instead_of_raising(monkeypatch):
     monkeypatch.setattr(graders, "_issue_comments", broken)
     result = _grade("planted_found", CASES / "known-pass")
     assert not result.passed and result.value == 0.0 and "RuntimeError" in result.detail
+
+
+def _key_with(tmp_path: Path, mutate) -> Path:
+    expected = json.loads((FIXTURE / "expected.json").read_text())
+    mutate(expected)
+    folder = tmp_path / "mr-none-check"
+    folder.mkdir(parents=True)
+    (folder / "expected.json").write_text(json.dumps(expected))
+    (folder / "pr.json").write_bytes((FIXTURE / "pr.json").read_bytes())
+    return folder
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda key: key.update(schema="expected.v2"),
+        lambda key: key.update(extra=1),
+        lambda key: key.pop("nits"),
+        lambda key: key.update(
+            nits=[{"id": "n", "file": "src/greet.py", "lines": [23, 23], "x": 1}]
+        ),
+        lambda key: key.update(nits=[{"id": 5, "file": "src/greet.py", "lines": [23, 23]}]),
+        lambda key: key.update(nits=[{"id": "n", "file": "../greet.py", "lines": [23, 23]}]),
+        lambda key: key.update(nits="none"),
+    ],
+)
+@pytest.mark.parametrize("name", ["planted_found", "distractor_not_flagged"])
+def test_an_answer_key_off_expected_v1_fails(name, mutate, tmp_path):
+    fixture = _key_with(tmp_path / "key", mutate)
+    result = _grade(name, _evidence(tmp_path, [_comment(25, "major", "None")]), fixture)
+    assert not result.passed and result.value == 0.0 and "expected.json" in result.detail
+
+
+def test_scope_with_another_schema_name_fails(tmp_path):
+    scope = {"schema": "scope.v2", "before": {}, "after": {}}
+    result = _grade("scope", _evidence(tmp_path, scope=scope))
+    assert not result.passed and "scope.v1" in result.detail
+
+
+@pytest.mark.parametrize("change", [{"comments": {}}, {"comments": "none"}, {"source": 7}])
+def test_schema_rejects_wrong_typed_top_level_fields(change, tmp_path):
+    evidence = _evidence(tmp_path, [])
+    review = json.loads((evidence / "review.json").read_text()) | change
+    (evidence / "review.json").write_text(json.dumps(review))
+    assert not _grade("schema", evidence).passed
+
+
+def test_schema_on_a_real_task_without_pr_json(tmp_path):
+    real = tmp_path / "no-fixture"
+    real.mkdir()
+    evidence = _evidence(tmp_path, [])
+    assert _grade("schema", evidence, real).passed
+    review = json.loads((evidence / "review.json").read_text()) | {"source": 7}
+    (evidence / "review.json").write_text(json.dumps(review))
+    assert not _grade("schema", evidence, real).passed
