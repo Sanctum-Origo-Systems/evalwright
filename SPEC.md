@@ -136,7 +136,8 @@ never print artifact content or a secret.
 
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
 `add research|plan "<text>"` and `add mr <url>` (FR-11, FR-12, FR-13), `status`, `show <id>`,
-`cancel <id>` (FR-13), `gates`, `approve <id>`, `reject <id>` (FR-14), `label <id> <label>`
+`cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
+(FR-14), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
 `doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
 internal `mcp worker` (FR-6) and `hook <event>` (FR-8), and in Phase 4 `service install|remove`
@@ -249,7 +250,9 @@ they never open a user gate.
 
 - Every transition is one SQLite transaction that checks the old state, updates it and writes
   the audit row. Zero rows updated is `INVALID_STATE`.
-- A rejected gate still ends in `done`; the decision row says `rejected`.
+- A gate decision is `accepted`, `edited` (accepted after the user changed the draft by hand,
+  `evalwright approve <id> --edited`) or `rejected` (`evalwright reject <id>`). All three are
+  signed and end in `done`; the decision row says which.
 - A stored decision that fails verification marks the gate `tampered`: the task stays in
   `waiting_gate`, status shows `TAMPERED`, and only a new signed decision moves it. That decision
   is verified like any other and accepted on the `tampered` gate.
@@ -260,8 +263,10 @@ they never open a user gate.
   that never finished (`worker_lost`, `lease_lost`) is retried, because it produced no graded
   run.
 - **Every real class declares a gate.** A real task's attempt with outcome `ok` always carries a
-  gate request and goes to `waiting_gate`; one without is an output check failure (retryable).
-  So a real task reaches `done` only through a decided gate.
+  gate request and goes to `waiting_gate`. A finish without one isn't rejected by the API:
+  `finalize()` records it as outcome `error` with `error_code` `gate_request`, an output check
+  failure, and applies the retry rule. So a real task reaches `done` only through a decided
+  gate.
 
 ## Leases, retries and caps
 
@@ -279,8 +284,13 @@ they never open a user gate.
   [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, transient provider
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
   spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
-- An expired lease ends its attempt as `worker_lost` and applies the retry rule, check and update
-  in one transaction, so a second daemon start can't requeue twice.
+- **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired:
+  `lease_lost` if the lease's `holder_pid` is still alive (that worker will get `LEASE_LOST` and
+  stop), `worker_lost` if it isn't. Both delete the lease row, revoke the token and apply the
+  retry rule, check and update in one transaction, so a second daemon start can't requeue
+  twice.
+- **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry. A
+  replacement attempt can't get a lease until the old row is gone.
 - A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
   harness process group and exits without writing state.
 - A SIGKILLed daemon leaves the worker running; after restart its next heartbeat succeeds.
@@ -291,8 +301,10 @@ they never open a user gate.
   `start_new_session=True`), waits 10 s, then SIGKILL. No child survives.
 - Every way an attempt ends revokes its worker token. The token's row keeps its hash and
   attempt ID.
-- Cancelling a running task moves it to `cancelled`, the runner kills the harness group and
-  sends `worker.finish` with outcome `cancelled`; no gate, no retry.
+- Cancelling a running task moves it to `cancelled` and has the runner kill the harness group.
+  The attempt keeps its lease and token until the runner sends `worker.finish` with outcome
+  `cancelled` (evidence staged as for every outcome), or until the lease expires. `finalize()`
+  then records the attempt and leaves the task `cancelled`: no gate, no retry.
 
 ## worker.finish and finalize
 
@@ -328,8 +340,9 @@ Payload (`params`):
 - `grades` is required on a fixture task, for every outcome; a grader whose input is missing is
   sent with `passed: false` and a `detail` saying why. On a real task it holds the graders that
   need no answer key.
-- `gate` is required on a real task with outcome `ok` and sent on no other; its artifacts are a
-  subset of the evidence paths. A fixture task sending `gate` gets `INVALID_STATE`.
+- `gate` belongs on a real task with outcome `ok` and on no other; its artifacts are a subset of
+  the evidence paths. A real `ok` finish without it is recorded as `error` (`gate_request`, see
+  [Task lifecycle](#task-lifecycle)). A fixture task sending `gate` gets `INVALID_STATE`.
 - Result: `{state, gate_id?, terminal_reason}`.
 
 `attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
@@ -378,8 +391,9 @@ Every other call with a revoked token is `BAD_TOKEN`.
 4. One transaction: `evidence_files` rows, usage, the `trajectory_summaries` row, score rows,
    `grader_results` rows (with the task's `eval_run_id`, NULL on a real task), then the gate, or
    `graded`, or the failure state with the retry rule (a cancelled task stays `cancelled`),
-   `attempts.terminal_reason`, and the `attempt_results` row with the result and
-   `request_sha256` (sha256 of the canonical params without `auth`).
+   `attempts.terminal_reason` and `state`, the deletion of the attempt's lease row, and the
+   `attempt_results` row with the result and `request_sha256` (sha256 of the canonical params
+   without `auth`).
 5. Revoke the worker token, after the commit. On restart, any attempt with a terminal reason gets
    its token revoked.
 

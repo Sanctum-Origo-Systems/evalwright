@@ -4,6 +4,8 @@ import re
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 SPEC = Path(__file__).resolve().parents[1] / "SPEC.md"
 
 
@@ -91,12 +93,8 @@ def test_audit_is_append_only():
         ("0" * 64, "a" * 64),
     )
     for statement in ("UPDATE audit SET action = 'x'", "DELETE FROM audit"):
-        try:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             db.execute(statement)
-        except sqlite3.IntegrityError as exc:
-            assert "append-only" in str(exc)
-        else:
-            raise AssertionError(f"{statement} was allowed")
 
 
 def test_task_states_in_the_schema_match_the_lifecycle():
@@ -125,10 +123,14 @@ def test_terminal_reasons_map_to_attempt_states():
 
 
 def test_auth_paths_agree():
-    text = SPEC.read_text()
-    config = _sections(text)["Config"]
-    assert re.search(r"auth: (\w+)", config).group(1) in {"subscription_login", "cloud_profile"}
-    assert "'subscription_login' | 'cloud_profile'" in _schema_sql()
+    config = _sections(SPEC.read_text())["Config"]
+    named = re.search(r"An endpoint's `auth` is (.*?);", config, re.S)
+    assert named, "the Config section no longer names the auth values"
+    names = set(re.findall(r"`(\w+)` \(", named.group(1)))
+    selftests = re.search(r"CREATE TABLE selftests \((.*?)\) STRICT;", _schema_sql(), re.S)
+    auth_path = re.search(r"auth_path TEXT NOT NULL,\s*--(.*)", selftests.group(1))
+    assert names == set(re.findall(r"'(\w+)'", auth_path.group(1)))
+    assert set(re.findall(r"auth: (\w+)", config)) <= names
 
 
 def test_internal_links_resolve():
