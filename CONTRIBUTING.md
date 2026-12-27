@@ -27,8 +27,3 @@ to be released, and tags that commit only if the run is green. A pull request th
 that behaves differently on macOS (Keychain, sockets, signals, starting processes, file handling, git
 over SSH) gets the `macos-check` label: it merges without waiting, then the maintainer starts the
 same run on `main`. If that run fails, merging stops until it's fixed.
-
-A pull request that changes something that behaves differently on macOS, such as the Keychain,
-sockets, signals, starting processes, file handling or git over SSH, gets the label `macos-check`.
-It merges without waiting, and the maintainer then starts the same run on `main`. If that fails,
-nothing else merges until it's fixed.
