@@ -1,6 +1,7 @@
 """Claude Code's stream and hook lines as trajectory lines. The streams are synthetic."""
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -11,7 +12,8 @@ from evalwright.adapters.base import Trajectory
 from evalwright.adapters.claude_stream import StreamTrajectory, to_jsonl, to_trajectory
 from evalwright.core.errors import ErrorCode
 
-STREAMS = Path(__file__).resolve().parents[1] / "fixtures/streams"
+ROOT = Path(__file__).resolve().parents[2]
+STREAMS = ROOT / "tests/fixtures/streams"
 TASK = "/srv/example/tasks/7"
 USAGE = {
     "input_tokens": 2,
@@ -112,6 +114,51 @@ def test_a_recording_gives_its_golden_trajectory_byte_for_byte(name, tmp_path):
     assert to_jsonl(trajectory) == golden.read_bytes()
     assert (trajectory.complete, trajectory.error_code) == (1, None)
     assert trajectory.caps_hit == ("turns" if name == "termination" else None)
+
+
+@pytest.mark.parametrize(
+    ("name", "counted"),
+    [
+        ("normal", {"turns": 4, "tool_calls": 4, "unknown_events": 1, "wall_ms": 6658}),
+        (
+            "multitool",
+            {"turns": 5, "tool_calls": 7, "refusals": 1, "unknown_events": 4, "wall_ms": 9148},
+        ),
+        (
+            "termination",
+            {
+                "turns": 3,
+                "tool_calls": 3,
+                "caps_hit": "turns",
+                "unknown_events": 1,
+                "wall_ms": 5237,
+            },
+        ),
+    ],
+)
+def test_a_recording_gives_its_summary_with_the_keys_of_the_spec(name, counted, tmp_path):
+    hooks = tmp_path / "hooks.jsonl"
+    hooks.touch()
+    trajectory = to_trajectory(STREAMS / f"claude-code-2.1.358-{name}.jsonl", hooks)
+    assert trajectory.summary == {
+        "schema": 1,
+        "source": "claude_stream",
+        "complete": 1,
+        "tool_errors": 0,
+        "retries": 0,
+        "refusals": 0,
+        "repeated_reads": 0,
+        "loops": 0,
+        "caps_hit": None,
+        "tests_before_done": None,
+        "subagents": 0,
+        **counted,
+    }
+
+    spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
+    section = re.search(r"^## worker\.finish\n(.*?)^## ", spec, re.M | re.S)[1]
+    in_spec = json.loads(re.search(r'"trajectory": (\{.*?\})', section, re.S)[1])
+    assert list(trajectory.summary) == list(in_spec)
 
 
 # Turns

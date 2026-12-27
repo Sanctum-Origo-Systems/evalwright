@@ -56,7 +56,10 @@ class FakeRuns:
             lines=('{"type":"system"}', '{"type":"result"}'),
             artifacts={},
             usage=Usage(*reported, harness_version="1.2.3"),
-            trajectory=Trajectory(({"type": "turn_start"}, {"type": "result"})),
+            trajectory=Trajectory(
+                ({"type": "turn_start"}, {"type": "result"}),
+                summary={"complete": 1, "caps_hit": None},
+            ),
             self_test=SelfTestReport(passed=True, report="{}", cost_usd=None),
         )
         return Scenario(
@@ -116,6 +119,8 @@ def test_a_completed_runs_trajectory_ends_in_a_result(runs):
     trajectory = scenario.harness.trajectory(handle)
     assert isinstance(trajectory, Trajectory)
     assert trajectory.events[-1]["type"] == "result"
+    assert trajectory.summary["complete"] == 1
+    assert trajectory.summary["caps_hit"] is None
 
 
 def test_a_cancelled_run_is_killed_and_stays_killed(runs):
