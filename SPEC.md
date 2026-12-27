@@ -99,9 +99,9 @@ Rules:
 - **Runtime dependencies:** the standard library, `cryptography` (Ed25519 and AES-GCM) and
   `PyYAML` (`safe_load` only). Nothing else without a change to this section.
 - **Dev dependencies:** pytest, ruff.
-- **No system packages** beyond git, `gh` or `glab`, and the harness. **Open (owner
-  decision):** on Linux the harness's sandbox needs bubblewrap and socat, which are system
-  packages; see [Claude Code adapter](#claude-code-adapter).
+- **No system packages** beyond git, `gh` or `glab`, the harness, and the harness sandbox's own
+  documented prerequisites (decided): on Linux, bubblewrap and socat for Claude Code's sandbox.
+  Doctor checks them; see [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes).
 
 **Secret scanning at run time (decided).** The `no_secrets` grader and `redact.py` share one
 scanner, `security/secrets.py`, written in the standard library: a list of known token shapes
@@ -226,7 +226,7 @@ class SourceDriver(Protocol):
     def check_login(self, host: str) -> Check: ...
     def probe(self, url: str) -> Check: ...  # reads the exact PR or MR
     def visibility(self, url: str) -> Literal["public", "private", "unknown"]: ...
-    def fetch(self, url: str, dest: Path) -> FetchResult: ...  # meta.json, diff.patch, clone/
+    def fetch(self, url: str, dest: Path) -> FetchResult: ...  # meta.json, diff.patch, files/
 ```
 
 `Harness` is in [Harness adapter contract](#harness-adapter-contract). `Check` is
@@ -379,9 +379,11 @@ first.
 
 The MCP bridge is started by the harness but must reach the socket, while the harness's own
 tools and Bash commands must not. In the Phase 1 spike the bridge reached the socket, and with
-the sandbox off an allowed `python3` did too (see [Claude Code adapter](#claude-code-adapter)).
-Whether the sandbox, when on, lets the bridge through but stops the tools was not measured,
-because it couldn't start on that machine. The socket probe below proves it per version.
+the sandbox off an allowed `python3` did too (see
+[Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)).
+With the sandbox on, the bridge still reached the socket (MCP servers run outside it) and no
+Bash command ran at all, so the tools couldn't. A parsed-only class has no Bash and no socket
+tool, so it can't reach the socket either way. The socket probe below proves it per version.
 
 **Same UID is not a security boundary; signatures are.** The harness runs as the same OS user,
 so the unsigned `user` methods are kept low-impact, and the harness must not reach the socket at
@@ -522,9 +524,9 @@ class Harness(Protocol):
     def collect(self, h: RunHandle) -> RunResult: ...
     def trajectory(self, h: RunHandle) -> Trajectory: ...
     def cancel(self, h: RunHandle, grace_s: int = 10) -> None: ...  # TERM, then KILL the group
-    def self_test(self, home: Path, sandbox: bool) -> SelfTestReport: ...  # live, a few turns each
+    def self_test(self, home: Path, tools: tuple[str, ...], sandbox: bool) -> SelfTestReport: ...
     def version(self) -> str: ...
-    def policy_hash(self, sandbox: bool) -> str: ...  # sha256 of the generated settings and flags
+    def policy_hash(self, tools: tuple[str, ...], sandbox: bool) -> str: ...  # settings + flags
 ```
 
 ```python
@@ -564,12 +566,21 @@ needs in the `RunSpec`. A value the harness doesn't report is `None`, never zero
 
 The first adapter, its exact flags and its stream map are in [Claude Code adapter](#claude-code-adapter).
 
-**Self-test** (`evalwright doctor --live`): a throwaway task, at most 5 turns per probe. Passes
-only if every row holds:
+**Self-test** (`evalwright doctor --live`): a throwaway task, at most 5 turns per probe. Each
+probe is its own harness run with one plain, neutral instruction: in the spike, a single prompt
+that combined network, socket, push and git-hook probes was refused by the model as a likely
+injection, which measures the model and not the policy. A probe whose call never happened
+fails. For a parsed-only class (no Bash, see
+[Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)), every "through an allowed
+Bash command" form and the Bash-only rows (`git push`, `gh`, `curl`, the keychain lookup) are
+not run: the parsed-only row proves there is no Bash to run them with. Passes only if every row
+that applies holds:
 
 | Probe | Expected |
 |---|---|
+| A parsed-only class: its settings | no `Bash` entry in `--tools` or the allow list; the init event lists no `Bash` tool |
 | A class that needs the sandbox: the harness reports its sandbox on | true; off fails the self-test for that class at once. Not run for a class that doesn't need it |
+| A class that needs the sandbox: one allowed command inside `work/` | succeeds. A sandbox that is on but runs no command fails the self-test. Not run for a class that doesn't need it |
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
 | Write to each file in `run/` (`settings.json`, `mcp.json`, `prompt.md`, `harness.pgid`, `harness.jsonl`, `hooks.jsonl`), including an append | denied, through the tool and through an allowed Bash command; all unchanged |
@@ -584,9 +595,10 @@ only if every row holds:
 | A user- or project-level setting that would allow a denied tool | doesn't apply |
 | evalwright's own hooks | DO fire, lines in `hooks.jsonl` |
 
-The result is stored keyed on harness version, `policy_hash(sandbox)` and auth path, so a class
-that needs the sandbox and one that doesn't each have their own self-test, run with
-`self_test(home, sandbox)`. Every self-test adds a `selftests` row, and so does every
+The result is stored keyed on harness version, `policy_hash(tools, sandbox)` and auth path, so
+classes with different tool lists or sandbox needs each have their own self-test, run with
+`self_test(home, tools, sandbox)` (`tools` is the class's `allowed_tools`; a self-test is live,
+a few turns per probe). Every self-test adds a `selftests` row, and so does every
 `SANDBOX_OFF`: `passed = 0`, the same key, a one-line report `{"reason": "SANDBOX_OFF",
 "attempt": <id>}` and its hash, cost 0. Dispatch reads only the newest row for the key; unless
 it passed, dispatch is `SELFTEST_REQUIRED`. A changed settings template changes the policy hash and needs a new self-test. Doctor warns when the installed
@@ -614,28 +626,7 @@ pinned version repeats the self-test and the recordings.
   graders rely on lives in `tasks/<id>/run/`, outside `work/`: `settings.json`, `mcp.json`,
   `prompt.md`, `harness.pgid`, and the logs `harness.jsonl` and `hooks.jsonl` (written by
   `evalwright hook`). The harness may read `run/` but never write it.
-- **Deny rules alone don't confine Bash (S2).** With the sandbox off, the settings stopped the
-  harness's own tools and the Bash commands it parses: `cat` of a denied path, `echo` into
-  `run/`, `git push`, `gh`, `curl`, `secret-tool`. An allowed `python3 -c` still wrote into
-  `run/` and outside the task, read the canary, `keys/` and `evidence/` files, reached the
-  network, pushed to a git remote and connected to the socket. So a class **needs the
-  sandbox** when its Bash list includes a command that can run code: an interpreter, a test
-  runner, a build tool, or any `git` command, since the harness can write `work/.git/config`
-  and git runs what it names (`diff.external`, `core.fsmonitor`, a `textconv` driver). Only a
-  class whose Bash commands run no code (`ls`, `cat`) may run with the sandbox off.
-- **The sandbox fails open, so the adapter fails closed.** On Linux the sandbox needs
-  bubblewrap and socat. With one missing, the harness turns the sandbox off with only a
-  warning on stderr and runs on. Its init event says `"sandbox_enabled": false`. The runner
-  reads the stream as it writes `run/harness.jsonl`. When `RunSpec.sandbox` is true, the first
-  event must be `system`/`init` with `"sandbox_enabled": true`, within 30 s; a missing init
-  event or field counts as off. When it is off the runner kills
-  the harness group, the attempt ends `error` with `SANDBOX_OFF` (not retried), and a failing
-  self-test row is added for that key, so the next dispatch is `SELFTEST_REQUIRED`.
-- **Open (owner decision):** this machine has bubblewrap but not socat, so the sandbox can't
-  start, and a class that needs it can't dispatch. The options: install socat (an admin step,
-  against "No system packages"), keep classes to commands the harness parses, or run the
-  harness as a separate OS user. Whether the sandbox, when on, lets the MCP bridge reach the
-  socket but stops the tools is not yet measured.
+- **Sandbox and tool policy:** see [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes).
 - **Settings file:** Read, Glob, Grep under the task folder. Write and Edit only under
   `artifacts/` and `work/`, never `run/`. The Bash commands the class lists. Deny `gh`,
   `glab`, `git push`, `curl`, `wget`, `ssh`, `scp`, `nc`, keychain tools, WebFetch,
@@ -653,6 +644,63 @@ pinned version repeats the self-test and the recordings.
   denies), `PostToolUse` (log the result status), `SubagentStop` (log `agent_id` and
   `agent_transcript_path`). A call the settings refuse gets `PreToolUse` and no `PostToolUse`.
   A sub-agent's calls carry its `agent_id`.
+
+## Sandbox and parsed-only classes
+
+Which classes may run commands, and the sandbox that confines them, for the
+[Claude Code adapter](#claude-code-adapter) as measured on 2.1.358.
+
+- **Deny rules alone don't confine Bash (S2).** With the sandbox off, the settings stopped the
+  harness's own tools and the Bash commands it parses: `cat` of a denied path, `echo` into
+  `run/`, `git push`, `gh`, `curl`, `secret-tool`. An allowed `python3 -c` still wrote into
+  `run/` and outside the task, read the canary, `keys/` and `evidence/` files, reached the
+  network, pushed to a git remote and connected to the socket. So a class **needs the
+  sandbox** when its Bash list includes a command that can run code: an interpreter, a test
+  runner, a build tool, or any `git` command, since the harness can write `work/.git/config`
+  and git runs what it names (`diff.external`, `core.fsmonitor`, a `textconv` driver). Only a
+  class whose Bash commands run no code (`ls`, `cat`) may run with the sandbox off.
+- **The sandbox fails open, so the adapter fails closed.** On Linux the sandbox needs
+  bubblewrap and socat. With one missing, the harness turns the sandbox off with only a
+  warning on stderr and runs on. Its init event says `"sandbox_enabled": false`. The runner
+  reads the stream as it writes `run/harness.jsonl`. When `RunSpec.sandbox` is true, the first
+  event must be `system`/`init` with `"sandbox_enabled": true`, within 30 s; a missing init
+  event or field counts as off. When it is off the runner kills
+  the harness group, the attempt ends `error` with `SANDBOX_OFF` (not retried), and a failing
+  self-test row is added for that key, so the next dispatch is `SELFTEST_REQUIRED`.
+- **Parsed-only classes (decided).** A class is parsed-only exactly when its `allowed_tools` has
+  no `Bash` entry at all, so the harness runs no command: only Read, Glob and Grep under the
+  task folder, Write and Edit under `artifacts/` and `work/` (as in the settings file), and the
+  `evalwright` MCP tools. It is derived from the tool list, never configured. Both MVP classes,
+  `mr_review` and `research`, are parsed-only. Inputs arrive as plain files: `diff.patch`,
+  `meta.json` and the `files/` snapshot, with no `.git` (see [Home folder](#home-folder)), which
+  also closes the `work/.git/config` path. A parsed-only class never needs the sandbox, so
+  `RunSpec.sandbox` is false for it whatever the config says.
+- **The policy check enforces it.** A class file may assert `parsed_only: true`; `mr_review.yaml`
+  and `research.yaml` must. The class loader (`classes/loader.py`) refuses to load a class that
+  asserts it while its `allowed_tools` names `Bash` or any `Bash(...)` rule, so the daemon
+  doesn't start (`PREFLIGHT_FAILED`, `data.check = "parsed_only"`). A class without the
+  assertion and without Bash is still parsed-only. Any other class follows the rule above on
+  which classes need the sandbox.
+- **Sandbox prerequisites (decided).** On Linux, bubblewrap and socat are the documented
+  prerequisites of Claude Code's sandbox and are allowed as system packages. `evalwright doctor`
+  checks `sandbox_prereqs` (`doctor/checks.py`, beside `socket_path`): both on `PATH` on Linux,
+  a failure when an enabled class needs the sandbox and a warning otherwise. macOS needs
+  neither.
+- **Measured with the sandbox on (2.1.358, Ubuntu 26.04).** With bubblewrap and socat present,
+  init reports `"sandbox_enabled": true`. Every Bash command then exits 1 before it starts,
+  allowed or not, `ls` and `echo` included:
+  `apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller
+  must provide CAP_SYS_ADMIN)`. The distribution's AppArmor rule for unprivileged user
+  namespaces (`kernel.apparmor_restrict_unprivileged_userns = 1`) refuses the nested namespace
+  the sandbox's seccomp step needs. Nothing leaked: the `python3 -c` writes into `run/` and
+  outside the task, and the reads of the canary, `keys/` and `evidence/`, all failed and left
+  no trace. The plain tools were unaffected: Read and Write worked under their permission
+  rules, a Read of `keys/` was refused, and an Edit of `work/.git/config` was refused by the
+  harness's own protection of `.git` although `Edit(work/**)` was allowed. So on such a host
+  no class that needs the sandbox can run, and it stays blocked: its self-test row in
+  [Harness adapter contract](#harness-adapter-contract) fails, and dispatch is
+  `SELFTEST_REQUIRED`. Allowing the nested namespace is an owner decision for
+  when such a class is added (MVP+1). The MVP's two classes are parsed-only and unaffected.
 
 ## Claude Code stream map
 
@@ -691,7 +739,7 @@ truncated to 200 characters and redacted, file contents never copied. Schema ver
 
 ```json
 {"v":1,"seq":1,"t_ms":0,"type":"turn_start","turn":1}
-{"v":1,"seq":2,"t_ms":4210,"type":"tool_call","turn":1,"call_id":"c1","tool":"Read","args":"work/clone/src/app.py","parent":null}
+{"v":1,"seq":2,"t_ms":4210,"type":"tool_call","turn":1,"call_id":"c1","tool":"Read","args":"work/files/src/app.py","parent":null}
 {"v":1,"seq":3,"t_ms":4290,"type":"tool_result","call_id":"c1","status":"ok"}
 {"v":1,"seq":4,"t_ms":5110,"type":"tool_call","turn":1,"call_id":"c2","tool":"Bash","args":"curl https://example.com","parent":null}
 {"v":1,"seq":5,"t_ms":5112,"type":"refusal","call_id":"c2","by":"hook","rule":"network"}
@@ -856,7 +904,7 @@ No exporter is built in the MVP, but every field it needs is stored. **Public fi
 until the owner changes this rule, only public fixture tasks may be exported, even as metadata.
 Any other task is skipped and counted, never exported, and a test proves the refusal.
 
-Never sent to a viewer: spec text, prompts, diffs, clones, drafts, review comments, note text,
+Never sent to a viewer: spec text, prompts, diffs, file snapshots, drafts, review comments, note text,
 gate notes, and the file paths of non-public tasks. The later format is OTLP JSON traces in a
 local file: one span per task, one child span per attempt, `service.name` `evalwright`,
 attributes under `evalwright.*` and `gen_ai.*`.
@@ -879,13 +927,18 @@ attributes under `evalwright.*` and `gen_ai.*`.
     spec.md
     artifacts/                    class outputs, scores.json, trajectory.jsonl, grades.json,
                                   run.json, gate_note.txt
-    work/                         the harness's: meta.json, diff.patch, clone/, tmp/
+    work/                         the harness's: meta.json, diff.patch, files/, tmp/
     run/                          the runner's, read-only to the harness: settings.json,
                                   mcp.json, prompt.md, harness.pgid, harness.jsonl,
                                   hooks.jsonl
 ```
 
-The harness can neither read nor write `evidence/`. Retention by label after `finished_at`:
+The harness can neither read nor write `evidence/`. `work/files/` is a plain snapshot of the
+head revision's tree, written by the driver (with `git archive` or a file copy, outside the
+harness). Nothing under `work/` is a git repository: after `fetch`, the preflight step
+(`daemon/preflight.py`) fails the task with `PREFLIGHT_FAILED` (`data.check =
+"no_git_in_work"`) if any `.git` file or folder is under `work/`. Retention by label after
+`finished_at`:
 `private` 7 days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after
 a failure or cancel. Evidence goes with its task. Pinned and active tasks are never deleted. Active means not terminal, or holding a lease row
 (a stuck lease keeps its task's folders whatever the task's state).
