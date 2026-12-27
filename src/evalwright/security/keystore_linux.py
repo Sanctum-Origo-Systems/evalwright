@@ -19,6 +19,8 @@ from evalwright.security import signing
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError, Tty
 
+KEY_FILE = "keys/user.key"  # in the home folder
+
 _VERSION = 1
 _ATTEMPTS = 3
 _SEED_BYTES = 32
@@ -37,7 +39,7 @@ class LinuxFileKeyStore:
     """
 
     def __init__(self, home: Path, tty: Tty, *, rand: Callable[[int], bytes] = os.urandom) -> None:
-        self._path = home / "keys" / "user.key"
+        self._path = home / KEY_FILE
         self._tty = tty
         self._rand = rand
         self._public_key: str | None = None
@@ -106,6 +108,10 @@ class LinuxFileKeyStore:
             return self._tty.read_secret(prompt)
         except OSError as error:
             raise NoTerminalError from error
+        except EOFError:
+            raise KeyStoreError(
+                "no passphrase was given: run the command again and type one"
+            ) from None
 
     def _read(self) -> tuple[bytes, bytes, bytes]:
         """The salt, the nonce and the encrypted key."""
@@ -119,7 +125,10 @@ class LinuxFileKeyStore:
             document = json.loads(text)
             if document["v"] != _VERSION:
                 raise ValueError("unknown version")
-            return _decode(document["salt"]), _decode(document["nonce"]), _decode(document["ct"])
+            salt, nonce, ct = (_decode(document[name]) for name in ("salt", "nonce", "ct"))
+            if len(salt) != _SALT_BYTES or len(nonce) != _NONCE_BYTES:
+                raise ValueError("wrong length")
+            return salt, nonce, ct
         except (ValueError, KeyError, TypeError):
             raise KeyStoreError(
                 f"{self._path} is not a version {_VERSION} key file: restore it from a backup"

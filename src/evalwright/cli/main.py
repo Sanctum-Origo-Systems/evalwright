@@ -15,7 +15,7 @@ from evalwright.cli.launch import launch
 from evalwright.core.clock import SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.security.keystore import KeyStoreError
-from evalwright.security.tty import NoTerminalError
+from evalwright.security.tty import NoTerminalError, RealTty, Tty
 
 
 def _versions() -> dict[str, object]:
@@ -35,7 +35,7 @@ def _cmd_version(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    for line in init_home(args.home, sys.platform):
+    for line in init_home(args.home, args.platform, args.tty):
         print(_one_line(line))
     return 0
 
@@ -45,8 +45,10 @@ def _one_line(text: str) -> str:
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
-def _failure(error: Exception) -> tuple[int, str]:
+def _failure(error: Exception | KeyboardInterrupt) -> tuple[int, str]:
     """The exit code for an error, and what to print: what failed, then a hint."""
+    if isinstance(error, KeyboardInterrupt):
+        return 1, "cancelled: run the command again to start over"
     if isinstance(error, EvalwrightError):
         return exit_code(error.code), error.message
     if isinstance(error, NoTerminalError):
@@ -148,12 +150,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run one command and return its exit code (SPEC.md#versions-and-the-cli)."""
+def main(
+    argv: Sequence[str] | None = None, *, platform: str = sys.platform, tty: Tty | None = None
+) -> int:
+    """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
+
+    ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
+    real one.
+    """
     args = build_parser().parse_args(argv)
+    args.platform = platform
+    args.tty = RealTty() if tty is None else tty
     try:
         return args.func(args)
-    except Exception as error:  # every failure is one line; --debug adds the stack trace
+    # Every failure is one line; --debug adds the stack trace.
+    except (Exception, KeyboardInterrupt) as error:
         if args.debug:
             traceback.print_exc()
         code, message = _failure(error)
