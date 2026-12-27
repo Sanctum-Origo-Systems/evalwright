@@ -214,3 +214,33 @@ def test_every_section_fits_the_context_budget():
             assert len(body) <= 6_000, heading
     for part in re.split(r"(?m)^### ", _sections(text)["Store schema"])[1:]:
         assert len(part) <= 4_500, part.splitlines()[0]
+
+
+def _fixture_examples() -> dict[str, dict]:
+    section = _sections(SPEC.read_text())["Fixtures and graders"]
+    blocks = [json.loads(block) for block in re.findall(r"```json\n(.*?)```", section, re.S)]
+    return {block["schema"]: block for block in blocks}
+
+
+def test_fixture_and_grader_examples_parse_and_agree():
+    examples = _fixture_examples()
+    assert set(examples) == {"meta.v1", "review.v1", "expected.v1"}
+    review, expected = examples["review.v1"], examples["expected.v1"]
+    severities = {"blocker", "major", "minor", "nit"}
+    for comment in review["comments"]:
+        assert set(comment) == {"file", "line", "severity", "comment", "evidence"}
+        assert comment["severity"] in severities
+        assert isinstance(comment["line"], int) and comment["line"] >= 1
+    assert set(expected) == {"schema", "fixture", "planted", "nits", "distractors"}
+    for item in expected["planted"]:
+        assert set(item) == {"id", "file", "lines", "keywords", "severity"}
+        assert item["severity"] in severities - {"nit"}
+    for group in ("planted", "nits", "distractors"):
+        for item in expected[group]:
+            first, last = item["lines"]
+            assert 1 <= first <= last
+    # The worked example is consistent: the review comment finds the planted issue.
+    planted, comment = expected["planted"][0], review["comments"][0]
+    assert comment["file"] == planted["file"]
+    assert planted["lines"][0] <= comment["line"] <= planted["lines"][1]
+    assert examples["meta.v1"]["source"] == review["source"]
