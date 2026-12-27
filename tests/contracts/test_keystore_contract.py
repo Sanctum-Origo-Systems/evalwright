@@ -1,25 +1,33 @@
 """The contract every ``KeyStore`` keeps. A new implementation joins by adding a line to FACTORIES.
 
-A factory returns a store that has no key yet.
+A factory gets an empty home folder and returns a store that has no key yet.
 """
 
 import base64
+from pathlib import Path
 
 import pytest
 
 from evalwright.core.errors import EvalwrightError
 from evalwright.security.keystore import FakeKeyStore, KeyStore
+from evalwright.security.keystore_linux import LinuxFileKeyStore
+from evalwright.security.tty import FakeTty
 
 FACTORIES = [
-    pytest.param(lambda: FakeKeyStore(b"seed"), id="FakeKeyStore"),
+    pytest.param(lambda home: FakeKeyStore(b"seed"), id="FakeKeyStore"),
+    pytest.param(
+        # Twice to create, once to sign.
+        lambda home: LinuxFileKeyStore(home, FakeTty(["fictitious passphrase"] * 3)),
+        id="LinuxFileKeyStore",
+    ),
 ]
 
 PREFIX = "ed25519:"
 
 
 @pytest.fixture(params=FACTORIES)
-def keystore(request: pytest.FixtureRequest) -> KeyStore:
-    return request.param()
+def keystore(request: pytest.FixtureRequest, short_tmp: Path) -> KeyStore:
+    return request.param(short_tmp)
 
 
 def test_the_key_exists_only_after_create(keystore):
