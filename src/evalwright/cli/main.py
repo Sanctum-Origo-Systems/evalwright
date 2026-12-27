@@ -9,8 +9,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
+from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
 from evalwright.cli.launch import launch
+from evalwright.core.clock import SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
@@ -68,6 +70,10 @@ def _home(text: str) -> Path:
 
 def _cmd_launch(args: argparse.Namespace) -> int:
     return launch(args.pgid_file, args.child_argv)
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    return hook(args.event, SystemClock())
 
 
 class _CommandParser(argparse.ArgumentParser):
@@ -135,6 +141,12 @@ def build_parser() -> argparse.ArgumentParser:
     _global_flags(launch_command, top=False)
     launch_command.add_argument("pgid_file", metavar="<pgid file>", type=Path)
     launch_command.set_defaults(func=_cmd_launch)
+    hook_command = commands.add_parser(
+        "hook", help="internal: log one harness hook event, and block a tool the task denies"
+    )
+    _global_flags(hook_command, top=False)
+    hook_command.add_argument("event", choices=EVENTS)
+    hook_command.set_defaults(func=_cmd_hook)
     return parser
 
 
