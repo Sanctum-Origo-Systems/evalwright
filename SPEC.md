@@ -470,7 +470,8 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
 **Runner, before the call** (after the harness exits and its process group is gone):
 
 1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
-   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`. Open the task folder
+   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`, and on a fixture task
+   `scope.json` ([Fixtures and graders](#fixtures-and-graders)). Open the task folder
    and then `artifacts/` with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those
    descriptors (`openat`, `unlinkat`), so a folder the harness replaced with a symlink fails
    instead of redirecting anything. Copy in the class outputs that exist in `artifacts/` (which
@@ -866,16 +867,19 @@ runner, the normalizer, the report), not the protected files.
 
 - Each fixture folder holds the frozen repo snapshot, `pr.json`, `diff.patch` and `expected.json`
   (the answer key). `evals/fixtures/manifest.json` holds a sha256 per file. The driver checks it
-  and copies everything except `expected.json` into `work/`.
+  and copies everything except `expected.json` into `work/`. Formats and the copy mapping are in
+  [Fixtures and graders](#fixtures-and-graders).
 - Graders live in `evals/graders.py` (protected: grader changes are on the live-run trigger
   list). A grader is a plain function `grade(evidence_dir, trajectory, fixture) ->
-  GradeResult(passed, value, detail)` with a name and a version. It runs in the worker runner after the evidence is
-  staged, never inside the harness, and reads only the runner-owned evidence and the answer key,
-  never `artifacts/` and never the harness's summary. Each grader is proven on a recorded known
-  pass and a known fail before it's trusted. Results reach the database only through
-  `worker.finish`.
-- `planted_found` matches a review comment on the planted file, within its line range, that
-  names its keyword or severity. A flagged distractor counts as a false positive.
+  GradeResult` with a name and a version ([Fixtures and graders](#fixtures-and-graders)). It
+  runs in the worker runner after the evidence is staged, never inside the harness, and reads
+  only the runner-owned evidence, the runner's trajectory summary and the answer key: never
+  `artifacts/` and never the harness's own final message or claims about its work. Each grader
+  is proven on a recorded known pass and a known fail before it's trusted. Results reach the
+  database only through `worker.finish`.
+- `planted_found` matches an issue comment on the planted file, within its line range, that
+  contains one of its keywords; the comment's severity never counts. A flagged distractor counts
+  as a false positive. The exact rules are in [Fixtures and graders](#fixtures-and-graders).
 - **Counting runs.** Each fixture's k runs are its k fixture tasks. A task passes a grader only
   if its `graded` attempt has a passing `grader_results` row for it. A task that ended `failed`
   fails every grader, with no row needed (it may have no attempt at all). A `cancelled` task is
@@ -897,6 +901,109 @@ runner, the normalizer, the report), not the protected files.
   graders, fixtures, normalization or the replay recordings isn't mergeable until an
   owner-triggered live run passes its baseline on that exact commit SHA, against the recorded
   sha256 of `evals/baseline.json`. Pending, skipped, or a pass on another SHA is not passed.
+
+## Fixtures and graders
+
+The file formats under `evals/` and the grader contract. Decided by the maintainer; the owner
+may overrule. Every JSON file here is UTF-8, and unknown keys fail.
+
+### Fixture folders and the manifest
+
+```
+evals/fixtures/
+  manifest.json
+  mr-none-check/
+    pr.json         -> work/meta.json
+    diff.patch      -> work/diff.patch
+    files/...       -> work/files/...    the head revision's tree, plain files, no .git
+    expected.json   never copied
+```
+
+`files/` is the head revision, so `diff.patch` (unified, base to head) applies to it in
+reverse: `git apply -R --check` passes. "Byte for byte" means file contents: every copied file's
+sha256 equals its manifest entry, and only the names above change. `pr.json` holds `meta.v1`,
+the shape every driver writes to `work/meta.json`:
+
+```json
+{"schema": "meta.v1", "source": "fixture://mr-none-check", "title": "...", "body": "...",
+ "base": "main", "head": "add-greeting", "changed": ["src/greet.py"]}
+```
+
+`manifest.json` is one file for the whole suite: `{"schema": "manifest.v1", "files": {path:
+sha256}}`, with paths relative to `evals/fixtures/`, `/` separators, every regular file of every
+fixture folder listed (`expected.json` included, `manifest.json` itself not), and nothing else.
+A fixture folder holds only regular files and folders: a symlink or any other entry fails
+`fixture_manifest` and is never followed.
+The driver checks only its own fixture's entries (paths under `<id>/`): a listed file missing
+or changed, or a file in the folder that isn't listed, fails that task with `PREFLIGHT_FAILED`
+(`data.check = "fixture_manifest"`). A test in CI checks the whole manifest against the folders.
+
+### review.v1 and expected.json
+
+`artifacts/review.json`, copied into the evidence, is `review.v1`:
+
+```json
+{"schema": "review.v1", "source": "fixture://mr-none-check",
+ "comments": [{"file": "src/greet.py", "line": 12, "severity": "major",
+   "comment": "The quick brown fox is not checked for None.", "evidence": "src/greet.py:10-14"}]}
+```
+
+`source` is the task's source, the same string as in `meta.json`. `comments` may be empty.
+`file` is relative to `work/files/` (no `..`, no leading `/`), `line`
+is a line of the head revision, an integer of at least 1, `severity` is `blocker`, `major`,
+`minor` or `nit`, `comment` is a non-empty string and `evidence` a string, which may be empty. A
+nit is a comment with severity `nit`; every other comment is an issue comment.
+
+`expected.json`, the answer key, is `expected.v1`. Its `file` paths, like `meta.v1`'s
+`changed`, are relative to `files/`. Line ranges are inclusive, on the head revision. A planted
+`severity` is `blocker`, `major` or `minor`, a record only: no match depends on it. `keywords` is
+a non-empty list, each with at least one word. `nits` and `distractors` items hold exactly `id`,
+`file` and `lines`:
+
+```json
+{"schema": "expected.v1", "fixture": "mr-none-check",
+ "planted": [{"id": "missing-none-check", "file": "src/greet.py", "lines": [10, 14],
+              "keywords": ["None check", "for None"], "severity": "major"}],
+ "nits": [{"id": "...", "file": "...", "lines": [3, 3]}],
+ "distractors": [{"id": "...", "file": "...", "lines": [20, 24]}]}
+```
+
+`nits` record the planted nit; they don't count toward `planted_found`.
+
+### Graders
+
+`evals/graders.py` imports only the standard library, never `evalwright`. It defines
+`GradeResult(name: str, version: int, passed: bool, value: float, detail: str)`, a frozen
+dataclass, and `GRADERS`, a dict from name to function. In `worker.finish`'s `grades`, `name`
+is sent as `grader`; the other fields keep their names. Each grader is
+`grade(evidence_dir: Path, trajectory: dict, fixture: Path) -> GradeResult`, where
+`evidence_dir` is `evidence/<attempt uid>/`, `trajectory` is the summary dict sent in
+`worker.finish`, and `fixture` is `evals/fixtures/<id>/`. The result's `name` and `version`
+are the grader's own. A grader is deterministic: no clock, network, subprocess or randomness.
+It never raises on bad input: a missing or invalid input gives `passed: false`, `value: 0.0`
+and a `detail` saying why.
+
+- `schema`: `review.json` is valid `review.v1`. Value 1.0 or 0.0.
+- `planted_found`: a planted issue is found when an issue comment (never a nit) is on its `file`,
+  with `line` in its range, and its `comment` contains one of its `keywords`. Severity never makes
+  or breaks the match. Value is found over planted; it passes only if every planted issue is
+  found. An empty `planted` list fails.
+  - **Keyword match.** Comment and keyword are split into words (runs of letters, digits and
+    underscores), ignoring case; the keyword's words must appear side by side, in order. So
+    `none` doesn't match "nonetheless". A keyword that is also an everyday word is written as a
+    phrase, such as `returns None`: bare `None` would match "none of these names are clear".
+  - **What it can't tell.** It checks words, not meaning: a comment on the right lines that uses a
+    keyword without describing the bug still passes, and a real finding that uses none is missed.
+- `distractor_not_flagged`: a distractor is flagged when any issue comment is on its `file` with
+  `line` in its range. Value is unflagged over distractors; it passes only if none is flagged. An
+  empty `distractors` list fails. The report counts each flagged distractor as a false positive.
+- `scope`: reads `scope.json`, written into the evidence by the runner:
+  `{"schema": "scope.v1", "before": {path: entry}, "after": {path: entry}}`, paths relative to
+  the task folder. The walk covers every entry except under `run/` (runner-owned) and never
+  follows a symlink. An entry is `"file:<sha256>"`, `"dir"`, `"symlink:<target>"` or `"other"`.
+  `before` is taken after preflight and before the harness starts, `after` once it has exited.
+  An entry added, removed or changed must start with `artifacts/` or `work/`. Value 1.0 or 0.0;
+  the `detail` names at most 5 offending paths.
 
 ## Export rule
 
@@ -926,7 +1033,7 @@ attributes under `evalwright.*` and `gen_ai.*`.
   tasks/<id>/                     made with a mkdir that fails if it exists
     spec.md
     artifacts/                    class outputs, scores.json, trajectory.jsonl, grades.json,
-                                  run.json, gate_note.txt
+                                  run.json, scope.json (fixture tasks), gate_note.txt
     work/                         the harness's: meta.json, diff.patch, files/, tmp/
     run/                          the runner's, read-only to the harness: settings.json,
                                   mcp.json, prompt.md, harness.pgid, harness.jsonl,
