@@ -189,6 +189,28 @@ def test_it_answers_ping_on_a_private_socket(start, path, conn):
     assert _audit(conn) == []
 
 
+def test_on_ready_is_called_once_clients_can_connect(make, path):
+    daemon = make()
+    calls = []
+
+    def on_ready():
+        calls.append(threading.current_thread())
+        Client(path).close()
+        daemon.shutdown()
+
+    daemon.serve_forever(on_ready=on_ready)
+    assert calls == [threading.current_thread()]
+
+
+def test_an_error_in_on_ready_still_removes_the_socket(make, path):
+    def on_ready():
+        raise BrokenPipeError
+
+    with pytest.raises(BrokenPipeError):
+        make().serve_forever(on_ready=on_ready)
+    assert not os.path.lexists(path)
+
+
 def test_a_second_daemon_is_refused_and_the_first_keeps_serving(start, make, path):
     start()
     inode = path.stat().st_ino

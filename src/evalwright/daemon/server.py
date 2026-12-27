@@ -68,14 +68,18 @@ class Daemon:
         self._wake_receiver, self._wake_sender = socket.socketpair()
         self._wake_sender.setblocking(False)
 
-    def serve_forever(self) -> None:
+    def serve_forever(self, *, on_ready: Callable[[], object] | None = None) -> None:
         """Bind the socket and serve until ``shutdown``, then remove the socket file.
+
+        ``on_ready`` is called once, in this thread, as soon as clients can connect.
 
         Raises ``DaemonStartError``, or its subclass ``DaemonRunningError``, if it can't start.
         """
         path = self._config.socket_path()
         with self._wake_receiver, self._wake_sender, bind_listener(path) as listener:
             try:
+                if on_ready is not None:
+                    on_ready()
                 self._accept_until_shutdown(listener)
             finally:
                 self._end_connections()

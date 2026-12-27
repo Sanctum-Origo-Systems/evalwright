@@ -3,19 +3,28 @@
 import argparse
 import json
 import os
+import signal
+import sqlite3
 import sys
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
+from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
 from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
 from evalwright.cli.launch import launch
+from evalwright.config.schema import ConfigError
 from evalwright.core.clock import SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
+from evalwright.daemon.listener import DaemonStartError
+from evalwright.daemon.server import Daemon
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore
 
 
 def _versions() -> dict[str, object]:
@@ -40,6 +49,51 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_daemon(args: argparse.Namespace) -> int:
+    config = load_config(args.home)
+    with closing(_open_database(config.db_path())) as conn:
+        clock = SystemClock()
+        daemon = Daemon(config, SqliteStore(conn, clock), clock)
+        with _on_stop_signals(daemon.shutdown):
+            daemon.serve_forever(on_ready=lambda: print("evalwright daemon ready", flush=True))
+    return 0
+
+
+def _open_database(path: Path) -> sqlite3.Connection:
+    """The database at ``path``, with its schema up to date."""
+    try:
+        conn = db.connect(path)
+        try:
+            db.migrate(conn)
+        except BaseException:
+            conn.close()
+            raise
+    except sqlite3.Error as error:
+        raise DaemonStartError(
+            f"cannot open the database {path}: {error}: "
+            "run evalwright init, or check that file and its folder"
+        ) from error
+    return conn
+
+
+@contextmanager
+def _on_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
+    """Call ``stop`` on SIGINT or SIGTERM, in place of what they did before.
+
+    Python runs the handler in the main thread, on top of whatever that is doing, so ``stop``
+    must not wait for it or take a lock that it may hold.
+    """
+    before = {
+        signum: signal.signal(signum, lambda *_: stop())
+        for signum in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield
+    finally:
+        for signum, handler in before.items():
+            signal.signal(signum, handler)
+
+
 def _one_line(text: str) -> str:
     # A path may hold anything: escape line breaks, and bytes that aren't UTF-8 and can't print.
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
@@ -48,10 +102,14 @@ def _one_line(text: str) -> str:
 def _failure(error: Exception) -> tuple[int, str]:
     """The exit code for an error, and what to print: what failed, then a hint."""
     if isinstance(error, EvalwrightError):
-        return exit_code(error.code), error.message
+        message = error.message or error.code.name
+        hint = (error.data or {}).get("hint")
+        return exit_code(error.code), f"{message}: {hint}" if hint else message
+    if isinstance(error, ClientError):
+        return error.exit_code, str(error)
     if isinstance(error, NoTerminalError):
         return 5, str(error)
-    if isinstance(error, (InitError, KeyStoreError)):
+    if isinstance(error, (InitError, KeyStoreError, ConfigError, DaemonStartError)):
         return 1, str(error)
     if isinstance(error, OSError) and error.filename is not None:
         return 1, f"{error.filename}: {error.strerror}: check that path and its permissions"
@@ -109,7 +167,7 @@ def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
     parser.add_argument(
         "--home",
         type=_home,  # argparse applies it to the default too
-        default="~/evalwright" if top else argparse.SUPPRESS,
+        default=DEFAULT_HOME if top else argparse.SUPPRESS,
         metavar="<path>",
         help="the evalwright home folder (default: ~/evalwright)",
     )
@@ -130,6 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
     version = commands.add_parser("version", help="print package, API and schema versions")
     _global_flags(version, top=False)
     version.set_defaults(func=_cmd_version)
+    daemon = commands.add_parser("daemon", help="run the daemon until SIGINT or SIGTERM")
+    _global_flags(daemon, top=False)
+    daemon.add_argument(
+        "--foreground", action="store_true", required=True, help="stay in this terminal"
+    )
+    daemon.set_defaults(func=_cmd_daemon)
     launch_command = commands.add_parser(
         "launch",
         help="internal: record a new process group, then run a program in it",
