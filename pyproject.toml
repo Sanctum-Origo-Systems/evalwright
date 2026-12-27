@@ -1,0 +1,39 @@
+[project]
+name = "evalwright"
+version = "0.0.1"
+description = "A local agent runtime with built-in evals."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.13"
+# Runtime dependencies are limited to the standard library, `cryptography` and `PyYAML`
+# (SPEC.md). Each is added by the first feature that needs it.
+dependencies = []
+
+[project.scripts]
+evalwright = "evalwright.cli.main:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+# Tests that need a logged-in harness or the network are marked `live` and run only by hand.
+addopts = "--import-mode=importlib --strict-markers -m 'not live'"
+testpaths = ["tests"]
+pythonpath = ["tests"]
+markers = [
+  "live: needs a logged-in harness, a source login or the network (run by hand, never in CI)",
+]
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
