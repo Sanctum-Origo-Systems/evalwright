@@ -260,7 +260,8 @@ they never open a user gate.
   decision moves it on: it is verified like any other and accepted on the `tampered` gate. This
   is the one way out of a terminal state. A reopened task is active again, so retention skips
   it. A task already purged (`purged_at` set) has nothing left to decide on: its gate is marked
-  `tampered` and it stays `done`, shown as `TAMPERED`.
+  `tampered` and it stays `done`, shown as `TAMPERED`, and a new decision on it is refused.
+- Gate statuses: `open`, `decided`, `tampered`, `closed`.
 - **Cancelling a task in `waiting_gate`** closes its gate: status `closed`, so it leaves
   `evalwright gates` and frees the one-open-gate slot.
 - **Fixture tasks don't retry a finished attempt.** A `worker.finish` on a fixture task with
@@ -293,14 +294,18 @@ they never open a user gate.
   [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, transient provider
   error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid
   spec, wall clock cap hit, cancelled, `EVIDENCE_MISSING`.
-- **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired:
-  `lease_lost` if the lease's `holder_pid` is still alive (that worker will get `LEASE_LOST` and
-  stop), `worker_lost` if it isn't. Both delete the lease row, revoke the token and apply the
-  retry rule, check and update in one transaction, so a second daemon start can't requeue
-  twice. A task already `cancelled` stays `cancelled`: its attempt gets the same terminal
-  reason, and nothing is retried.
-- **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry. A
-  replacement attempt can't get a lease until the old row is gone.
+- **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired,
+  in one transaction (check and update), so a second daemon start can't end it twice. It
+  revokes the token and sets the terminal reason:
+  - `worker_lost` when the lease's `holder_pid` is gone: the lease row is deleted and the retry
+    rule applies.
+  - `lease_lost` when `holder_pid` is still alive: the daemon sends it SIGTERM (the runner then
+    kills its harness group and exits) and the lease row **stays** until `holder_pid` has
+    exited. Only then is the row deleted and the retry rule applied, on a later tick.
+  - A task already `cancelled` stays `cancelled` either way; nothing is retried.
+- **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
+  `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
+  harness can start on the task folder, while the old row exists.
 - A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
   harness process group and exits without writing state.
 - A SIGKILLed daemon leaves the worker running; after restart its next heartbeat succeeds.
@@ -315,6 +320,18 @@ they never open a user gate.
   The attempt keeps its lease and token until the runner sends `worker.finish` with outcome
   `cancelled` (evidence staged as for every outcome), or until the lease expires. `finalize()`
   then records the attempt and leaves the task `cancelled`: no gate, no retry.
+
+`attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
+`state` follows from it:
+
+| `terminal_reason` | `attempts.state` |
+|---|---|
+| `ok` | `ok` |
+| `error` | `error` |
+| `timeout` | `killed` |
+| `cancelled` | `cancelled` |
+| `worker_lost` | `worker_lost` |
+| `lease_lost` | `worker_lost` |
 
 ## worker.finish and finalize
 
@@ -342,6 +359,9 @@ Payload (`params`):
  "gate": {"artifacts": ["review.md", "review.json"]}}
 ```
 
+- `error_code` holds an error-code name from [Error codes](#error-codes) (for example
+  `EVIDENCE_MISSING`, `TRAJECTORY_INCOMPLETE`, `INVALID_STATE`), or, for an output check
+  failure, the check's name in snake_case (for example `gate_request`).
 - `evidence` is required and never empty (`run.json` always exists). Paths are relative to the
   attempt's evidence folder: no `..`, no absolute path, no symlink. It names every regular file
   in the folder.
@@ -355,18 +375,6 @@ Payload (`params`):
   a fixture finish with it as `error` (`INVALID_STATE`); neither is refused (see
   [Task lifecycle](#task-lifecycle)).
 - Result: `{state, gate_id?, terminal_reason}`.
-
-`attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
-`state` follows from it:
-
-| `terminal_reason` | `attempts.state` |
-|---|---|
-| `ok` | `ok` |
-| `error` | `error` |
-| `timeout` | `killed` |
-| `cancelled` | `cancelled` |
-| `worker_lost` | `worker_lost` |
-| `lease_lost` | `worker_lost` |
 
 **Who may finish.** `rpc.py` hashes the token and finds its identity row, revoked or not:
 
@@ -600,10 +608,12 @@ transitions:
 
 | Kind | Its own check |
 |---|---|
-| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered` |
+| `gate_decision` | a gate with `gate_id`, of `task_id`, in status `open` or `tampered`, on a task not purged |
 | `label_change` | the task exists, `from` is its current label, and `to` is lower than `from` |
 | `label_at_add` | `spec_sha256` and `class` match the `task.add` call it rides on |
- Stored decisions are re-verified on read; a row that fails is `TAMPERED`.
+
+A refusal stores nothing, so no approval row and no nonce are kept for it. Stored decisions are
+re-verified on read; a row that fails is `TAMPERED`.
 
 ## Evals and the mvp-v1 suite
 

@@ -119,7 +119,7 @@ def test_terminal_reasons_match_the_finish_outcomes():
 
 
 def test_terminal_reasons_map_to_attempt_states():
-    finish = _sections(SPEC.read_text())["worker.finish and finalize"]
+    finish = _sections(SPEC.read_text())["Leases, retries and caps"]
     rows = re.findall(r"^\| `(\w+)` \| `(\w+)` \|$", finish, re.M)
     assert [reason for reason, _ in rows] == _check_values("terminal_reason", "attempts")
     states = set(_check_values("state", "attempts"))
@@ -128,9 +128,9 @@ def test_terminal_reasons_map_to_attempt_states():
 
 def test_gate_statuses_match_the_lifecycle():
     lifecycle = _sections(SPEC.read_text())["Task lifecycle"]
-    named = set(re.findall(r"`(open|decided|tampered|closed)`", lifecycle))
-    assert {"open", "tampered", "closed"} <= named
-    assert set(_check_values("status", "gates")) == {"open", "decided", "tampered", "closed"}
+    listed = re.search(r"Gate statuses: (.*?)\.\n", lifecycle)
+    assert listed, "the lifecycle no longer lists the gate statuses"
+    assert re.findall(r"`(\w+)`", listed.group(1)) == _check_values("status", "gates")
 
 
 def test_decisions_match_the_lifecycle():
