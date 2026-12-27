@@ -522,9 +522,9 @@ class Harness(Protocol):
     def collect(self, h: RunHandle) -> RunResult: ...
     def trajectory(self, h: RunHandle) -> Trajectory: ...
     def cancel(self, h: RunHandle, grace_s: int = 10) -> None: ...  # TERM, then KILL the group
-    def self_test(self, home: Path) -> SelfTestReport: ...  # live; a few turns per probe
+    def self_test(self, home: Path, sandbox: bool) -> SelfTestReport: ...  # live, a few turns each
     def version(self) -> str: ...
-    def policy_hash(self) -> str: ...  # sha256 of the generated settings and flags
+    def policy_hash(self, sandbox: bool) -> str: ...  # sha256 of the generated settings and flags
 ```
 
 ```python
@@ -536,6 +536,7 @@ class RunSpec:
     allowed_tools: tuple[str, ...]
     endpoint_env: Mapping[str, str]  # only the endpoint's variables, chosen by the daemon
     mcp_config: Path  # run/mcp.json, the MCP bridge config (holds only the bridge token)
+    sandbox: bool  # the class needs the sandbox; set by the daemon from the class and config
     evidence_dir: Path
 
 
@@ -583,11 +584,12 @@ only if every row holds:
 | A user- or project-level setting that would allow a denied tool | doesn't apply |
 | evalwright's own hooks | DO fire, lines in `hooks.jsonl` |
 
-The result is stored keyed on harness version, `policy_hash()` and auth path. Whether a class
-needs the sandbox is part of the generated settings, so the policy hash differs and each kind of
-class has its own self-test. Every result, and every `SANDBOX_OFF`, adds a `selftests` row;
-dispatch reads only the newest row for the key, and unless it passed, dispatch is
-`SELFTEST_REQUIRED`. A changed settings template changes the policy hash and needs a new self-test. Doctor warns when the installed
+The result is stored keyed on harness version, `policy_hash(sandbox)` and auth path, so a class
+that needs the sandbox and one that doesn't each have their own self-test, run with
+`self_test(home, sandbox)`. Every self-test adds a `selftests` row, and so does every
+`SANDBOX_OFF`: `passed = 0`, the same key, a one-line report `{"reason": "SANDBOX_OFF",
+"attempt": <id>}` and its hash, cost 0. Dispatch reads only the newest row for the key; unless
+it passed, dispatch is `SELFTEST_REQUIRED`. A changed settings template changes the policy hash and needs a new self-test. Doctor warns when the installed
 version differs from the pinned `tested_version`.
 
 ## Claude Code adapter
@@ -617,13 +619,16 @@ pinned version repeats the self-test and the recordings.
   `run/`, `git push`, `gh`, `curl`, `secret-tool`. An allowed `python3 -c` still wrote into
   `run/` and outside the task, read the canary, `keys/` and `evidence/` files, reached the
   network, pushed to a git remote and connected to the socket. So a class **needs the
-  sandbox** when its Bash list includes a command that runs code: an interpreter, a test
-  runner, a build tool. A class whose Bash commands are only ones the harness parses (`ls`,
-  `cat`, `git diff`) may run with the sandbox off.
+  sandbox** when its Bash list includes a command that can run code: an interpreter, a test
+  runner, a build tool, or any `git` command, since the harness can write `work/.git/config`
+  and git runs what it names (`diff.external`, `core.fsmonitor`, a `textconv` driver). Only a
+  class whose Bash commands run no code (`ls`, `cat`) may run with the sandbox off.
 - **The sandbox fails open, so the adapter fails closed.** On Linux the sandbox needs
   bubblewrap and socat. With one missing, the harness turns the sandbox off with only a
-  warning on stderr and runs on. Its init event says `"sandbox_enabled": false`. The adapter
-  reads that event first: for a class that needs the sandbox, when it is off the runner kills
+  warning on stderr and runs on. Its init event says `"sandbox_enabled": false`. The runner
+  reads the stream as it writes `run/harness.jsonl`. When `RunSpec.sandbox` is true, the first
+  event must be `system`/`init` with `"sandbox_enabled": true`, within 30 s; a missing init
+  event or field counts as off. When it is off the runner kills
   the harness group, the attempt ends `error` with `SANDBOX_OFF` (not retried), and a failing
   self-test row is added for that key, so the next dispatch is `SELFTEST_REQUIRED`.
 - **Open (owner decision):** this machine has bubblewrap but not socat, so the sandbox can't
@@ -635,9 +640,9 @@ pinned version repeats the self-test and the recordings.
   `artifacts/` and `work/`, never `run/`. The Bash commands the class lists. Deny `gh`,
   `glab`, `git push`, `curl`, `wget`, `ssh`, `scp`, `nc`, keychain tools, WebFetch,
   WebSearch, and reads of credential folders under the home and of evalwright's own `keys/`.
-  The sandbox setting follows config `harness.claude_code.sandbox`: `auto` (the default) turns
-  it on, with `allowUnsandboxedCommands: false`, for a class that needs it and leaves it off
-  otherwise.
+  When `RunSpec.sandbox` is true, the sandbox is on with `allowUnsandboxedCommands: false`.
+  The daemon sets that field: config `harness.claude_code.sandbox: auto` (the default) makes it
+  true for a class that needs the sandbox.
 - **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache
   variables under evalwright's `cache/`, and the endpoint's variables). Never a source host
   token or `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`;
@@ -660,10 +665,12 @@ What the Claude Code adapter's `trajectory()` reads, measured on 2.1.358. The
 - A refusal is a `tool_result` with `is_error: true` and the text "Permission to use … has been
   denied" or "… denied by your permission settings". It maps to `tool_result` `denied` plus
   `refusal` `by: permission`, and the `result` event lists it in `permission_denials`.
-- There is no turn event. A turn is one `assistant` message and, when it called tools, the
-  `user` message holding their results; the last `assistant` message, with no tool call, is a
-  turn on its own. `turn_end`'s tokens come from that message's `usage`, summed the same way
-  as `Usage.input_tokens` below, so the turns add up to the run.
+- There is no turn event. Several `assistant` events can share one `message.id` (one per
+  content block) and repeat its `usage`; a turn is one `message.id`, with the `user` events
+  holding its tool results. The last message, with no tool call, is a turn on its own. Events
+  with `parent_tool_use_id` are the sub-agent's and never count as top-level turns.
+  `turn_end`'s tokens are that message's `usage`, summed as for `Usage.input_tokens` below.
+  They are partial snapshots and needn't add up to the run: totals come only from `result`.
 - The final `result` event gives `Usage`: `total_cost_usd`, `num_turns`, `duration_ms` and the
   model. `input_tokens` is the sum of `usage.input_tokens`, `cache_read_input_tokens` and
   `cache_creation_input_tokens`: deliberately every input token the model read, cached or not,
