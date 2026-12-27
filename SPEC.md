@@ -245,13 +245,18 @@ they never open a user gate.
 | `running` | `queued` | retryable failure, retries left, `not_before` set | core |
 | `running` | `failed` | not retryable, or retries used up | core |
 | `queued`, `preflight`, `running`, `waiting_gate` | `cancelled` | `task.cancel` | user |
-| `waiting_gate` | `done` | `gate.decide` with a valid signature | user |
+| `waiting_gate` | `done` | `gate.decide` with a valid signature, on an `open` or `tampered` gate | user |
 
 - Every transition is one SQLite transaction that checks the old state, updates it and writes
   the audit row. Zero rows updated is `INVALID_STATE`.
 - A rejected gate still ends in `done`; the decision row says `rejected`.
 - A stored decision that fails verification marks the gate `tampered`: the task stays in
-  `waiting_gate`, status shows `TAMPERED`, and only a new signed decision moves it.
+  `waiting_gate`, status shows `TAMPERED`, and only a new signed decision moves it. That decision
+  is verified like any other and accepted on the `tampered` gate.
+- **Fixture tasks don't retry a finished attempt.** Every `worker.finish` on a fixture task ends
+  in `graded`, whatever the outcome: an `error` or `timeout` attempt is graded (its graders fail)
+  and counts as one of the k runs, so retries can't hide failures. Only an attempt that never
+  finished (`worker_lost`, `lease_lost`) is retried, because it produced no graded run.
 
 ## Leases, retries and caps
 
@@ -265,8 +270,9 @@ they never open a user gate.
 | Wall clock cap | 45 min per attempt; a class may lower it |
 | Turn cap | 40; a class may lower it |
 
-- **Retryable:** harness non-zero exit, `worker_lost`, transient provider error, output check
-  failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid spec, wall clock cap
+- **Retryable** (real tasks; fixture tasks retry only `worker_lost` and `lease_lost`, see
+  [Task lifecycle](#task-lifecycle)): harness non-zero exit, `worker_lost`, transient provider
+  error, output check failed. **Not retryable:** preflight failure, `LABEL_BLOCKED`, invalid spec, wall clock cap
   hit, cancelled, `EVIDENCE_MISSING`.
 - An expired lease ends its attempt as `worker_lost` and applies the retry rule, check and update
   in one transaction, so a second daemon start can't requeue twice.
@@ -490,7 +496,10 @@ Normalization:
 4. `tests_before_done`: true when a test command the class lists ran after the last write and
    before the final `result`; NULL when the class lists none.
 5. Required: the final `result` event. Missing means `complete = 0` and `TRAJECTORY_INCOMPLETE`.
-6. A field the stream doesn't expose is written as `unavailable`, never as zero.
+6. A field the stream doesn't expose is written as `"unavailable"` in `trajectory.jsonl`, never
+   as zero. In the summary (the `worker.finish` `trajectory` object and `trajectory_summaries`)
+   it is `null`/NULL. The one exception is `tests_before_done`, where NULL means the class lists
+   no test command: when the class lists one, the value is always computed, 1 or 0.
 7. Contract test per pinned harness version: three sanitized recordings,
    `tests/fixtures/streams/<harness>-<version>-{normal,multitool,termination}.jsonl`, give their
    golden `trajectory.jsonl`. A new harness version needs new recordings and a passing contract
@@ -523,7 +532,7 @@ local model endpoint exists. Dispatch re-checks the label against the chosen end
 
 Two signed actions: a gate decision, and a label lowering (also at add time). The key is Ed25519,
 made by `evalwright init`. The public key goes to config as `ed25519:<base64>` with a `key_id`,
-the first 16 hex characters of its sha256. On macOS the private key is a login keychain item
+the first 16 hex characters of the sha256 of the raw 32-byte public key. On macOS the private key is a login keychain item
 with an empty trusted-app list, so every read raises the OS dialog. On Linux it's encrypted with
 AES-256-GCM under a key from `hashlib.scrypt` (n=2^15, r=8, p=1), mode 0600, passphrase read
 from `/dev/tty`.
@@ -538,8 +547,8 @@ Payload: canonical JSON (UTF-8, sorted keys, no spaces):
 `kind` is `gate_decision`, `label_change` (`task_id`, `from`, `to`) or `label_at_add`
 (`spec_sha256`, `class`, `to`). The CLI refuses unless stdin is a TTY and `/dev/tty` opens
 (exit 5). The daemon verifies in order and audits a refusal: key and signature
-(`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), an open gate
-matching the IDs (`INVALID_STATE`), then stores and transitions. Stored decisions are
+(`BAD_SIGNATURE`), `|now - ts| <= 300` (`STALE_SIGNATURE`), nonce unused (`REPLAY`), a gate
+matching the IDs in status `open` or `tampered` (`INVALID_STATE`), then stores and transitions. Stored decisions are
 re-verified on read; a row that fails is `TAMPERED`.
 
 ## Evals and the mvp-v1 suite
@@ -557,6 +566,13 @@ requirement for the reliability metrics, not a setting to lower for cost.
 
 Process rules on every fixture attempt: `no_refusals`, `no_caps_hit`, `no_loops`;
 `tests_before_done` is NULL for these classes.
+
+**Protected files are written by hand.** `evals/` (fixtures, `manifest.json`, `graders.py`,
+`baseline.json`) and `tests/fixtures/` (the sanitized stream recordings and golden
+trajectories) are protected paths: AutoLoop never edits them. Each lands in its own hand-made
+pull request, reviewed by the owner, and the FR-8 and FR-18 issues that use them name that pull
+request with a `Depends on:` line. The issues build the code around them (the driver, the
+runner, the normalizer, the report), not the protected files.
 
 - Each fixture folder holds the frozen repo snapshot, `pr.json`, `diff.patch` and `expected.json`
   (the answer key). `evals/fixtures/manifest.json` holds a sha256 per file. The driver checks it

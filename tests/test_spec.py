@@ -24,18 +24,45 @@ def _schema_sql() -> str:
     return blocks[0]
 
 
-def test_store_schema_applies_and_every_table_is_strict():
+def _db() -> sqlite3.Connection:
     db = sqlite3.connect(":memory:")
     db.executescript(_schema_sql())
-    tables = db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
+    return db
+
+
+def test_store_schema_applies_and_every_table_is_strict():
+    tables = _db().execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall()
     assert len(tables) >= 18
     for name, sql in tables:
         assert sql.rstrip().endswith("STRICT"), name
 
 
+def test_every_foreign_key_names_a_real_table_and_column():
+    # SQLite doesn't check REFERENCES targets at CREATE time, so check them here.
+    db = _db()
+    tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    columns = {t: {row[1] for row in db.execute(f"PRAGMA table_info({t})")} for t in tables}
+    for table in tables:
+        for fk in db.execute(f"PRAGMA foreign_key_list({table})"):
+            target, source_col, target_col = fk[2], fk[3], fk[4]
+            assert target in columns, f"{table}.{source_col} -> missing table {target}"
+            assert source_col in columns[table], f"{table}: no column {source_col}"
+            assert (target_col or "id") in columns[target], f"{table} -> {target}.{target_col}"
+
+
+def _check_values(column: str, table: str) -> list[str]:
+    pattern = rf"CREATE TABLE {table} \((.*?)\) STRICT;"
+    body = re.search(pattern, _schema_sql(), re.S)
+    assert body, f"table {table} not found in the schema"
+    check = re.search(
+        rf"\b{column} TEXT[^,]*?CHECK \({column} IN\s*\((.*?)\)\)", body.group(1), re.S
+    )
+    assert check, f"no CHECK list for {table}.{column}"
+    return re.findall(r"'(\w+)'", check.group(1))
+
+
 def test_audit_is_append_only():
-    db = sqlite3.connect(":memory:")
-    db.executescript(_schema_sql())
+    db = _db()
     db.execute(
         "INSERT INTO audit (seq, at, actor, action, meta, prev_hash, hash) "
         "VALUES (1, 0, 'core', 'queued', '{}', ?, ?)",
@@ -50,13 +77,21 @@ def test_audit_is_append_only():
             raise AssertionError(f"{statement} was allowed")
 
 
-def test_states_in_the_schema_match_the_lifecycle():
-    text = SPEC.read_text()
-    lifecycle = _sections(text)["Task lifecycle"]
-    listed = re.search(r"States: (.*?)\. Terminal", lifecycle, re.S).group(1)
-    states = re.findall(r"`(\w+)`", listed)
-    check = re.search(r"state TEXT NOT NULL CHECK \(state IN\s*\((.*?)\)\)", _schema_sql(), re.S)
-    assert states == re.findall(r"'(\w+)'", check.group(1))
+def test_task_states_in_the_schema_match_the_lifecycle():
+    lifecycle = _sections(SPEC.read_text())["Task lifecycle"]
+    listed = re.search(r"States: (.*?)\. Terminal", lifecycle, re.S)
+    assert listed, "the lifecycle section no longer lists its states"
+    assert re.findall(r"`(\w+)`", listed.group(1)) == _check_values("state", "tasks")
+
+
+def test_terminal_reasons_match_the_finish_outcomes():
+    finish = _sections(SPEC.read_text())["worker.finish and finalize"]
+    sent = re.search(
+        r"for every outcome: (.*?)\. `worker_lost` and `lease_lost` are set", finish, re.S
+    )
+    assert sent, "the finish section no longer lists its outcomes"
+    outcomes = re.findall(r"`(\w+)`", sent.group(1)) + ["worker_lost", "lease_lost"]
+    assert outcomes == _check_values("terminal_reason", "attempts")
 
 
 def test_section_anchors_are_unique():
@@ -66,6 +101,8 @@ def test_section_anchors_are_unique():
 
 
 def test_every_section_fits_the_context_budget():
-    # AutoLoop passes cited sections to the builder, capped at 16,000 characters in all.
+    # AutoLoop passes an issue's cited sections to the builder, capped at 16,000 characters in
+    # all. No single section may use most of that; each issue keeps its own citations under
+    # the cap when it's written.
     for heading, body in _sections(SPEC.read_text()).items():
         assert len(body) <= 12_000, heading
