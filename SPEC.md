@@ -374,7 +374,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` every 10 min, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` every minute, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
@@ -403,10 +403,9 @@ they never open a user gate.
   in one transaction (check and update), so a second daemon start can't end it twice. It
   revokes both tokens, sets the terminal reason (`lease_lost` if the runner is alive,
   `worker_lost` if not) and records `leases.stop_started_at`. Then it stops what's left: SIGTERM
-  to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`.
-  The timing comes from that column, so a daemon restart mid-way picks up where it was. The
-  lease row **stays** until the runner is not alive and the harness group is gone; only then is
-  it deleted and the retry rule applied, on a later tick. If anything still exists 90 s after
+  to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`,
+  also when the daemon restarts in between. The lease row **stays** until the runner is not alive
+  and the harness group is gone; only then is it deleted and the retry rule applied, on a later tick. If anything still exists 90 s after
   `stop_started_at`, the task ends `failed` with `fail_code` `LEASE_LOST`, no retry, and the
   stuck PID and group go into the `lease_stuck` audit row, which doctor reports for the owner to
   stop by hand. The lease row still stays until the processes are gone: while it exists it holds
@@ -421,15 +420,17 @@ they never open a user gate.
   Exactly one live attempt exists in every case.
 - A replacement attempt never starts before the old one has stopped: process group gone, lease
   ended.
-- At the wall clock cap the runner sends SIGTERM to the harness process group (the session the
-  launcher started), waits 10 s, then SIGKILL. No child survives.
+- At the wall clock cap the runner sends SIGTERM to the harness process group, waits 10 s, then
+  SIGKILL. No child survives.
 - Every way an attempt ends revokes both its tokens, the runner token and the bridge token
   ([Identities and scopes](#identities-and-scopes)). Each token row keeps its hash and
   attempt ID.
-- Cancelling a running task moves it to `cancelled` and has the runner kill the harness group.
-  The attempt keeps its lease and both tokens until the runner sends `worker.finish` with outcome
-  `cancelled` (evidence staged as for every outcome), or until the lease expires. `finalize()`
-  then records the attempt and leaves the task `cancelled`: no gate, no retry.
+- Cancelling a running task moves it to `cancelled`. The next `worker.heartbeat` still extends the
+  lease and returns `{ok: true, cancelled: true}` (otherwise `{ok: true}`): the runner then kills
+  the harness group. The attempt keeps its lease and both tokens until the runner sends
+  `worker.finish` with outcome `cancelled` (evidence staged as for every outcome), or until the
+  lease expires. `finalize()` then records the attempt and leaves the task `cancelled`: no gate,
+  no retry.
 
 `attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
 `state` follows from it:
@@ -1232,7 +1233,7 @@ list in a later file replaces the whole list. Unknown keys are an error.
 
 ```yaml
 version: 1
-scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 10,
+scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 1,
              lease_ttl_minutes: 25, retries: 3, backoff_minutes: [1, 5, 25] }
 bounds: { wall_clock_minutes: 45, turn_cap: 40 }   # a class may lower these, not raise them
 retention:
