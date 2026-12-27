@@ -1,11 +1,12 @@
-"""The store's rows as frozen dataclasses, and enums for their ``CHECK`` lists.
+"""The store's rows as frozen dataclasses, enums for their ``CHECK`` lists, and driver results.
 
-Each dataclass has one field per column of its table in SPEC.md#store-schema, in column order.
-Times are integer Unix seconds.
+Each row has one field per column of its table in SPEC.md#store-schema, in column order.
+Times are integer Unix seconds. ``Check`` and ``FetchResult`` are what a source driver returns.
 """
 
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 
 class TaskState(StrEnum):
@@ -238,3 +239,21 @@ class AuditEvent:
     meta: str
     prev_hash: str
     hash: str
+
+
+@dataclass(frozen=True)
+class Check:
+    """The result of one check."""
+
+    ok: bool
+    name: str
+    hint: str  # what to do about a failure
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Where a source driver wrote what it fetched."""
+
+    meta: Path  # meta.json, in the meta.v1 shape
+    diff: Path  # diff.patch
+    files: Path  # files/, the head revision's tree

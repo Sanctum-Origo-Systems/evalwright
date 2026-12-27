@@ -1,4 +1,4 @@
-"""The value types match the schema in SPEC.md, column by column."""
+"""The value types match SPEC.md: the store's rows column by column, then the driver results."""
 
 import dataclasses
 import re
@@ -15,8 +15,10 @@ from evalwright.core.types import (
     Attempt,
     AttemptState,
     AuditEvent,
+    Check,
     Decision,
     DecisionKind,
+    FetchResult,
     Gate,
     GateStatus,
     Identity,
@@ -156,6 +158,21 @@ def test_instances_are_frozen(cls):
     for name in names:
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(row, name, 1)
+
+
+@pytest.mark.parametrize(
+    ("cls", "expected"),
+    [
+        (Check, {"ok": bool, "name": str, "hint": str}),
+        (FetchResult, {"meta": Path, "diff": Path, "files": Path}),
+    ],
+)
+def test_driver_results_have_the_spec_fields_in_order_and_are_frozen(cls, expected):
+    assert list(get_type_hints(cls).items()) == list(expected.items())
+    result = cls(**dict.fromkeys(expected))
+    for name in expected:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(result, name, 1)
 
 
 def test_terminal_states():
