@@ -95,6 +95,11 @@ def test_a_unix_socket_still_works(short_tmp):
         (["env", "A=1", "-i", "gh", "auth"], False, "gh"),
         (["/usr/bin/time", "-v", "claude"], False, "claude"),
         (["timeout", "5", "glab", "mr"], False, "glab"),
+        (["timeout", "5s", "gh"], False, "gh"),
+        (["env", "-u", "HOME", "gh"], False, "gh"),
+        (["sudo", "-u", "someone", "claude"], False, "claude"),
+        (["gh auth status"], True, "gh"),
+        (["echo ok", "claude"], True, "claude"),
         (["env", "python3", "-V"], False, None),
         (["sh", "-c", "echo ok"], False, None),
         ("cd /tmp&&gh api", True, "gh"),
@@ -145,3 +150,25 @@ def test_the_guard_is_undone_after_the_test():
 def test_short_tmp_fits_a_socket_path_on_every_platform(short_tmp):
     # 104 bytes is macOS's sun_path, the smaller of the two supported platforms.
     assert len(str(short_tmp / "evalwright.sock").encode()) < 104
+
+
+def test_popen_positional_executable_is_checked():
+    with pytest.raises(GuardError):
+        subprocess.Popen(["harmless"], -1, "/usr/bin/gh")
+
+
+def test_a_broad_except_exception_cannot_swallow_the_guard():
+    with pytest.raises(GuardError):
+        try:
+            subprocess.run(["claude", "-p", "hi"], check=False)
+        except Exception:  # what product code might do
+            pass
+
+
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_a_datagram_to_the_network_fails(family):
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        with pytest.raises(GuardError):
+            sock.sendto(b"x", ("localhost", 9))
+        with pytest.raises(GuardError):
+            sock.sendmsg([b"x"], [], 0, ("localhost", 9))
