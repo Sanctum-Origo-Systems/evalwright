@@ -35,6 +35,26 @@ def test_posix_spawnp_of_a_guarded_program_fails():
         os.posix_spawnp("claude", ["claude", "--version"], os.environ)
 
 
+def test_popen_executable_keyword_is_checked():
+    with pytest.raises(GuardError):
+        subprocess.Popen(["harmless"], executable="/usr/bin/gh")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: os.execv("/usr/bin/claude", ["claude"]),
+        lambda: os.execvp("gh", ["gh", "auth"]),
+        lambda: os.execl("/usr/bin/glab", "glab"),
+        lambda: os.spawnvp(os.P_WAIT, "claude", ["claude", "-p"]),
+        lambda: os.spawnlp(os.P_WAIT, "gh", "gh", "auth"),
+    ],
+)
+def test_os_exec_and_spawn_of_a_guarded_program_fail(call):
+    with pytest.raises(GuardError):
+        call()
+
+
 def test_an_unguarded_program_still_runs():
     done = subprocess.run([sys.executable, "-c", "print('ok')"], capture_output=True, text=True)
     assert done.stdout.strip() == "ok"
@@ -70,6 +90,19 @@ def test_a_unix_socket_still_works(tmp_path):
         (["claude-helper"], False, None),
         ("echo claude", True, "claude"),
         ([], False, None),
+        (["sh", "-c", "gh api user"], False, "gh"),
+        (["bash", "-lc", "cd /tmp && claude -p hi"], False, "claude"),
+        (["env", "A=1", "-i", "gh", "auth"], False, "gh"),
+        (["/usr/bin/time", "-v", "claude"], False, "claude"),
+        (["timeout", "5", "glab", "mr"], False, "glab"),
+        (["env", "python3", "-V"], False, None),
+        (["sh", "-c", "echo ok"], False, None),
+        ("cd /tmp&&gh api", True, "gh"),
+        ("true;gh api", True, "gh"),
+        ("(gh api)", True, "gh"),
+        ("x $(claude -p)", True, "claude"),
+        ("echo `security dump`", True, "security"),
+        ("echo 'unbalanced; gh", True, "gh"),
     ],
 )
 def test_guarded_program(command, shell, expected):
@@ -90,7 +123,7 @@ class _Request:
 
 
 def test_a_live_test_is_not_guarded():
-    # The autouse guard is active here, so step out of it first to see the bare behavior.
+    # The autouse guard is already active here: a live request must leave Popen as it is.
     active = subprocess.Popen.__init__
     gen = no_live_calls(_Request(live=True))
     next(gen)

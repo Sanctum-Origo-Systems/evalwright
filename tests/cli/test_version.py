@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from importlib.metadata import entry_points
 
 import pytest
 
@@ -19,8 +20,9 @@ def test_version_prints_package_api_and_schema_versions(capsys):
     )
 
 
-def test_version_json(capsys):
-    assert main(["--json", "version"]) == 0
+@pytest.mark.parametrize("argv", [["--json", "version"], ["version", "--json"]])
+def test_version_json(capsys, argv):
+    assert main(argv) == 0
     data = json.loads(capsys.readouterr().out)
     assert data == {
         "version": evalwright.__version__,
@@ -47,7 +49,14 @@ def test_unknown_command_is_a_usage_error(capsys):
     assert exc.value.code == 2
 
 
-def test_installed_entry_point_runs():
+def test_console_script_is_evalwright_only(capsys):
+    scripts = [ep for ep in entry_points(group="console_scripts") if ep.dist.name == "evalwright"]
+    assert [(ep.name, ep.value) for ep in scripts] == [("evalwright", "evalwright.cli.main:main")]
+    assert scripts[0].load()(["version"]) == 0
+    assert capsys.readouterr().out.startswith(f"evalwright {evalwright.__version__} ")
+
+
+def test_module_runs_as_a_script():
     done = subprocess.run(
         [sys.executable, "-m", "evalwright.cli.main", "version"],
         capture_output=True,
