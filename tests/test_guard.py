@@ -69,8 +69,8 @@ def test_an_internet_socket_connection_fails(family):
             sock.connect_ex(("localhost", 9))
 
 
-def test_a_unix_socket_still_works(tmp_path):
-    path = str(tmp_path / "s.sock")
+def test_a_unix_socket_still_works(short_tmp):
+    path = str(short_tmp / "s.sock")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(path)
         server.listen(1)
@@ -140,3 +140,8 @@ def test_the_guard_is_undone_after_the_test():
     with pytest.raises(StopIteration):
         next(gen)
     assert subprocess.Popen.__init__ is before
+
+
+def test_short_tmp_fits_a_socket_path_on_every_platform(short_tmp):
+    # 104 bytes is macOS's sun_path, the smaller of the two supported platforms.
+    assert len(str(short_tmp / "evalwright.sock").encode()) < 104
