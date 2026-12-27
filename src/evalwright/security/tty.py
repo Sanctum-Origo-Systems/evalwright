@@ -9,6 +9,13 @@ from collections.abc import Iterable
 from typing import Protocol
 
 
+class NoTerminalError(Exception):
+    """Signing or confirming needs a terminal, and there is none. The CLI exits 5."""
+
+    def __init__(self) -> None:
+        super().__init__("this needs a terminal: run the command yourself in an interactive one")
+
+
 class Tty(Protocol):
     """The user's terminal, for signing and confirming."""
 
