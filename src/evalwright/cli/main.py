@@ -10,6 +10,7 @@ from pathlib import Path
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.cli.init import InitError, init_home
+from evalwright.cli.launch import launch
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError
@@ -63,6 +64,31 @@ def _home(text: str) -> Path:
     return Path(os.path.expanduser(text)).absolute()
 
 
+def _cmd_launch(args: argparse.Namespace) -> int:
+    return launch(args.pgid_file, args.child_argv)
+
+
+class _CommandParser(argparse.ArgumentParser):
+    """A command's parser. With ``takes_child_argv``, its arguments end in ``-- <argv...>``.
+
+    What follows the first ``--`` is another program's argument list. It goes into
+    ``child_argv`` without argparse seeing it, so no flag or further ``--`` is taken from it.
+    """
+
+    takes_child_argv = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        if not self.takes_child_argv:
+            return super().parse_known_args(args, namespace)
+        args = list(args)
+        split = args.index("--") if "--" in args else len(args)
+        namespace, extra = super().parse_known_args(args[:split], namespace)
+        namespace.child_argv = args[split + 1 :]
+        if not namespace.child_argv:
+            self.error("a program to run is required after --")
+        return namespace, extra
+
+
 def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
     """Add the global flags.
 
@@ -88,7 +114,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="evalwright", description="A local agent runtime with built-in evals."
     )
     _global_flags(parser, top=True)
-    commands = parser.add_subparsers(dest="command", metavar="<command>")
+    commands = parser.add_subparsers(
+        dest="command", metavar="<command>", parser_class=_CommandParser
+    )
     commands.required = True
     init = commands.add_parser("init", help="set up the home folder; safe to run again")
     _global_flags(init, top=False)
@@ -96,6 +124,15 @@ def build_parser() -> argparse.ArgumentParser:
     version = commands.add_parser("version", help="print package, API and schema versions")
     _global_flags(version, top=False)
     version.set_defaults(func=_cmd_version)
+    launch_command = commands.add_parser(
+        "launch",
+        help="internal: record a new process group, then run a program in it",
+        usage="evalwright launch [-h] [--json] [--debug] [--home <path>] <pgid file> -- <argv...>",
+    )
+    launch_command.takes_child_argv = True
+    _global_flags(launch_command, top=False)
+    launch_command.add_argument("pgid_file", metavar="<pgid file>", type=Path)
+    launch_command.set_defaults(func=_cmd_launch)
     return parser
 
 

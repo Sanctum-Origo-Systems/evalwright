@@ -1,0 +1,299 @@
+"""``evalwright launch`` (FR-8a): the process group is on disk before the harness runs."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from evalwright.cli import launch as launch_module
+from evalwright.cli.launch import launch, process_start_time
+from evalwright.cli.main import build_parser, main
+
+LAUNCH = [sys.executable, "-m", "evalwright.cli.main", "launch"]
+
+
+class Exec(BaseException):
+    """Raised by the fake ``os.execvp``, which like the real one never returns on success.
+
+    Not an ``Exception``, so the error handler in ``main`` doesn't take it for a failure.
+    """
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Fake the calls that would change or replace the test process. Returns those made."""
+    made = []
+
+    def execvp(file, argv):
+        made.append(("execvp", file, list(argv)))
+        raise Exec
+
+    monkeypatch.setattr(launch_module.os, "setsid", lambda: made.append(("setsid",)))
+    monkeypatch.setattr(launch_module.os, "fsync", lambda fd: made.append(("fsync",)))
+    monkeypatch.setattr(launch_module.os, "execvp", execvp)
+    return made
+
+
+@pytest.fixture
+def eastern_time():
+    # A POSIX rule, so the test doesn't need the machine's time zone database.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def expected_content():
+    return f"{os.getpid()} {process_start_time(os.getpid())}"
+
+
+def assert_one_error_line(err):
+    assert err.endswith("\n")
+    assert len(err.splitlines()) == 1
+    assert "Traceback" not in err
+
+
+def test_child_keeps_the_pid_recorded_in_the_pgid_file(tmp_path):
+    pgid_file = tmp_path / "harness.pgid"
+    child = "import os, sys; print(os.getpid(), flush=True); sys.stdin.read()"
+    with subprocess.Popen(
+        [*LAUNCH, str(pgid_file), "--", sys.executable, "-c", child],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        child_pid = int(proc.stdout.readline())  # then it blocks until stdin closes
+        pid, start_time = map(int, pgid_file.read_text().split(" "))
+        assert pid == child_pid == proc.pid
+        assert os.getpgid(pid) == os.getsid(pid) == pid
+        assert start_time == process_start_time(pid)
+    assert proc.returncode == 0
+
+
+def test_order_is_setsid_then_fsync_of_the_whole_file_then_exec(tmp_path, monkeypatch, calls):
+    pgid_file = tmp_path / "harness.pgid"
+
+    def fsync(fd):
+        assert os.fstat(fd).st_ino == pgid_file.stat().st_ino
+        calls.append(("fsync", pgid_file.read_text()))
+
+    monkeypatch.setattr(launch_module.os, "fsync", fsync)
+    with pytest.raises(Exec):
+        launch(pgid_file, ["prog", "arg"])
+    assert calls == [
+        ("setsid",),
+        ("fsync", expected_content()),
+        ("execvp", "prog", ["prog", "arg"]),
+    ]
+
+
+def test_old_content_is_replaced(tmp_path, calls):
+    pgid_file = tmp_path / "harness.pgid"
+    pgid_file.write_text("9" * 200 + "\nold\n")
+    with pytest.raises(Exec):
+        launch(pgid_file, ["prog"])
+    assert pgid_file.read_text() == expected_content()
+
+
+def test_missing_parent_folder_fails_without_exec(tmp_path, calls, capsys):
+    assert launch(tmp_path / "absent" / "harness.pgid", ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert calls == [("setsid",)]
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "error"),
+    [
+        (launch_module.os, "setsid", PermissionError(1, "Operation not permitted")),
+        (launch_module, "process_start_time", FileNotFoundError(2, "No such file or directory")),
+        (launch_module, "process_start_time", ValueError("unexpected /proc stat line")),
+        (launch_module, "process_start_time", subprocess.CalledProcessError(1, ["ps"])),
+        (launch_module.os, "fsync", OSError(5, "Input/output error")),
+    ],
+)
+def test_a_failed_step_fails_without_exec(tmp_path, monkeypatch, calls, capsys, owner, name, error):
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(owner, name, fail)
+    assert launch(tmp_path / "harness.pgid", ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert "execvp" not in [call[0] for call in calls]
+
+
+def test_a_failed_write_fails_without_exec(tmp_path, monkeypatch, calls, capsys):
+    class FullDisk:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def write(self, text):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(launch_module, "open", lambda *a, **k: FullDisk(), raising=False)
+    assert launch(tmp_path / "harness.pgid", ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert calls == [("setsid",)]
+
+
+def test_a_program_that_does_not_exist_exits_1(tmp_path):
+    done = subprocess.run(
+        [*LAUNCH, str(tmp_path / "harness.pgid"), "--", "evalwright-no-such-program"],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert_one_error_line(done.stderr)
+    assert "evalwright-no-such-program" in done.stderr
+
+
+def test_arguments_after_the_separator_reach_the_child_unchanged(tmp_path):
+    child_args = ["--json", "a b", "--", "--home", "/x", "", "-h", "--", "launch"]
+    child = "import json, sys; print(json.dumps(sys.argv[1:]))"
+    done = subprocess.run(
+        [*LAUNCH, str(tmp_path / "harness.pgid"), "--", sys.executable, "-c", child, *child_args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(done.stdout) == child_args
+
+
+@pytest.mark.parametrize("child_argv", [["--home", "--", "--json"], ["--", "prog"]])
+def test_the_child_argv_may_start_with_a_flag_or_separator(tmp_path, calls, child_argv):
+    with pytest.raises(Exec):
+        main(["--json", "launch", str(tmp_path / "harness.pgid"), "--", *child_argv])
+    assert calls[-1] == ("execvp", child_argv[0], child_argv)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (["--home", "/x/h", "--debug"], []),
+        ([], ["--home", "/x/h", "--debug"]),
+        (["--home", "/x/h"], ["--debug"]),
+        (["--debug"], ["--home", "/x/h"]),
+    ],
+)
+def test_global_flags_before_the_separator_are_evalwrights(tmp_path, calls, before, after):
+    pgid_file = tmp_path / "harness.pgid"
+    child_argv = ["prog", "--home", "/child", "--debug", "--", "--home=/other"]
+    argv = [*before, "launch", *after, str(pgid_file), "--", *child_argv]
+    args = build_parser().parse_args(argv)
+    assert (args.home, args.debug, args.pgid_file) == (Path("/x/h"), True, pgid_file)
+    with pytest.raises(Exec):
+        main(argv)
+    assert calls[-1] == ("execvp", "prog", child_argv)
+
+
+def test_global_flags_after_the_separator_are_only_the_childs(tmp_path, monkeypatch, calls):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    child_argv = ["prog", "--home", "/child", "--debug"]
+    argv = ["launch", str(tmp_path / "harness.pgid"), "--", *child_argv]
+    args = build_parser().parse_args(argv)
+    assert (args.home, args.debug) == (tmp_path / "evalwright", False)
+    with pytest.raises(Exec):
+        main(argv)
+    assert calls[-1] == ("execvp", "prog", child_argv)
+
+
+def test_help_names_every_global_flag(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "200")  # so that no usage is wrapped
+
+    def usage_flags(command):
+        with pytest.raises(SystemExit) as exc:
+            main([command, "--help"])
+        assert exc.value.code == 0
+        return re.findall(r"\[.*?\]", capsys.readouterr().out.splitlines()[0])
+
+    # launch's usage is written by hand; argparse writes the one of version, which has no others.
+    flags = usage_flags("version")
+    assert {"[--json]", "[--debug]", "[--home <path>]"} <= set(flags)
+    assert usage_flags("launch") == flags
+
+
+@pytest.mark.parametrize("nul_in", ["program", "argument"])
+def test_a_nul_byte_fails_without_exec(tmp_path, nul_in):
+    # In its own process with the real exec, which would replace the test process if it worked.
+    code = """if True:
+        import sys
+        from pathlib import Path
+        from evalwright.cli.launch import launch
+        argv = [sys.executable, "-c", "print('executed')", "x"]
+        argv[{"program": 0, "argument": 3}[sys.argv[2]]] += "\\0"
+        sys.exit(launch(Path(sys.argv[1]), argv))
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "harness.pgid"), nul_in],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert_one_error_line(done.stderr)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--", "prog"],
+        ["harness.pgid"],
+        ["harness.pgid", "--"],
+        ["harness.pgid", "prog"],
+        ["harness.pgid", "extra", "--", "prog"],
+    ],
+)
+def test_a_missing_file_or_program_is_a_usage_error(tmp_path, monkeypatch, calls, args):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main(["launch", *args])
+    assert exc.value.code == 2
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("lstart", "expected"),
+    [
+        ("Thu Jan  1 00:00:00 2026\n", 1767243600),  # EST, UTC-5
+        ("Wed Jul 15 13:30:05 2026    \n", 1784136605),  # EDT, UTC-4
+    ],
+)
+def test_macos_start_time_comes_from_ps(
+    tmp_path, monkeypatch, calls, eastern_time, lstart, expected
+):
+    runs = []
+
+    def run(argv, **kwargs):
+        runs.append((argv, kwargs["env"]["LC_ALL"]))
+        return subprocess.CompletedProcess(argv, 0, stdout=lstart, stderr="")
+
+    monkeypatch.setattr(launch_module.sys, "platform", "darwin")
+    monkeypatch.setattr(launch_module.subprocess, "run", run)
+    pgid_file = tmp_path / "harness.pgid"
+    with pytest.raises(Exec):
+        launch(pgid_file, ["prog"])
+    assert runs == [(["ps", "-o", "lstart=", "-p", str(os.getpid())], "C")]
+    assert pgid_file.read_text() == f"{os.getpid()} {expected}"
+
+
+def test_linux_start_time_is_field_22_after_the_last_parenthesis():
+    # Fields 4 to 52 each hold their own number.
+    fields = " ".join(["S", *(str(n) for n in range(4, 53))])
+    stat = f"4321 (odd) name (x) 7 8) {fields}\n".encode()
+    assert launch_module._start_time_from_stat(stat) == 22
+
+
+def test_a_malformed_stat_line_is_a_value_error():
+    with pytest.raises(ValueError):
+        launch_module._start_time_from_stat(b"4321 (prog) S 1 2\n")
