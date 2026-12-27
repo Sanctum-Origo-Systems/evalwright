@@ -189,3 +189,51 @@ def test_an_id_key_that_is_not_a_uuid_is_mapped_too():
     line = json.dumps({"type": "x", "request_id": "req_011CExample"})
     out, _ = san.sanitize_lines([line], HOME, USER)
     assert json.loads(out[0])["request_id"] == "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ("projects/-home-jordan-evalwright/s.jsonl", "projects/-home-example-evalwright/s.jsonl"),
+        ("host jordan-laptop", "host example-laptop"),
+        ("Author: Jordan <x>", "Author: example <x>"),
+        ("JORDAN was here", "example was here"),
+    ],
+)
+def test_the_user_name_is_replaced_next_to_hyphens_and_in_any_case(raw, clean):
+    out, _ = san.sanitize_lines([raw], HOME, USER)
+    assert out == [clean]
+    assert list(san.leftovers([raw], HOME, USER))
+    assert list(san.leftovers(out, HOME, USER)) == []
+
+
+def test_a_path_that_only_starts_with_the_home_is_not_the_home():
+    line = json.dumps({"type": "x", "p": "/home/jordanb/x"})
+    out, _ = san.sanitize_lines([line], "/home/jordan", "zzz")
+    assert json.loads(out[0])["p"] == "/home/jordanb/x"
+    assert list(san.leftovers([line], "/home/jordan", "zzz")) == []
+
+
+@pytest.mark.parametrize("pin", ["react@18.2.0", "pkg@1.2.3", "npx create-app@latest"])
+def test_a_package_pin_is_not_an_email(pin):
+    assert list(san.leftovers([json.dumps({"type": "x", "c": pin})], HOME, USER)) == []
+
+
+def test_tools_given_as_objects_are_filtered_by_name():
+    init = {"type": "system", "tools": [{"name": "Read"}, {"name": "mcp__notes__x"}, 7]}
+    out, sanitizer = san.sanitize_lines([json.dumps(init)], HOME, USER)
+    assert json.loads(out[0])["tools"] == [{"name": "Read"}]
+    assert sanitizer.dropped == 2
+    assert list(san.leftovers([json.dumps(init)], HOME, USER)) == ["line 1: tool list"]
+
+
+def test_the_user_name_after_a_hyphen_is_replaced():
+    out, _ = san.sanitize_lines(["runner build-jordan-01"], "/srv/u1001", USER)
+    assert out == ["runner build-example-01"]
+
+
+def test_the_slug_form_of_a_home_without_the_user_name_is_replaced():
+    raw = "projects/-srv-u1001-evalwright/s.jsonl"
+    out, _ = san.sanitize_lines([raw], "/srv/u1001", USER)
+    assert out == ["projects/-home-example-evalwright/s.jsonl"]
+    assert list(san.leftovers([raw], "/srv/u1001", USER)) == ["line 1: home path"]

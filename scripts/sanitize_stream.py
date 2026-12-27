@@ -49,7 +49,7 @@ BUILTIN_TOOLS = frozenset(
     }
 )
 OWN_MCP_SERVER = "evalwright"
-# Init-event lists that describe the machine's setup. Emptied, except evalwright's own entries.
+# Init-event lists that describe the machine's setup. Emptied completely.
 SETUP_LISTS = ("slash_commands", "agents", "skills", "plugins")
 # Keys whose values identify a session, request or message. Mapped to stable fakes.
 ID_KEYS = frozenset({"session_id", "uuid", "parent_uuid", "request_id"})
@@ -57,7 +57,35 @@ _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 _FAKE_UUID = re.compile(r"\b00000000-0000-4000-8000-[0-9]{12}\b")
 _MESSAGE_ID = re.compile(r"\bmsg_[0-9A-Za-z]{8,}\b")
 _FAKE_MESSAGE_ID = re.compile(r"\bmsg_example[0-9]{6}\b")
-_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+# A domain must end in a letters-only top-level label, so `pkg@1.2.3` pins don't count.
+_EMAIL = re.compile(r"\b[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
+
+
+def _user_pattern(user: str) -> re.Pattern[str]:
+    """The user name as a whole word, any case: `-home-jordan-x` and `Jordan` match,
+    `jordanian` doesn't."""
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(user)}(?![A-Za-z0-9])", re.I)
+
+
+def _home_pattern(home: str) -> re.Pattern[str]:
+    """The home folder as a path (`/home/jordan`, `/home/jordan/x`, not `/home/jordanb`), or
+    in the slug form some harnesses use for project folders (`-home-jordan`)."""
+    home = home.rstrip("/")
+    forms = [re.escape(home), re.escape(home.replace("/", "-"))]
+    return re.compile(rf"(?:{'|'.join(forms)})(?![A-Za-z0-9_.])")
+
+
+def _tool_name(tool: object) -> str:
+    if isinstance(tool, str):
+        return tool
+    if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+        return tool["name"]
+    return ""
+
+
+def _kept_tool(tool: object) -> bool:
+    name = _tool_name(tool)
+    return name in BUILTIN_TOOLS or name.startswith(f"mcp__{OWN_MCP_SERVER}__")
 
 
 @dataclass
@@ -80,8 +108,11 @@ class Sanitizer:
         return self.message_ids[value]
 
     def text(self, value: str) -> str:
-        value = value.replace(self.home.rstrip("/"), FAKE_HOME)
-        value = re.sub(rf"(?<![\w.-]){re.escape(self.user)}(?![\w-])", FAKE_USER, value)
+        value = _home_pattern(self.home).sub(
+            lambda m: FAKE_HOME if m.group(0).startswith("/") else FAKE_HOME.replace("/", "-"),
+            value,
+        )
+        value = _user_pattern(self.user).sub(FAKE_USER, value)
         value = _UUID.sub(lambda m: self.fake_id(m.group(0).lower()), value)
         return _MESSAGE_ID.sub(self.fake_message_id, value)
 
@@ -100,11 +131,7 @@ class Sanitizer:
         if isinstance(event, dict) and event.get("type") == "system":
             event = dict(event)
             if isinstance(event.get("tools"), list):
-                kept = [
-                    t
-                    for t in event["tools"]
-                    if t in BUILTIN_TOOLS or str(t).startswith(f"mcp__{OWN_MCP_SERVER}__")
-                ]
+                kept = [t for t in event["tools"] if _kept_tool(t)]
                 self.dropped += len(event["tools"]) - len(kept)
                 event["tools"] = kept
             if isinstance(event.get("mcp_servers"), list):
@@ -142,9 +169,10 @@ def sanitize_lines(lines: list[str], home: str, user: str) -> tuple[list[str], S
 
 def leftovers(lines: list[str], home: str, user: str) -> Iterator[str]:
     """What still identifies the machine, one line per finding, or nothing."""
-    user_word = re.compile(rf"(?<![\w.-]){re.escape(user)}(?![\w-])")
+    user_word = _user_pattern(user)
+    home_path = _home_pattern(home)
     for n, line in enumerate(lines, 1):
-        if home.rstrip("/") in line:
+        if home_path.search(line):
             yield f"line {n}: home path"
         if user_word.search(line):
             yield f"line {n}: user name"
@@ -160,9 +188,7 @@ def leftovers(lines: list[str], home: str, user: str) -> Iterator[str]:
             continue
         if isinstance(event, dict) and event.get("type") == "system":
             tools = event.get("tools") or []
-            if any(
-                t not in BUILTIN_TOOLS and not str(t).startswith("mcp__evalwright__") for t in tools
-            ):
+            if not all(_kept_tool(t) for t in tools):
                 yield f"line {n}: tool list"
             servers = event.get("mcp_servers") or []
             if any(not isinstance(s, dict) or s.get("name") != OWN_MCP_SERVER for s in servers):
