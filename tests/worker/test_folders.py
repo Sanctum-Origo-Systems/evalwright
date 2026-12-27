@@ -12,6 +12,7 @@ from evalwright.worker.folders import (
     EvidenceEntry,
     StagedEvidence,
     add_runner_file,
+    empty_work_folder,
     prepare_harness_folders,
     remove_run_files,
     seal_evidence,
@@ -404,6 +405,34 @@ def test_the_harness_gets_an_empty_artifacts_folder(used_task, outside, leave):
     before, mode = snapshot(outside), outside.stat().st_mode
     prepare_harness_folders(used_task)
     assert_ready(used_task)
+    assert snapshot(outside) == before
+    assert outside.stat().st_mode == mode
+
+
+@pytest.mark.parametrize("leave", [leave_as_is, leave_missing, leave_read_only, leave_locked])
+def test_the_work_folder_is_emptied_or_made(used_task, outside, leave):
+    (used_task / "work").rename(used_task / "old-work")
+    (used_task / "artifacts").rename(used_task / "work")  # it has nested folders and symlinks
+    leave(used_task / "work", outside)
+    before, mode = snapshot(outside), outside.stat().st_mode
+    run = snapshot(used_task / "run")
+    empty_work_folder(used_task)
+    assert (used_task / "work").is_dir(follow_symlinks=False)
+    assert (used_task / "work").stat().st_mode & 0o777 == 0o700
+    assert list((used_task / "work").iterdir()) == []
+    assert snapshot(outside) == before
+    assert outside.stat().st_mode == mode
+    assert snapshot(used_task / "run") == run
+
+
+@pytest.mark.parametrize("leave", [leave_a_link, leave_a_dangling_link, leave_a_file])
+def test_a_work_that_is_no_real_folder_is_not_emptied(used_task, outside, leave):
+    leave(used_task / "work", outside)
+    before, mode = snapshot(outside), outside.stat().st_mode
+    left = (used_task / "work").lstat()
+    with pytest.raises(OSError):
+        empty_work_folder(used_task)
+    assert os.path.samestat((used_task / "work").lstat(), left)
     assert snapshot(outside) == before
     assert outside.stat().st_mode == mode
 
