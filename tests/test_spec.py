@@ -22,14 +22,25 @@ def _slug(heading: str) -> str:
 def _schema_sql() -> str:
     section = _sections(SPEC.read_text())["Store schema"]
     blocks = re.findall(r"```sql\n(.*?)```", section, re.S)
-    assert len(blocks) == 1
-    return blocks[0]
+    assert blocks, "the Store schema section has no SQL"
+    return "\n".join(blocks)
 
 
 def _db() -> sqlite3.Connection:
     db = sqlite3.connect(":memory:")
     db.executescript(_schema_sql())
     return db
+
+
+def _check_values(column: str, table: str) -> list[str]:
+    pattern = rf"CREATE TABLE {table} \((.*?)\) STRICT;"
+    body = re.search(pattern, _schema_sql(), re.S)
+    assert body, f"table {table} not found in the schema"
+    check = re.search(
+        rf"\b{column} TEXT[^,]*?CHECK \({column} IN\s*\((.*?)\)\)", body.group(1), re.S
+    )
+    assert check, f"no CHECK list for {table}.{column}"
+    return re.findall(r"'(\w+)'", check.group(1))
 
 
 TABLES = {
@@ -65,24 +76,17 @@ def test_every_foreign_key_names_a_real_table_and_column():
     # SQLite doesn't check REFERENCES targets at CREATE time, so check them here.
     db = _db()
     tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-    columns = {t: {row[1] for row in db.execute(f"PRAGMA table_info({t})")} for t in tables}
+    info = {t: db.execute(f"PRAGMA table_info({t})").fetchall() for t in tables}
+    columns = {t: {row[1] for row in rows} for t, rows in info.items()}
+    primary = {t: [row[1] for row in rows if row[5]] for t, rows in info.items()}
     for table in tables:
         for fk in db.execute(f"PRAGMA foreign_key_list({table})"):
             target, source_col, target_col = fk[2], fk[3], fk[4]
             assert target in columns, f"{table}.{source_col} -> missing table {target}"
             assert source_col in columns[table], f"{table}: no column {source_col}"
-            assert (target_col or "id") in columns[target], f"{table} -> {target}.{target_col}"
-
-
-def _check_values(column: str, table: str) -> list[str]:
-    pattern = rf"CREATE TABLE {table} \((.*?)\) STRICT;"
-    body = re.search(pattern, _schema_sql(), re.S)
-    assert body, f"table {table} not found in the schema"
-    check = re.search(
-        rf"\b{column} TEXT[^,]*?CHECK \({column} IN\s*\((.*?)\)\)", body.group(1), re.S
-    )
-    assert check, f"no CHECK list for {table}.{column}"
-    return re.findall(r"'(\w+)'", check.group(1))
+            # A bare REFERENCES points at the target's primary key.
+            wanted = [target_col] if target_col else primary[target]
+            assert wanted and set(wanted) <= columns[target], f"{table} -> {target}.{target_col}"
 
 
 def test_audit_is_append_only():
@@ -128,14 +132,16 @@ def test_auth_paths_agree():
     assert named, "the Config section no longer names the auth values"
     names = set(re.findall(r"`(\w+)` \(", named.group(1)))
     selftests = re.search(r"CREATE TABLE selftests \((.*?)\) STRICT;", _schema_sql(), re.S)
+    assert selftests, "no selftests table in the schema"
     auth_path = re.search(r"auth_path TEXT NOT NULL,\s*--(.*)", selftests.group(1))
+    assert auth_path, "selftests.auth_path no longer lists its values"
     assert names == set(re.findall(r"'(\w+)'", auth_path.group(1)))
     assert set(re.findall(r"auth: (\w+)", config)) <= names
 
 
 def test_internal_links_resolve():
     text = SPEC.read_text()
-    slugs = {_slug(heading) for heading in re.findall(r"(?m)^## (.+)$", text)}
+    slugs = {_slug(heading) for heading in re.findall(r"(?m)^##+ (.+)$", text)}
     links = re.findall(r"\]\(#([\w-]+)\)", text)
     assert links
     for link in links:
@@ -143,7 +149,7 @@ def test_internal_links_resolve():
 
 
 def test_section_anchors_are_unique():
-    headings = re.findall(r"(?m)^## (.+)$", SPEC.read_text())
+    headings = re.findall(r"(?m)^##+ (.+)$", SPEC.read_text())
     slugs = [_slug(heading) for heading in headings]
     assert len(slugs) == len(set(slugs))
 
@@ -152,5 +158,9 @@ def test_every_section_fits_the_context_budget():
     # AutoLoop passes an issue's cited sections to the builder, capped at 16,000 characters in
     # all. No single section may use most of that; each issue keeps its own citations under
     # the cap when it's written.
-    for heading, body in _sections(SPEC.read_text()).items():
-        assert len(body) <= 12_000, heading
+    text = SPEC.read_text()
+    for heading, body in _sections(text).items():
+        if heading != "Store schema":  # cited by its subsections instead
+            assert len(body) <= 6_000, heading
+    for part in re.split(r"(?m)^### ", _sections(text)["Store schema"])[1:]:
+        assert len(part) <= 4_500, part.splitlines()[0]

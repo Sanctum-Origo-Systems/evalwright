@@ -137,8 +137,7 @@ never print artifact content or a secret.
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
 `add research|plan "<text>"` and `add mr <url>` (FR-11, FR-12, FR-13), `status`, `show <id>`,
 `cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
-(FR-14), `label <id> <label>`
-(FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
+(FR-14), `label <id> <label>` (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
 `doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
 internal `mcp worker` (FR-6) and `hook <event>` (FR-8), and in Phase 4 `service install|remove`
 (FR-2).
@@ -247,15 +246,19 @@ they never open a user gate.
 | `running` | `failed` | not retryable, or retries used up | core |
 | `queued`, `preflight`, `running`, `waiting_gate` | `cancelled` | `task.cancel` | user |
 | `waiting_gate` | `done` | `gate.decide` with a valid signature, on an `open` or `tampered` gate | user |
+| `done` | `waiting_gate` | a stored decision fails verification on read; the gate becomes `tampered` | core |
 
 - Every transition is one SQLite transaction that checks the old state, updates it and writes
   the audit row. Zero rows updated is `INVALID_STATE`.
 - A gate decision is `accepted`, `edited` (accepted after the user changed the draft by hand,
   `evalwright approve <id> --edited`) or `rejected` (`evalwright reject <id>`). All three are
   signed and end in `done`; the decision row says which.
-- A stored decision that fails verification marks the gate `tampered`: the task stays in
-  `waiting_gate`, status shows `TAMPERED`, and only a new signed decision moves it. That decision
-  is verified like any other and accepted on the `tampered` gate.
+- **Tampered gates.** `gate.list`, `task.show` and dispatch re-verify stored decisions. One that
+  fails marks its gate `tampered` and moves the task back from `done` to `waiting_gate` in one
+  transaction (audited); status shows `TAMPERED`. Only a new signed decision moves it on: it is
+  verified like any other and accepted on the `tampered` gate.
+- **Cancelling a task in `waiting_gate`** closes its gate: status `closed`, so it leaves
+  `evalwright gates` and frees the one-open-gate slot.
 - **Fixture tasks don't retry a finished attempt.** A `worker.finish` on a fixture task with
   outcome `ok`, `error` or `timeout` ends in `graded`: the failed attempt is graded (its graders
   fail) and counts as one of the k runs, so retries can't hide failures. A cancelled fixture task
@@ -288,7 +291,8 @@ they never open a user gate.
   `lease_lost` if the lease's `holder_pid` is still alive (that worker will get `LEASE_LOST` and
   stop), `worker_lost` if it isn't. Both delete the lease row, revoke the token and apply the
   retry rule, check and update in one transaction, so a second daemon start can't requeue
-  twice.
+  twice. A task already `cancelled` stays `cancelled`: its attempt gets the same terminal
+  reason, and nothing is retried.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry. A
   replacement attempt can't get a lease until the old row is gone.
 - A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
@@ -378,7 +382,8 @@ Every other call with a revoked token is `BAD_TOKEN`.
 2. Run the graders on that copy; write `grades.json` there and copy it to `artifacts/`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
-**`finalize()`, daemon side:**
+**`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the table
+above: the token belongs to `params.attempt_id`. A scope failure never reaches step 1.
 
 1. **Replay check, read-only.** A stored row for `(attempt_id, idempotency_key)` is returned as
    it was, with no lease check and no writes, except one `finish_conflict` audit row when the
@@ -388,6 +393,9 @@ Every other call with a revoked token is `BAD_TOKEN`.
    `BAD_TOKEN` and nothing changes.
 3. Verify the evidence in place (nothing moves). A missing, changed, unsafe or unlisted file
    makes the outcome `error` with `EVIDENCE_MISSING`, not retried; steps 4 and 5 still run.
+   Nothing is graded as passed on unverified evidence: every grade of that attempt is stored
+   with `passed = 0` and the detail `evidence failed verification`. A fixture task still ends in
+   `graded`, as a failed run.
 4. One transaction: `evidence_files` rows, usage, the `trajectory_summaries` row, score rows,
    `grader_results` rows (with the task's `eval_run_id`, NULL on a real task), then the gate, or
    `graded`, or the failure state with the retry rule (a cancelled task stays `cancelled`),
@@ -719,6 +727,11 @@ FR-4 turns this into `store/migrations/0001_init.sql`. Pragmas on every connect:
 `SCHEMA_MISMATCH` on SQLite older than 3.37. Migrations are forward only, numbered, idempotent,
 one transaction each, run on start. Metadata only: no spec text, diff, prompt or draft.
 
+The tables are split by area below, so an issue can cite the part it needs. Together they
+are `store/migrations/0001_init.sql`, in this order.
+
+### Schema: tasks and identities
+
 ```sql
 CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT;
 
@@ -773,7 +786,11 @@ CREATE TABLE labels (
   CHECK (reason <> 'lowered_signed' OR approval_id IS NOT NULL)
 ) STRICT;
 CREATE INDEX labels_task ON labels(task_id, id);
+```
 
+### Schema: attempts, results and leases
+
+```sql
 CREATE TABLE attempts (
   id INTEGER PRIMARY KEY,
   uid TEXT NOT NULL UNIQUE,                    -- ULID; names the evidence folder; never repeats
@@ -845,13 +862,17 @@ CREATE TABLE leases (
 ) STRICT;
 CREATE UNIQUE INDEX leases_lock ON leases(source_key) WHERE source_key IS NOT NULL;
 CREATE INDEX leases_expiry ON leases(expires_at);
+```
 
+### Schema: gates, approvals and scores
+
+```sql
 CREATE TABLE gates (
   id INTEGER PRIMARY KEY,
   task_id INTEGER NOT NULL REFERENCES tasks(id),
   attempt_id INTEGER NOT NULL REFERENCES attempts(id),
   kind TEXT NOT NULL DEFAULT 'final_review',
-  status TEXT NOT NULL CHECK (status IN ('open','decided','tampered')),
+  status TEXT NOT NULL CHECK (status IN ('open','decided','tampered','closed')),
   opened_at INTEGER NOT NULL,
   decided_at INTEGER,
   approval_id INTEGER REFERENCES approvals(id)
@@ -903,7 +924,11 @@ CREATE TABLE selftests (
   at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX selftests_lookup ON selftests(endpoint, harness_version, policy_hash, auth_path, at);
+```
 
+### Schema: audit
+
+```sql
 CREATE TABLE audit (
   seq INTEGER PRIMARY KEY,                     -- gapless, assigned by the daemon
   at INTEGER NOT NULL,
@@ -919,7 +944,17 @@ CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
   BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
 CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
   BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
+```
 
+Audit actions: `queued`, `label_set`, `label_raised`, `label_lowered`, `preflight_ok`,
+`preflight_failed`, `attempt_started`, `attempt_ended`, `gate_opened`, `gate_decided`,
+`refused`, `deleted`, `pinned`, `unpinned`, `cancelled`, `graded`, `eval_started`,
+`eval_finished`, `finish_conflict`. The hash chain catches casual edits; the signed rows in
+`approvals` are what protect decisions. A `notes` table comes only with FR-17, if it's built.
+
+### Schema: evals and trajectories
+
+```sql
 CREATE TABLE eval_runs (
   id INTEGER PRIMARY KEY,
   mode TEXT NOT NULL CHECK (mode IN ('live','replay')),
@@ -968,9 +1003,3 @@ CREATE TABLE trajectory_summaries (
   wall_ms INTEGER
 ) STRICT;
 ```
-
-Audit actions: `queued`, `label_set`, `label_raised`, `label_lowered`, `preflight_ok`,
-`preflight_failed`, `attempt_started`, `attempt_ended`, `gate_opened`, `gate_decided`,
-`refused`, `deleted`, `pinned`, `unpinned`, `cancelled`, `graded`, `eval_started`,
-`eval_finished`, `finish_conflict`. The hash chain catches casual edits; the signed rows in
-`approvals` are what protect decisions. A `notes` table comes only with FR-17, if it's built.
