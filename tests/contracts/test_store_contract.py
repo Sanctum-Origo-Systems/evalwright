@@ -257,3 +257,26 @@ def test_revoking_changes_only_that_attempts_identities_and_only_once(subject):
 
     assert [find(h) for h in hashes] == [replace(i, revoked_at=600) for i in before]
     assert [find(h) for h in others] == others_before
+
+
+@pytest.mark.parametrize("revoked_at", [None, 600], ids=["live", "revoked"])
+def test_an_attempt_gets_its_identities_only_once(subject, revoked_at):
+    hashes = _add_identities(subject, TASK, ATTEMPT)
+    if revoked_at is not None:
+        subject.store.revoke_identities(ATTEMPT, at=revoked_at)
+    find = subject.store.identity_by_token_hash
+    before = [find(h) for h in hashes]
+    assert [i.revoked_at for i in before] == [revoked_at, revoked_at]
+
+    with pytest.raises(EvalwrightError) as caught:
+        subject.store.add_worker_identities(
+            owner="user",
+            task_id=TASK,
+            attempt_id=ATTEMPT,
+            token_hashes={IdentityKind.WORKER: "new-1", IdentityKind.WORKER_BRIDGE: "new-2"},
+            at=700,
+        )
+
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    assert [find(h) for h in hashes] == before
+    assert [find("new-1"), find("new-2")] == [None, None]
