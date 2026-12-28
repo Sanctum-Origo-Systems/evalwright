@@ -1,6 +1,10 @@
-"""Applying the owner's signed decision to a gate (SPEC.md#signed-actions)."""
+"""The owner's signed decisions on gates (SPEC.md#signed-actions).
+
+``decide`` applies a new one and ``verify_stored`` checks a stored one again.
+"""
 
 import base64
+import errno
 import json
 import re
 import sqlite3
@@ -22,7 +26,12 @@ _COMMON_FIELDS = {"v", "kind", "key_id", "nonce", "ts"}  # every kind has these
 _FIELDS = _COMMON_FIELDS | {"gate_id", "task_id", "decision", "note_sha256", "artifacts"}
 _DECISIONS = ("accepted", "edited", "rejected")
 _DECIDABLE = ("open", "tampered")
+_UNDECIDED = ("open", "closed")
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
+
+# What opening or reading a file fails with while the process or the system is out of file handles
+# or memory. It says nothing about the file.
+_SHORTAGES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM})
 
 
 def gate_artifacts(conn: sqlite3.Connection, attempt_id: int) -> dict[str, str]:
@@ -41,10 +50,16 @@ def files_match(task_dir: Path, artifacts: Mapping[str, str], *, purged: bool) -
 
     Only a purged task's files may be missing. One that is still there must match. A bad name or
     an unsafe file is False, never an error.
+
+    Raises ``OSError`` only when out of file handles or memory: then it can't tell.
     """
     try:
         found = hash_artifacts(task_dir, artifacts)
-    except (OSError, ValueError):
+    except OSError as error:
+        if error.errno in _SHORTAGES:
+            raise
+        return False
+    except ValueError:
         return False
     if not purged and len(found) != len(artifacts):
         return False
@@ -78,6 +93,8 @@ def decide(
        or can't be decided, or if the task is purged or not in ``waiting_gate``. Also if
        ``artifacts`` doesn't name exactly the gate's artifacts, or doesn't match their files or,
        for ``accepted``, the evidence.
+
+    An ``OSError`` from ``files_match`` isn't a refusal: it is raised and nothing is written.
     """
     now = clock.now()
     try:
@@ -101,6 +118,107 @@ def decide(
                 meta={"reason": refusal.code.name.lower(), "method": "gate.decide"},
             )
         raise
+
+
+def verify_stored(
+    store: SqliteStore, clock: Clock, public_key: str, gate_id: int, *, home: Path
+) -> bool:
+    """Whether the gate's stored decision still holds. If not, its task is reopened.
+
+    It holds, and nothing is written, if the stored signature is this key's over the stored
+    payload, the payload matches the gate and the approval's other columns, and the files are as
+    signed. Its age doesn't matter. ``public_key`` and ``home`` are as for ``decide``.
+
+    Otherwise the gate becomes ``tampered`` and its task goes from ``done`` back to
+    ``waiting_gate``, with one ``gate_tampered`` audit row. A purged task, or one that isn't
+    ``done``, stays as it is. A gate whose task doesn't exist is tampered too, whatever else
+    matches, and the audit row has the task ID that the gate names. A gate that is already
+    ``tampered`` is False and nothing is written, whatever is stored: only a new decision moves it
+    on.
+
+    Raises, writing nothing, ``NOT_FOUND`` for an unknown gate, ``INVALID_STATE`` for an ``open``
+    or ``closed`` one, which has no decision that counts, and ``OSError`` as ``files_match`` does.
+    """
+    now = clock.now()
+    # One transaction, so a purge can't set purged_at and delete files between the checks and the
+    # writes.
+    with transaction(store.conn):
+        gate = store.conn.execute(
+            "SELECT task_id, status, approval_id FROM gates WHERE id = ?", (gate_id,)
+        ).fetchone()
+        if gate is None:
+            raise EvalwrightError(ErrorCode.NOT_FOUND, f"there is no gate {gate_id}")
+        task_id, status, approval_id = gate
+        if status in _UNDECIDED:
+            message = f"gate {gate_id} is {status}, so it has no decision to verify"
+            raise EvalwrightError(ErrorCode.INVALID_STATE, message)
+        if status == "tampered":
+            return False
+        # Only these columns: another one may have been changed to a text that isn't UTF-8, which
+        # sqlite3 can't return.
+        task = store.conn.execute(
+            "SELECT state, purged_at FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        state, purged_at = task or (None, None)
+        purged = purged_at is not None
+        signed = _stored_fields(store.conn, public_key, approval_id)
+        if (
+            task is not None
+            and signed is not None
+            and _is_id(signed["gate_id"])  # True and 1.0 equal 1 too
+            and _is_id(signed["task_id"])
+            and (signed["gate_id"], signed["task_id"]) == (gate_id, task_id)
+            and files_match(home / "tasks" / str(task_id), signed["artifacts"], purged=purged)
+        ):
+            return True
+        store.conn.execute("UPDATE gates SET status = 'tampered' WHERE id = ?", (gate_id,))
+        event = {
+            "at": now,
+            "task_id": task_id,
+            "actor": "core",
+            "action": "gate_tampered",
+            "meta": {"gate_id": gate_id, "approval_id": approval_id},
+        }
+        if state == TaskState.DONE and not purged:
+            apply_transition(
+                store.conn, expected=TaskState.DONE, new=TaskState.WAITING_GATE, **event
+            )
+        else:
+            append_audit(store.conn, **event)
+        return False
+
+
+def _stored_fields(
+    conn: sqlite3.Connection, public_key: str, approval_id: int | None
+) -> dict[str, object] | None:
+    """The signed fields of a stored gate decision, or None if the row isn't as it was signed.
+
+    The IDs in them have not been checked.
+    """
+    # As bytes, because a changed column may not be UTF-8, which sqlite3 can't return as text.
+    row = conn.execute(
+        "SELECT CAST(payload AS BLOB), CAST(signature AS BLOB), CAST(kind AS BLOB), "
+        "CAST(key_id AS BLOB), CAST(nonce AS BLOB), CAST(decision AS BLOB), "
+        "CAST(note_sha256 AS BLOB) FROM approvals WHERE id = ?",
+        (approval_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    payload, encoded, *columns = row
+    try:
+        signature = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None
+    # Other base64 texts decode to the same bytes, but decide() stored this one.
+    if base64.b64encode(signature) != encoded:
+        return None
+    try:
+        fields = _verified_fields(public_key, payload, signature)
+        _check_decision(fields)
+    except EvalwrightError:
+        return None
+    signed = [fields[name] for name in ("kind", "key_id", "nonce", "decision", "note_sha256")]
+    return fields if columns == [value.encode("utf-8") for value in signed] else None
 
 
 def _verified_fields(public_key: str, payload: bytes, signature: bytes) -> dict[str, object]:
@@ -139,12 +257,17 @@ def _check_fields(conn: sqlite3.Connection, fields: dict[str, object], now: int)
         message = f"the payload was not signed within {MAX_AGE_SECONDS} s of now"
         raise EvalwrightError(ErrorCode.STALE_SIGNATURE, message)
     nonce = fields.get("nonce")
-    has_nonce = _is_hex(nonce, 32)
-    if has_nonce and conn.execute("SELECT 1 FROM approvals WHERE nonce = ?", (nonce,)).fetchone():
+    is_hex = _is_hex(nonce, 32)
+    if is_hex and conn.execute("SELECT 1 FROM approvals WHERE nonce = ?", (nonce,)).fetchone():
         raise EvalwrightError(ErrorCode.REPLAY, "the nonce was already used")
+    _check_decision(fields)
+
+
+def _check_decision(fields: dict[str, object]) -> None:
+    """Check 4: it is a gate decision, and its fields other than the IDs are well formed."""
     if fields.get("kind") != _KIND or fields.get("decision") not in _DECISIONS:
         raise EvalwrightError(ErrorCode.INVALID_STATE, "the payload is not a gate decision")
-    if not has_nonce or not _is_hex(fields.get("note_sha256"), 64):
+    if not _is_hex(fields.get("nonce"), 32) or not _is_hex(fields.get("note_sha256"), 64):
         raise EvalwrightError(ErrorCode.INVALID_STATE, "nonce or note_sha256 is malformed")
     artifacts = fields.get("artifacts")
     if not isinstance(artifacts, dict) or not artifacts:
