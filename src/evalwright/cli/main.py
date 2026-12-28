@@ -31,6 +31,7 @@ from evalwright.config.schema import ConfigError
 from evalwright.core.clock import Clock, SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.daemon import selftests
+from evalwright.daemon.finalize_guards import revoke_finished_attempts
 from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
 from evalwright.mcp.worker_server import BridgeError, server_from_env
@@ -71,10 +72,14 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     with closing(_open_database(config.db_path())) as conn:
         clock = SystemClock()
         daemon = Daemon(config, SqliteStore(conn, clock), clock)
+
+        def on_ready() -> None:
+            # No request is answered until this returns, and no other daemon has this home.
+            revoke_finished_attempts(conn, clock)
+            print("evalwright daemon ready", flush=True)
+
         with _on_stop_signals(daemon.shutdown) as signals:
-            daemon.serve_forever(
-                on_ready=lambda: print("evalwright daemon ready", flush=True), signals=signals
-            )
+            daemon.serve_forever(on_ready=on_ready, signals=signals)
     return 0
 
 
