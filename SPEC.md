@@ -376,7 +376,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` once before anything starts, once right after the harness is spawned, and every minute after that; extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` before anything starts, right after the harness is spawned, then every minute; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
@@ -560,14 +560,14 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
 1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
    own files there first: `scores.json`, `trajectory.jsonl`, and on a fixture task `scope.json`
    ([Fixtures and graders](#fixtures-and-graders)). Open the task folder and then `artifacts/`
-   with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those descriptors (`openat`,
-   `unlinkat`), so a folder replaced with a symlink fails. Copy in the class outputs (at most 8)
+   with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those descriptors (`openat`),
+   so a folder replaced with a symlink fails. Copy in the class outputs (at most 8)
    that exist in `artifacts/`, which the harness can write, each opened with `O_NOFOLLOW`. One that
    isn't a regular file directly there, is over 1 MiB or would bring them over 4 MiB in total fails
    the output check `artifact_unsafe`, and no part of it is kept. Then copy the runner's files to `artifacts/`
    for reading: unlink what's there and create the file with `O_EXCL | O_NOFOLLOW`.
-2. Only now is the outcome known: write `run.json` there and copy it the same way. Run the graders
-   on the evidence, then do the same with `grades.json`.
+2. Only now is the outcome known: write `run.json` there and copy it the same way. Then run the
+   graders on the evidence and do the same with `grades.json`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
 **`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the token
