@@ -5,6 +5,7 @@ import fcntl
 import os
 import select
 import selectors
+import shutil
 import signal
 import socket
 import stat
@@ -413,6 +414,17 @@ def test_an_environment_behind_a_link_is_accepted(folders, spawn_ready, linked):
         python, on_path = sys.executable, link / BIN.name
     command = [python, "-m", "evalwright.cli.main"]
     spawn_ready(home, command=command, path=f"{on_path}:{os.defpath}")
+
+
+@pytest.mark.parametrize("entry", ["bin", ""])
+def test_a_relative_entry_of_path_leads_the_run_to_the_same_command(folders, monkeypatch, entry):
+    home, folder = folders
+    (folder / "evalwright").symlink_to(COMMAND)
+    monkeypatch.chdir(folder if entry == "" else folder.parent)
+    monkeypatch.setenv("PATH", f"{entry}:{os.defpath}")
+    main_module._check_command_on_path()
+    monkeypatch.chdir(home)
+    assert os.path.samefile(shutil.which("evalwright"), COMMAND)
 
 
 def test_status_works_without_the_command_on_path(folders, spawn, spawn_ready):
