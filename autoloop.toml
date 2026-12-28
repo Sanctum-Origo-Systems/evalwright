@@ -7,7 +7,7 @@ triage_model = "sonnet"
 impl_model = "claude-opus-5-6"
 review_model = "claude-opus-5-6"
 
-impl_timeout = 900       # size the issues (at most 3 points) before raising this
+impl_timeout = 1800      # a ceiling: most builds take under 15 minutes, a 5-point one can need more
 triage_timeout = 90
 test_timeout = 300
 # Issue bodies stay under 6,000 characters; this leaves room for comments. Characters, not tokens.
@@ -28,7 +28,7 @@ test_pattern = "tests/*"
 test_integrity_guard = true
 test_integrity_patterns = ["pytest.mark.skip", "pytest.mark.xfail", "pytest.skip(", "importorskip"]
 
-max_story_points = 3
+max_story_points = 5
 max_retries = 2
 max_pr_review_rounds = 2  # counts fixes: up to 2, each after a failed review, then a last review
 
@@ -70,8 +70,9 @@ isolation = "worktree"
 # After the revert check passes, plant one bug at a time in the changed Python lines and
 # rerun the tests.
 mode = "changed-lines"
-# On 20 cores. On one, the suite comes close to the timeout below when the machine is busy, and a run over
-# the timeout counts as a caught bug.
+# On 20 cores the suite takes 11 s, on one 74 s (2026-12-28): 7 times as long, so this is faster than
+# `workers`, which must not be combined with -n. A run over the timeout counts neither as caught nor as
+# missed, and too many of them fail the build: keep the timeout at 3 times the suite or more.
 test_cmd = "uv run --locked pytest -q -x -n 20"
 max_mutants = 60
 timeout = 60

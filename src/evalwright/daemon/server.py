@@ -300,6 +300,7 @@ class Daemon:
                 self._config.home,
                 params,
                 owner=identity.owner,
+                rules=self._config.data["labels"]["rules"],
                 drivers=self._drivers,
             )
 

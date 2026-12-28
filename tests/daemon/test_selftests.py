@@ -1,14 +1,24 @@
 """The stored self-test results (SPEC.md#harness-adapter-contract)."""
 
 import hashlib
+import sqlite3
 import stat
 from contextlib import closing
+from functools import partial
 
 import pytest
 
 from evalwright.adapters.base import SelfTestReport
 from evalwright.core.clock import FakeClock
-from evalwright.daemon.selftests import SelfTestKey, latest_passed, record, record_sandbox_off
+from evalwright.daemon.selftests import (
+    NewerFailureError,
+    SelfTestKey,
+    latest_passed,
+    newest_id,
+    record,
+    record_sandbox_off,
+    retry_while_locked,
+)
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
@@ -73,6 +83,24 @@ def test_a_report_that_cannot_be_saved_adds_no_row(store, tmp_path):
     assert rows(store) == []
 
 
+def test_another_error_after_a_lock_ends_the_tries(store, tmp_path):
+    write = partial(record, store, *KEY, PASSING, 0.25, home=tmp_path)
+    timeouts = []
+
+    def wait(seconds):
+        timeouts.append(store.conn.execute("PRAGMA busy_timeout").fetchone())
+        other.execute("DROP TABLE selftests")
+        other.execute("COMMIT")
+
+    store.conn.execute("PRAGMA busy_timeout = 1")  # so that the first try is short
+    with closing(db.connect(tmp_path / "evalwright.db")) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            retry_while_locked(store, write, wait=wait, on_locked=lambda: None)
+    assert timeouts == [(0,)]  # SQLite's own wait is off meanwhile, and back after it
+    assert store.conn.execute("PRAGMA busy_timeout").fetchone() == (1,)
+
+
 def test_record_sandbox_off_adds_a_free_failing_row(store):
     record_sandbox_off(store, KEY, 7)
     sha256 = hashlib.sha256(b'{"attempt":7,"reason":"SANDBOX_OFF"}').hexdigest()
@@ -88,6 +116,24 @@ def test_only_the_newest_row_counts(store, clock, tmp_path):
     assert latest_passed(store, KEY) is False
     clock.advance(60)
     record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert latest_passed(store, KEY) is True
+
+
+def test_a_pass_is_not_stored_after_a_newer_failure(store, tmp_path):
+    after = newest_id(store)
+    assert after == 0
+    record_sandbox_off(store, KEY, 7)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)  # a newer pass doesn't undo the failure
+    with pytest.raises(NewerFailureError):
+        record(store, *KEY, PASSING, 0.25, home=tmp_path, after=after)
+    assert [row[4] for row in rows(store)] == [0, 1]
+    record(store, *KEY, FAILING, 0.25, home=tmp_path, after=after)
+    assert [row[4] for row in rows(store)] == [0, 1, 0]
+
+
+def test_a_pass_is_stored_after_an_older_failure(store, tmp_path):
+    record_sandbox_off(store, KEY, 7)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path, after=newest_id(store))
     assert latest_passed(store, KEY) is True
 
 
@@ -115,5 +161,8 @@ def test_the_newest_row_is_the_one_inserted_last(store, clock, tmp_path, seconds
 def test_a_row_counts_only_for_exactly_its_key(store, tmp_path, other):
     record(store, *KEY, PASSING, 0.25, home=tmp_path)
     assert latest_passed(store, KEY._replace(**other)) is False
+    after = newest_id(store)
     record_sandbox_off(store, KEY._replace(**other), 7)
     assert latest_passed(store, KEY) is True
+    record(store, *KEY, PASSING, 0.25, home=tmp_path, after=after)
+    assert len(rows(store)) == 3

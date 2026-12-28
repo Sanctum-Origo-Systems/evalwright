@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import sys
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -12,6 +13,7 @@ from selftest_agent import Agent, raise_at
 
 from evalwright import __version__
 from evalwright.adapters import selftest
+from evalwright.adapters.base import SelfTestReport
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.selftest import SelfTestError, plan
 from evalwright.classes import loader
@@ -78,8 +80,9 @@ def harness(home):
 def doctor(home, harness, capsys):
     """Run the command. Returns its exit code and its lines on stdout and on stderr."""
 
-    def run(*flags, harness=harness):
-        code = main(["doctor", "--live", "--home", str(home), *flags], harness=harness)
+    def run(*flags, harness=harness, **options):
+        argv = ["doctor", "--live", "--home", str(home), *flags]
+        code = main(argv, harness=harness, **options)
         out, err = capsys.readouterr()
         return code, out.splitlines(), err.splitlines()
 
@@ -203,21 +206,236 @@ def test_the_cause_is_shown_even_if_the_result_cannot_be_stored(doctor, harness,
     assert len(err) == 2
 
 
-class _BrokenPipe(io.StringIO):
+class _Broken(io.StringIO):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
     def write(self, text):
-        raise BrokenPipeError(32, "fictitious text")
+        raise self.error
+
+
+BROKEN = [
+    BrokenPipeError(32, "fictitious text"),
+    UnicodeEncodeError("ascii", "é", 0, 1, "fictitious text"),
+    ValueError("fictitious text"),
+]
 
 
 @pytest.mark.parametrize("flags", [(), ("--debug",)])
+@pytest.mark.parametrize("error", BROKEN, ids=lambda error: type(error).__name__)
 def test_the_result_is_stored_even_if_the_cause_cannot_be_shown(
-    home, doctor, harness, store, monkeypatch, flags
+    home, doctor, harness, store, monkeypatch, error, flags
 ):
     assert doctor()[0] == 0
     raise_at(harness.agent, 3, RuntimeError("fictitious text"))
-    monkeypatch.setattr(sys, "stderr", _BrokenPipe())
-    with suppress(BrokenPipeError):
+    monkeypatch.setattr(sys, "stderr", _Broken(error))
+    with suppress(type(error)):
         main(["doctor", "--live", "--home", str(home), *flags], harness=harness)
     assert [row[4] for row in rows(store)] == [1, 0]
+
+
+@pytest.mark.parametrize("error", BROKEN, ids=lambda error: type(error).__name__)
+def test_the_result_is_stored_even_if_the_probes_cannot_be_shown(
+    home, harness, store, monkeypatch, error
+):
+    monkeypatch.setattr(sys, "stdout", _Broken(error))
+    assert main(["doctor", "--live", "--home", str(home)], harness=harness) == 1
+    assert [row[4] for row in rows(store)] == [1]
+
+
+LOCKED = "evalwright: the database is locked: trying to store the result for up to 60 more seconds"
+NOT_STORED = {
+    True: "evalwright: the result of the self-test was not stored: "
+    "run it again, with --debug to see why",
+    False: "evalwright: the result of the self-test was not stored, and an older pass may still "
+    "count: run it again before the next task, with --debug to see why",
+}
+
+
+@pytest.fixture
+def lock(harness, store, monkeypatch):
+    """The connection that holds the write lock from the end of the self-test on."""
+    # SQLite's own wait is real time, so the command's connection has none.
+    monkeypatch.setattr(db, "_PRAGMAS", ("PRAGMA busy_timeout = 0", *db._PRAGMAS[1:]))
+    self_test = harness.self_test
+
+    def then_lock(*args):
+        report = self_test(*args)
+        store.conn.execute("BEGIN IMMEDIATE")
+        return report
+
+    monkeypatch.setattr(harness, "self_test", then_lock)
+    return store.conn
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_the_result_is_stored_once_the_lock_is_released(
+    doctor, harness, store, lock, capsys, passed
+):
+    if not passed:
+        allow_evidence(harness.agent)
+    clock = FakeClock(1000)
+    shown = []
+
+    def wait(seconds):
+        shown.append(capsys.readouterr())
+        clock.advance(seconds)
+        if clock.now() == 1020:
+            lock.execute("ROLLBACK")
+
+    assert doctor(clock=clock, wait=wait) == (0 if passed else 1, [], [])
+    assert len(shown) == 20
+    assert len(shown[0].out.splitlines()) == len(plan(PARSED_ONLY, False))
+    assert "".join(err for _, err in shown) == f"{LOCKED}\n"
+    assert [row[4] for row in rows(store)] == [passed]
+    assert store.conn.execute("SELECT at FROM selftests").fetchall() == [(1020,)]
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_lock_that_is_never_released_is_an_error_after_a_minute(
+    doctor, harness, store, lock, passed
+):
+    if not passed:
+        allow_evidence(harness.agent)
+    clock = FakeClock(1000)
+    code, out, err = doctor(clock=clock, wait=clock.advance)
+    assert (code, err) == (1, [LOCKED, NOT_STORED[passed]])
+    assert len(out) == len(plan(PARSED_ONLY, False))
+    assert any("FAILED" in line for line in out) is not passed
+    assert clock.now() == 1060
+    lock.execute("ROLLBACK")
+    assert rows(store) == []
+
+
+@pytest.mark.parametrize("newer", ["sandbox off", "self-test"])
+def test_a_pass_that_waited_never_hides_a_newer_failure(doctor, harness, store, lock, newer):
+    key = SelfTestKey(
+        "claude-max", VERSION, harness.policy_hash(PARSED_ONLY, False), "subscription_login"
+    )
+    failed = SelfTestReport(False, '{"probes":[]}', 0.25)
+    clock = FakeClock(1000)
+
+    def wait(seconds):
+        clock.advance(seconds)
+        if lock.in_transaction:
+            lock.execute("ROLLBACK")
+            if newer == "sandbox off":
+                main_module.selftests.record_sandbox_off(store, key, 7)
+            else:
+                main_module.selftests.record(store, *key, failed, 0.25, home=harness.agent.home)
+
+    code, _, err = doctor(clock=clock, wait=wait)
+    assert latest_passed(store, key) is False
+    assert [row[4] for row in rows(store)] == [0]
+    assert (code, err) == (1, [LOCKED, NOT_STORED[True]])
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_failure_stored_during_the_first_try_stops_only_a_pass(
+    doctor, harness, store, monkeypatch, passed
+):
+    if not passed:
+        allow_evidence(harness.agent)
+    record = main_module.selftests.record
+
+    def record_after_a_failure(own_store, *args, **options):
+        main_module.selftests.record_sandbox_off(store, SelfTestKey(*args[:4]), 7)
+        record(own_store, *args, **options)
+
+    monkeypatch.setattr(main_module.selftests, "record", record_after_a_failure)
+    code, _, err = doctor()
+    assert (code, err) == (1, [NOT_STORED[True]] if passed else [])
+    assert [row[4] for row in rows(store)] == ([0] if passed else [0, 0])
+
+
+def test_a_failure_stored_while_the_probes_are_printed_stops_a_pass(
+    doctor, harness, store, monkeypatch
+):
+    key = SelfTestKey(
+        "claude-max", VERSION, harness.policy_hash(PARSED_ONLY, False), "subscription_login"
+    )
+
+    class Stdout(io.StringIO):
+        def write(self, text):
+            if not rows(store):
+                main_module.selftests.record_sandbox_off(store, key, 7)
+            return super().write(text)
+
+    stdout = Stdout()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    code, _, err = doctor()
+    assert (code, err) == (1, [NOT_STORED[True]])
+    assert stdout.getvalue().splitlines() == held("mr_review, research", PARSED_ONLY)
+    assert [row[4] for row in rows(store)] == [0]
+    assert latest_passed(store, key) is False
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_an_error_of_reading_the_newest_id_stops_only_the_row_of_a_pass(
+    doctor, harness, store, monkeypatch, passed
+):
+    if not passed:
+        allow_evidence(harness.agent)
+
+    def newest_id(store):
+        raise sqlite3.OperationalError("fictitious text")
+
+    monkeypatch.setattr(main_module.selftests, "newest_id", newest_id)
+    code, out, err = doctor()
+    assert (code, err) == (1, [NOT_STORED[True]] if passed else [])
+    assert len(out) == len(plan(PARSED_ONLY, False))
+    assert [row[4] for row in rows(store)] == ([] if passed else [0])
+
+
+def test_the_result_is_stored_even_if_the_lock_cannot_be_shown(
+    home, harness, store, lock, monkeypatch
+):
+    monkeypatch.setattr(sys, "stderr", _Broken(ValueError("fictitious text")))
+    argv = ["doctor", "--live", "--home", str(home)]
+    assert main(argv, harness=harness, wait=lambda seconds: lock.execute("ROLLBACK")) == 0
+    assert [row[4] for row in rows(store)] == [1]
+
+
+def test_ctrl_c_ends_the_wait_for_the_lock(doctor, store, lock):
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        raise KeyboardInterrupt
+
+    code, out, err = doctor(wait=wait)
+    assert (code, len(waits)) == (1, 1)
+    assert len(out) == len(plan(PARSED_ONLY, False))
+    assert err == [LOCKED, "evalwright: cancelled: run the command again to start over"]
+    lock.execute("ROLLBACK")
+    assert rows(store) == []
+
+
+@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(28, "fictitious text", "fictitious path"),
+        sqlite3.OperationalError("fictitious text"),
+        RuntimeError("fictitious text"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_another_error_of_the_store_is_not_tried_again(doctor, harness, monkeypatch, error, passed):
+    if not passed:
+        allow_evidence(harness.agent)
+    tries, waits = [], []
+
+    def record(*args, **options):
+        tries.append(args)
+        raise error
+
+    monkeypatch.setattr(main_module.selftests, "record", record)
+    code, out, err = doctor(wait=waits.append)
+    assert (code, err) == (1, [NOT_STORED[passed]])
+    assert (len(tries), waits) == (1, [])
+    assert len(out) == len(plan(PARSED_ONLY, False))
 
 
 def test_an_error_of_the_harness_after_a_pass_adds_a_failing_row(doctor, harness, store):
