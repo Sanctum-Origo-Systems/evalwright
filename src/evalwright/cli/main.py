@@ -22,7 +22,7 @@ from evalwright.adapters.claude_code import ClaudeCode
 from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.adapters.selftest import SelfTestError
 from evalwright.classes.loader import class_names, class_spec
-from evalwright.cli import tasks
+from evalwright.cli import gates, tasks
 from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
 from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
@@ -294,13 +294,20 @@ class _CommandParser(argparse.ArgumentParser):
     With ``takes_child_argv``, a command's arguments end in ``-- <argv...>``. What follows the
     first ``--`` is another program's argument list. It goes into ``child_argv`` without argparse
     seeing it, so no flag or further ``--`` is taken from it.
+
+    With ``takes_note``, an unrecognized argument isn't repeated in the error: it may be a word of
+    a note without quotes, and a note is never printed.
     """
 
     takes_child_argv = False
+    takes_note = False
 
     def parse_known_args(self, args=None, namespace=None):
         if not self.takes_child_argv:
-            return super().parse_known_args(args, namespace)
+            namespace, extra = super().parse_known_args(args, namespace)
+            if extra and self.takes_note:
+                self.error("an argument is not recognized, or a note has no quotes around it")
+            return namespace, extra
         args = list(args)
         split = args.index("--") if "--" in args else len(args)
         namespace, extra = super().parse_known_args(args[:split], namespace)
@@ -355,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     daemon.set_defaults(func=_cmd_daemon)
     tasks.add_commands(commands, partial(_global_flags, top=False))
+    gates.add_commands(commands, partial(_global_flags, top=False))
     doctor = commands.add_parser("doctor", help="check that the harness is confined")
     _global_flags(doctor, top=False)
     doctor.add_argument(
@@ -395,19 +403,22 @@ def main(
     tty: Tty | None = None,
     clock: Clock | None = None,
     harness: Harness | None = None,
+    rand: Callable[[int], bytes] = os.urandom,
 ) -> int:
     """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
-    real one. ``clock`` is what ``status`` and ``show`` measure ages with, by default the
-    machine's. ``harness`` is what ``doctor`` tests and what ``daemon`` asks for its version and
-    policy, by default the one that the config names.
+    real one. ``clock`` is what ``status`` and ``show`` measure ages with and what dates a signed
+    decision, by default the machine's. ``harness`` is what ``doctor`` tests and what ``daemon``
+    asks for its version and policy, by default the one that the config names. ``rand(n)`` returns
+    n random bytes, for a decision's nonce.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
     args.tty = RealTty() if tty is None else tty
     args.clock = SystemClock() if clock is None else clock
     args.harness = harness
+    args.rand = rand
     try:
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.
