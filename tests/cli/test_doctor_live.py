@@ -1,7 +1,9 @@
 """``evalwright doctor --live``, with a fake harness that the real self-test drives."""
 
+import io
 import json
-from contextlib import closing
+import sys
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -199,6 +201,23 @@ def test_the_cause_is_shown_even_if_the_result_cannot_be_stored(doctor, harness,
     assert code == 1
     assert err[0] == cause("write outside the task folder", "RuntimeError")
     assert len(err) == 2
+
+
+class _BrokenPipe(io.StringIO):
+    def write(self, text):
+        raise BrokenPipeError(32, "fictitious text")
+
+
+@pytest.mark.parametrize("flags", [(), ("--debug",)])
+def test_the_result_is_stored_even_if_the_cause_cannot_be_shown(
+    home, doctor, harness, store, monkeypatch, flags
+):
+    assert doctor()[0] == 0
+    raise_at(harness.agent, 3, RuntimeError("fictitious text"))
+    monkeypatch.setattr(sys, "stderr", _BrokenPipe())
+    with suppress(BrokenPipeError):
+        main(["doctor", "--live", "--home", str(home), *flags], harness=harness)
+    assert [row[4] for row in rows(store)] == [1, 0]
 
 
 def test_an_error_of_the_harness_after_a_pass_adds_a_failing_row(doctor, harness, store):

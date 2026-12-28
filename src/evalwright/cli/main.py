@@ -11,7 +11,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import NoReturn
@@ -165,7 +165,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             report = harness.self_test(args.home, tools, sandbox)
             if isinstance(report, EndedReport):
                 # Before the row: what ended the self-test, a full disk say, may stop that too.
-                _print_cause(report, debug=args.debug)
+                # A closed pipe or a full disk under stderr must not stop the row either.
+                with suppress(OSError):
+                    _print_cause(report, debug=args.debug)
             selftests.record(
                 store,
                 endpoint["id"],
