@@ -2201,8 +2201,12 @@ def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
     finish = attempt.run()
     assert finish["outcome"] == "ok"
     assert finish["scores"] == scores(comments=0, anchors_dropped=1)
+    left_out = (
+        "1 comments were left out: their line isn't in the diff, or they are empty. "
+        "The highest was: major."
+    )
     for name, text in REVIEW.items():  # with the head from before
-        assert in_both(attempt, name) == text
+        assert in_both(attempt, name) == text.replace("There are no comments.", left_out)
 
 
 def no_review(path: Path) -> None:

@@ -270,6 +270,8 @@ Head:
 
 ## Comments
 
+1 comments were left out: their line isn't in the diff, or they are empty. The highest was: major.
+
 ### Comment 1: blocker
 
 File:
@@ -370,12 +372,61 @@ Evidence: none
     assert checked.review_md.decode() == expected.replace("<empty>", "")
 
 
-@pytest.mark.parametrize("comments", [(), (_comment(line=99),)], ids=["none", "only dropped"])
-def test_without_comments_the_list_is_empty_and_the_markdown_says_so(comments):
-    checked = _check(*comments)
+def _left_out(number: int, highest: str) -> str:
+    return (
+        f"{number} comments were left out: their line isn't in the diff, or they are empty. "
+        f"The highest was: {highest}."
+    )
+
+
+def test_without_comments_the_list_is_empty_and_the_markdown_says_so():
+    checked = _check()
     assert _kept(checked) == []
-    assert checked.anchors_dropped == len(comments)
+    assert checked.anchors_dropped == 0
     assert checked.review_md.endswith(b"\n\n## Comments\n\nThere are no comments.\n")
+
+
+def test_if_all_comments_were_dropped_the_markdown_says_that_instead():
+    checked = _check(_comment(line=99, severity="blocker"))
+    assert _kept(checked) == []
+    assert checked.anchors_dropped == 1
+    markdown = checked.review_md.decode()
+    assert markdown.endswith(f"\n\n## Comments\n\n{_left_out(1, 'blocker')}\n")
+    assert "There are no comments." not in markdown
+
+
+def test_the_dropped_comments_are_counted_before_the_first_one_that_stayed():
+    kept = _comment(severity="blocker")
+    checked = _check(
+        _comment(line=99, severity="nit", comment=MARKER, evidence=MARKER),
+        kept,
+        _comment(file=f"{MARKER}.py", severity="minor", comment=MARKER, evidence=MARKER),
+    )
+    assert checked.anchors_dropped == 2
+    markdown = checked.review_md.decode()
+    line = _left_out(2, "minor")  # the highest of those left out, not of all
+    assert f"\n\n## Comments\n\n{line}\n\n### Comment 1: blocker\n" in markdown
+    assert MARKER not in markdown
+    # Without that line it is the review that never had them.
+    assert markdown.replace(f"{line}\n\n", "") == _check(kept).review_md.decode()
+
+
+@pytest.mark.parametrize(
+    ("severities", "highest"),
+    [
+        (["nit", "blocker", "major"], "blocker"),
+        (["minor", "major", "nit"], "major"),
+        (["nit", "nit"], "nit"),
+    ],
+)
+def test_the_highest_severity_of_the_dropped_comments_is_named(severities, highest):
+    checked = _check(*[_comment(line=99, severity=severity) for severity in severities])
+    assert _left_out(len(severities), highest) in checked.review_md.decode()
+
+
+def test_a_comment_dropped_because_it_is_empty_counts_in_the_markdown():
+    checked = _check(_comment(comment="\u200b", severity="blocker"))
+    assert _left_out(1, "blocker") in checked.review_md.decode()
 
 
 def test_binary_files_are_listed_only_if_there_are_any():
@@ -407,9 +458,13 @@ def test_every_value_stands_only_in_code_blocks(value):
     # The same lines as for a harmless value, so none of them comes from this one.
     assert _outside(checked) == _outside(check("fox"))
     inside = [line for line in checked.review_md.decode().splitlines() if line.startswith("    ")]
+    # A path is on one line: the comment's and the binary file's.
+    path = value.replace("\n", "<U+000A>").replace("\u2028", "<U+2028>")
+    for shown_path in (path, path + "2"):
+        inside.remove("    " + shown_path)
     for line in filter(None, value.splitlines()):
-        # The source, two branches, a path, a comment, its evidence and a binary file.
-        assert sum(shown.startswith("    " + line) for shown in inside) == 7
+        # The source, two branches, a comment and its evidence.
+        assert sum(shown.startswith("    " + line) for shown in inside) == 5
 
 
 # Characters
@@ -426,16 +481,33 @@ def test_invisible_characters_are_in_neither_file(char):
     markdown = checked.review_md.decode()
     assert char not in markdown
     assert char not in checked.review_json.decode()
-    for shown in ("fixture://fox", "main", "dog", "one\n    \ttwo", "a.py", "to.bin"):
+    shown_path = f"to<U+{ord(char):04X}>.bin"
+    for shown in ("fixture://fox", "main", "dog", "one\n    \ttwo", "a.py", shown_path):
         assert f"\n\n    {shown}\n" in markdown
 
 
-def test_an_invisible_character_in_the_path_of_a_comment_is_not_shown():
-    path = "a\u202e.py"
-    checked = _check(_comment(file=path), patch=(FilePatch(path, path, False, {5: b""}),))
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        pytest.param("a\u202e.py", "a<U+202E>.py", id="right-to-left"),
+        pytest.param("a\u200b.py", "a<U+200B>.py", id="zero-width"),
+        pytest.param("a\n# Fox.py", "a<U+000A># Fox.py", id="newline"),
+        pytest.param("a\r\n.py", "a<U+000D><U+000A>.py", id="carriage return"),
+        pytest.param("a\u2028b\u2029.py", "a<U+2028>b<U+2029>.py", id="unicode line breaks"),
+        pytest.param("a\U000e0001.py", "a<U+E0001>.py", id="five digits"),
+        pytest.param("\u200b", "<U+200B>", id="nothing else"),
+        pytest.param("ä\tb c.py", "ä\tb c.py", id="nothing to replace"),
+    ],
+)
+def test_a_path_is_shown_with_the_code_points_of_what_a_text_would_lose(path, shown):
+    binary = "to/" + path
+    patch = (FilePatch(path, path, False, {5: b""}), FilePatch(binary, binary, True, {}))
+    checked = _check(_comment(file=path), patch=patch)
     assert [comment["file"] for comment in _kept(checked)] == [path]  # still the file's own name
-    assert "\u202e" not in checked.review_json.decode()
-    assert "\n\n    a.py\n" in checked.review_md.decode()
+    assert checked.review_json.isascii()
+    markdown = checked.review_md.decode()
+    assert f"\n\nFile:\n\n    {shown}\n\nLine: 5\n" in markdown
+    assert markdown.endswith(f"\n\n{UNSEEN}\n\n    to/{shown}\n")
 
 
 def test_carriage_returns_become_newlines():
@@ -460,4 +532,6 @@ def test_a_check_of_its_own_output_changes_nothing():
     )
     assert (first.comments, first.anchors_dropped) == (2, 1)
     second = check_review(first.review_json, patch, META)
-    assert second == CheckedReview(first.review_json, first.review_md, 2, 0)
+    # The dropped comment isn't in the JSON, so only the line about it is gone.
+    markdown = first.review_md.decode().replace(f"{_left_out(1, 'major')}\n\n", "")
+    assert second == CheckedReview(first.review_json, markdown.encode(), 2, 0)

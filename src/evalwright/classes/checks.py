@@ -59,17 +59,19 @@ def check_review(
         # Raised out here: an error of the JSON parser holds the whole review.
         raise OutputCheckError(_CHECK)
     lines = {file.new_path: file.new_lines for file in patch if file.new_path is not None}
-    cleaned = [
-        comment._replace(comment=_clean(comment.comment), evidence=_clean(comment.evidence))
-        for comment in comments
-        if comment.line in lines.get(comment.file, ())
-    ]
-    kept = [comment for comment in cleaned if comment.comment]
+    kept: list[_Comment] = []
+    dropped: list[str] = []  # only the severities: nothing else of these comments is shown
+    for comment in comments:
+        text = _clean(comment.comment)
+        if text and comment.line in lines.get(comment.file, ()):
+            kept.append(comment._replace(comment=text, evidence=_clean(comment.evidence)))
+        else:
+            dropped.append(comment.severity)
     return CheckedReview(
         review_json=_review_json(kept, meta),
-        review_md=_review_md(kept, patch, meta),
+        review_md=_review_md(kept, dropped, patch, meta),
         comments=len(kept),
-        anchors_dropped=len(comments) - len(kept),
+        anchors_dropped=len(dropped),
     )
 
 
@@ -145,8 +147,24 @@ def _clean(text: str) -> str:
     Those are Unicode's C categories, which also hold what turns the direction of text around.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(char for char in text if char in "\n\t" or not _is_invisible(char))
+
+
+def _is_invisible(char: str) -> bool:
+    return unicodedata.category(char).startswith("C")
+
+
+def _visible_path(path: str) -> str:
+    """``path`` on one line, with the code point of each character that ``_clean`` would remove.
+
+    So two paths that differ only in such a character don't look the same.
+    """
     return "".join(
-        char for char in text if char in "\n\t" or not unicodedata.category(char).startswith("C")
+        f"<U+{ord(char):04X}>"
+        # U+2028 and U+2029 are line breaks too, but not in the C categories.
+        if char in "\u2028\u2029" or (char != "\t" and _is_invisible(char))
+        else char
+        for char in path
     )
 
 
@@ -161,11 +179,15 @@ def _review_json(comments: list[_Comment], meta: Mapping[str, object]) -> bytes:
 
 
 def _review_md(
-    comments: list[_Comment], patch: Sequence[FilePatch], meta: Mapping[str, object]
+    comments: list[_Comment],
+    dropped: list[str],
+    patch: Sequence[FilePatch],
+    meta: Mapping[str, object],
 ) -> bytes:
     """The review for a reader. Text that isn't from this code is only in indented code blocks.
 
     There is no list in it: four spaces would continue an item instead of starting a code block.
+    ``dropped`` has the severity of each comment that was left out.
     """
     parts = [
         "# Review",
@@ -174,7 +196,13 @@ def _review_md(
         _value("Head", meta["head"]),
         "## Comments",
     ]
-    if not comments:
+    if dropped:
+        highest = min(dropped, key=_SEVERITIES.index)
+        parts.append(
+            f"{len(dropped)} comments were left out: their line isn't in the diff, or they are "
+            f"empty. The highest was: {highest}."
+        )
+    elif not comments:
         parts.append("There are no comments.")
     ordered = sorted(
         comments,
@@ -183,7 +211,7 @@ def _review_md(
     for number, comment in enumerate(ordered, start=1):
         parts += [
             f"### Comment {number}: {comment.severity}",
-            _value("File", comment.file),
+            _value("File", _visible_path(comment.file)),
             f"Line: {comment.line}",
             _value("Comment", comment.comment),
             _value("Evidence", comment.evidence),
@@ -192,7 +220,7 @@ def _review_md(
     unseen = [file.new_path or file.old_path for file in patch if file.binary]
     if unseen:
         parts.append("## Changed files that the diff shows without lines")
-        parts.append("\n".join(_code_block(path) for path in unseen))
+        parts.append("\n".join(_code_block(_visible_path(path)) for path in unseen))
     return ("\n\n".join(parts) + "\n").encode("utf-8")
 
 
