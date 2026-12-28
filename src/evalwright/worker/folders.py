@@ -157,7 +157,7 @@ def stage_evidence(
 
 
 def add_runner_file(task_dir: Path | None, evidence_dir: Path, name: str, data: bytes) -> None:
-    """Add a later runner file (``grades.json``) to the evidence, then copy it to ``artifacts/``.
+    """Add a later runner file, like ``run.json``, to the evidence, then copy it to ``artifacts/``.
 
     ``task_dir`` is the one ``stage_evidence`` got. Raises as ``stage_evidence`` does, but
     ``FileExistsError`` when the evidence has the file.

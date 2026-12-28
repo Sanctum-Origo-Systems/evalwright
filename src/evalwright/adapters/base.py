@@ -1,5 +1,6 @@
 """The harness seam of SPEC.md#harness-adapter-contract: the protocol and the types it uses."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,6 +64,16 @@ class Trajectory:
     events: tuple[Mapping[str, object], ...]
     # The `trajectory` object of SPEC.md#workerfinish. A value the harness doesn't expose is None.
     summary: Mapping[str, object] = field(default_factory=dict, kw_only=True)
+
+
+def to_jsonl(trajectory: Trajectory) -> bytes:
+    """The bytes of ``trajectory.jsonl``."""
+    text = "".join(
+        json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n"
+        for event in trajectory.events
+    )
+    # Only a lone surrogate can't be encoded. Its backslash form is also its JSON escape.
+    return text.encode("utf-8", "backslashreplace")
 
 
 @dataclass(frozen=True)

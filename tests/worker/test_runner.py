@@ -3,8 +3,10 @@
 Nothing here waits: the fake ``wait`` moves the fake clock on.
 """
 
+import ast
 import copy
 import dataclasses
+import errno
 import hashlib
 import json
 import os
@@ -24,8 +26,9 @@ from evalwright.cli.main import build_parser
 from evalwright.config.load import Config
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.daemon.finish_params import parse_finish
 from evalwright.mcp.worker_server import server_from_env
-from evalwright.worker import runner
+from evalwright.worker import folders, runner
 from evalwright.worker.folders import RUNNER_FILES
 from evalwright.worker.runner import AttemptContext, run_attempt
 
@@ -91,7 +94,12 @@ class WritingHarness(FakeHarness):
         self.outputs = outputs
         self.started: list[RunSpec] = []
         self.on_start: Callable[[Path], object] = lambda task_dir: None
+        self.on_cancel: Callable[[], object] = lambda: None
         self.read: list[str] = []  # the calls that need a finished run
+
+    def play(self, **changes) -> None:
+        """Change the script of the runs to come."""
+        self._script = dataclasses.replace(self._script, **changes)
 
     def start(self, run):
         self.started.append(run)
@@ -107,6 +115,10 @@ class WritingHarness(FakeHarness):
     def trajectory(self, h):
         self.read.append("trajectory")
         return super().trajectory(h)
+
+    def cancel(self, h, grace_s=10):
+        super().cancel(h, grace_s)
+        self.on_cancel()
 
 
 class UseLog:
@@ -1009,3 +1021,386 @@ def test_any_other_error_to_a_finish_is_raised_at_once(attempt):
         attempt.run_only()
     assert raised.value is INVALID_STATE
     assert len(attempt.client.params("worker.finish")) == 1
+
+
+def ends(attempt: Attempt, exit_code: int = 0, **summary) -> None:
+    """Have the harness end with an exit code and these values in its trajectory's summary."""
+    trajectory = Trajectory(EVENTS, summary={**SUMMARY, **summary})
+    attempt.harness.play(exit_code=exit_code, trajectory=trajectory)
+
+
+def never_ends(attempt: Attempt, cap_s: int) -> None:
+    """Have the harness run until it's cancelled, so it writes no ``result``."""
+    attempt.change(wall_clock_s=cap_s)
+    ends(attempt, complete=0)
+    attempt.harness.play(duration_s=FOREVER)
+
+
+def assert_failed(attempt: Attempt, finish: dict, outcome: str, error_code: str | None) -> None:
+    """Check a finish that isn't ``ok``. ``Attempt.run`` has checked that it's the only one."""
+    assert (finish["outcome"], finish["error_code"]) == (outcome, error_code)
+    assert "gate" not in finish
+    assert "run.json" in listed(finish)
+    assert read_json(attempt.evidence_dir / "run.json")["outcome"] == outcome
+    files = {entry["path"]: (entry["sha256"], entry["bytes"]) for entry in finish["evidence"]}
+    assert files == {
+        name: (hashlib.sha256(data).hexdigest(), len(data))
+        for name, data in tree(attempt.evidence_dir).items()
+    }
+    parse_finish(finish)  # the daemon takes it
+
+
+def test_a_harness_still_running_at_the_wall_clock_cap_is_stopped(attempt):
+    never_ends(attempt, 900)
+    finish = attempt.run()
+    assert [grace_s for _, grace_s in attempt.harness.cancels] == [10]
+    assert attempt.client.times("worker.finish") == [900]
+    assert_failed(attempt, finish, "timeout", None)
+    assert finish["trajectory"] == {**SUMMARY, "complete": 0, "caps_hit": "wall_clock"}
+
+
+@pytest.mark.parametrize("cap_s", [2700, 600, 7])
+def test_the_wall_clock_cap_is_the_one_in_the_context(attempt, cap_s):
+    never_ends(attempt, cap_s)
+    attempt.harness.on_start = lambda task: attempt.write_group()  # so the lease is extended
+    stopped = []
+
+    def on_cancel():
+        stopped.append(attempt.clock.now() - START)
+        attempt.groups.clear()
+
+    attempt.harness.on_cancel = on_cancel
+    assert attempt.run()["outcome"] == "timeout"
+    assert stopped == [cap_s]
+
+
+@pytest.mark.parametrize("cap_s", [DURATION_S, DURATION_S + 1])
+def test_a_harness_that_exits_before_the_cap_is_not_cancelled(attempt, cap_s):
+    attempt.change(wall_clock_s=cap_s)
+    finish = attempt.run()
+    assert attempt.harness.cancels == []
+    assert finish["outcome"] == "ok"
+    assert finish["trajectory"]["caps_hit"] is None
+
+
+def test_the_time_that_the_start_takes_counts_towards_the_cap(attempt):
+    never_ends(attempt, 100)
+    attempt.harness.on_start = lambda task: attempt.clock.advance(30)
+    attempt.run()
+    assert attempt.client.times("worker.finish") == [100]
+
+
+def test_the_wait_for_the_first_heartbeat_does_not_count_towards_the_cap(attempt):
+    never_ends(attempt, 8)
+    attempt.client.replies["worker.heartbeat"] = [DOWN, DOWN]
+    assert_failed(attempt, attempt.run(), "timeout", None)
+    assert attempt.client.times("worker.heartbeat") == [0, 5, 10]
+    assert attempt.client.times("worker.finish") == [18]
+
+
+def test_a_timed_out_run_is_staged_only_once_it_and_its_group_are_over(attempt, monkeypatch):
+    """The cap is at 100 s. The harness exits at 107 s and its last child at 112 s."""
+    never_ends(attempt, 100)
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    status = attempt.harness.status
+
+    def slow_status(handle):
+        return RunStatus("running") if attempt.clock.now() < START + 107 else status(handle)
+
+    monkeypatch.setattr(attempt.harness, "status", slow_status)
+
+    def on_wait(elapsed):
+        if elapsed == 107:
+            attempt.groups[GROUP] = None
+        if elapsed == 112:
+            attempt.groups.clear()
+        assert len(attempt.harness.cancels) == (elapsed > 100)
+        assert attempt.harness.read == []
+        assert not attempt.evidence_dir.exists()
+        assert attempt.client.params("worker.finish") == []
+
+    attempt.on_wait = on_wait
+    assert_failed(attempt, attempt.run(), "timeout", None)
+    assert attempt.client.times("worker.finish") == [112]
+    assert len(attempt.harness.cancels) == 1
+
+
+def test_a_child_that_outlives_the_harness_is_stopped_at_the_cap(attempt):
+    attempt.change(wall_clock_s=90)
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.harness.on_cancel = attempt.groups.clear
+    finish = attempt.run()
+    assert attempt.client.times("worker.finish") == [90]
+    assert_failed(attempt, finish, "timeout", None)
+    assert finish["trajectory"]["complete"] == 1
+
+
+def test_a_lease_lost_after_the_cap_is_still_not_reported(attempt):
+    never_ends(attempt, 20)
+    attempt.change(heartbeat_s=13)
+    attempt.harness.on_start = lambda task: attempt.write_group()  # it outlives the cancel
+    attempt.client.replies["worker.heartbeat"] = [OK, OK, OK, LEASE_LOST]
+    attempt.run_only()
+    assert attempt.client.times("worker.heartbeat") == [0, 0, 13, 26]
+    assert attempt.client.params("worker.finish") == []
+    assert not attempt.evidence_dir.exists()
+
+
+INCOMPLETE = "TRAJECTORY_INCOMPLETE"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "summary", "error_code"),
+    [
+        (1, {"caps_hit": "turns"}, None),
+        (0, {"caps_hit": "turns"}, None),
+        (1, {}, None),
+        (-15, {}, None),
+        (0, {"complete": 0}, INCOMPLETE),
+        (1, {"complete": 0}, INCOMPLETE),
+        (1, {"complete": 0, "caps_hit": "turns"}, INCOMPLETE),
+        (0, {"complete": None}, INCOMPLETE),
+        (0, {"complete": 2}, INCOMPLETE),
+        (0, {"complete": True}, INCOMPLETE),
+    ],
+)
+def test_how_the_harness_ended_decides_the_error(attempt, exit_code, summary, error_code):
+    ends(attempt, exit_code, **summary)
+    finish = attempt.run()
+    assert_failed(attempt, finish, "error", error_code)
+    assert finish["trajectory"] == {**SUMMARY, **summary}
+    assert attempt.harness.cancels == []
+
+
+def test_a_harness_that_something_else_killed_is_an_error(attempt, monkeypatch):
+    monkeypatch.setattr(attempt.harness, "status", lambda handle: RunStatus("killed"))
+    assert_failed(attempt, attempt.run(), "error", None)
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_an_empty_summary_counts_as_incomplete(attempt, exit_code):
+    attempt.harness.play(exit_code=exit_code, trajectory=Trajectory(EVENTS))
+    finish = attempt.run()
+    assert_failed(attempt, finish, "error", INCOMPLETE)
+    assert finish["trajectory"]["complete"] == 0
+
+
+def test_an_empty_summary_does_not_change_a_timeout(attempt):
+    never_ends(attempt, 30)
+    attempt.harness.play(trajectory=Trajectory(()))
+    finish = attempt.run()
+    assert_failed(attempt, finish, "timeout", None)
+    assert (finish["trajectory"]["complete"], finish["trajectory"]["caps_hit"]) == (0, "wall_clock")
+
+
+def test_the_runner_imports_nothing_of_one_adapter():
+    tree = ast.parse(Path(runner.__file__).read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            names |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+    assert "evalwright.adapters.base" in names
+    assert not [name for name in names if name.startswith("evalwright.adapters.claude")]
+
+
+def link_an_output(task_dir: Path, target: Path) -> None:
+    """Make a class output a symlink. The harness writes the other one after this."""
+    (task_dir / "artifacts/review.md").symlink_to(target)
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+def test_a_class_output_that_is_a_symlink_fails_the_attempt(attempt, tmp_path, fixture):
+    attempt.change(fixture=fixture)
+    target = tmp_path / "outside.md"
+    target.write_text("outside")
+    attempt.harness.outputs = {"review.json": REVIEW["review.json"]}
+    attempt.harness.on_start = lambda task: link_an_output(task, target)
+    finish = attempt.run()
+    assert_failed(attempt, finish, "error", "artifact_unsafe")
+    assert "review.md" not in listed(finish)
+    assert "review.json" in listed(finish)
+    assert not os.path.lexists(attempt.evidence_dir / "review.md")
+    assert target.read_text() == "outside"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "summary", "error_code"),
+    [(1, {}, None), (1, {"caps_hit": "turns"}, None), (0, {"complete": 0}, INCOMPLETE)],
+)
+def test_an_unsafe_output_does_not_replace_an_earlier_failure(
+    attempt, tmp_path, exit_code, summary, error_code
+):
+    ends(attempt, exit_code, **summary)
+    attempt.harness.outputs = {}
+    attempt.harness.on_start = lambda task: link_an_output(task, tmp_path)
+    assert_failed(attempt, attempt.run(), "error", error_code)
+
+
+def runner_file_is_a_folder(artifacts: Path, outside: Path) -> None:
+    (artifacts / "scores.json").mkdir()
+
+
+def copy_fails(artifacts: Path, outside: Path) -> None:
+    """The test makes the copy fail, whatever is in the folder."""
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.parametrize("spoil", [linked, read_only, runner_file_is_a_folder, copy_fails])
+def test_a_failed_staging_counts_as_an_unsafe_output(
+    attempt, tmp_path, monkeypatch, spoil, timed_out
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ["review.md", "run.json", "scores.json"]:
+        (outside / name).write_text("outside")
+    before = tree(outside)
+    if timed_out:
+        never_ends(attempt, 30)
+    if spoil is copy_fails:
+
+        def copy_some(reader, writer):
+            writer.write(reader.read(3))
+            raise OSError(errno.ENOSPC, "no space left")
+
+        monkeypatch.setattr(folders.shutil, "copyfileobj", copy_some)
+
+    def on_wait(elapsed):
+        if elapsed == 1:  # the harness has written its outputs
+            spoil(attempt.task_dir / "artifacts", outside)
+
+    attempt.on_wait = on_wait
+    finish = attempt.run()
+    if timed_out:
+        assert_failed(attempt, finish, "timeout", None)
+    else:
+        assert_failed(attempt, finish, "error", "artifact_unsafe")
+    if spoil is copy_fails:
+        assert (attempt.evidence_dir / "review.md").read_text() == REVIEW["review.md"][:3]
+    assert tree(outside) == before
+
+
+def test_a_failed_staging_does_not_change_a_cancelled_attempt(attempt, monkeypatch):
+    stage = runner.stage_evidence
+
+    def fail_late(*args):
+        stage(*args)
+        raise OSError(errno.EIO, "an I/O error")
+
+    monkeypatch.setattr(runner, "stage_evidence", fail_late)
+    attempt.client.replies["worker.heartbeat"] = [CANCELLED]
+    assert_failed(attempt, attempt.run(), "cancelled", None)
+
+
+def test_run_json_is_written_after_the_staging_and_before_the_grades(attempt, monkeypatch):
+    attempt.change(fixture=True)
+    steps = []
+    stage, add, seal = runner.stage_evidence, runner.add_runner_file, runner.seal_evidence
+
+    def log_stage(task_dir, evidence_dir, files, class_outputs):
+        steps.append(("stage", sorted(files)))
+        return stage(task_dir, evidence_dir, files, class_outputs)
+
+    def log_add(task_dir, evidence_dir, name, data):
+        steps.append(("add", name))
+        add(task_dir, evidence_dir, name, data)
+
+    def log_seal(evidence_dir):
+        steps.append(("seal", None))
+        return seal(evidence_dir)
+
+    def graders(evidence_dir, trajectory):
+        steps.append(("grade", None))
+        return GRADES
+
+    monkeypatch.setattr(runner, "stage_evidence", log_stage)
+    monkeypatch.setattr(runner, "add_runner_file", log_add)
+    monkeypatch.setattr(runner, "seal_evidence", log_seal)
+    attempt.client.on_call = lambda method: steps.append(("call", method))
+    attempt.run(graders)
+    assert steps == [
+        ("call", "worker.heartbeat"),
+        ("stage", ["scope.json", "scores.json", "trajectory.jsonl"]),
+        ("add", "run.json"),
+        ("grade", None),
+        ("add", "grades.json"),
+        ("seal", None),
+        ("call", "worker.finish"),
+    ]
+
+
+def test_a_folder_in_the_way_of_a_reading_copy_does_not_fail_the_attempt(attempt):
+    def on_start(task):
+        (task / "artifacts/run.json").mkdir()
+        (task / "artifacts/grades.json").mkdir()
+
+    attempt.harness.on_start = on_start
+    finish = attempt.run(graders=lambda evidence_dir, trajectory: GRADES)
+    assert (finish["outcome"], finish["error_code"]) == ("ok", None)
+    assert finish["gate"] == {"artifacts": ["review.md", "review.json"]}
+    assert {"run.json", "grades.json"} <= set(listed(finish))
+    assert read_json(attempt.evidence_dir / "run.json")["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("name", ["run.json", "grades.json"])
+@pytest.mark.parametrize("written", [None, b"", b"{"])
+def test_a_runner_file_that_is_not_whole_in_the_evidence_ends_without_a_finish(
+    attempt, monkeypatch, name, written
+):
+    add = runner.add_runner_file
+    full = OSError(errno.ENOSPC, "no space left")
+
+    def add_some(task_dir, evidence_dir, file, data):
+        if file != name:
+            return add(task_dir, evidence_dir, file, data)
+        if written is not None:
+            (evidence_dir / file).write_bytes(written)
+        raise full
+
+    monkeypatch.setattr(runner, "add_runner_file", add_some)
+    with pytest.raises(OSError, match="no space left") as raised:
+        attempt.run_only(graders=lambda evidence_dir, trajectory: GRADES)
+    assert raised.value is full
+    assert attempt.client.params("worker.finish") == []
+
+
+def test_evidence_that_cannot_be_sealed_ends_without_a_finish(attempt, monkeypatch):
+    full = OSError(errno.ENOSPC, "no space left")
+    monkeypatch.setattr(runner, "seal_evidence", raise_once(runner.seal_evidence, full))
+    with pytest.raises(OSError, match="no space left") as raised:
+        attempt.run_only()
+    assert raised.value is full
+    assert attempt.client.params("worker.finish") == []
+
+
+@pytest.mark.parametrize("make", [normal, not_ready, cancelled])
+def test_an_evidence_folder_that_exists_is_left_alone(attempt, make):
+    make(attempt)
+    attempt.evidence_dir.mkdir()
+    (attempt.evidence_dir / "review.md").write_text("another attempt's")
+    before = tree(attempt.evidence_dir)
+    with pytest.raises(FileExistsError):
+        attempt.run_only()
+    assert tree(attempt.evidence_dir) == before
+    assert attempt.client.params("worker.finish") == []
+
+
+def test_a_failed_fixture_attempt_is_still_graded(attempt):
+    attempt.change(fixture=True)
+    ends(attempt, exit_code=1)
+    finish = attempt.run(graders=lambda evidence_dir, trajectory: GRADES)
+    assert_failed(attempt, finish, "error", None)
+    assert finish["grades"] == GRADES
+    assert "grades.json" in listed(finish)
+
+
+def test_the_graders_of_a_timed_out_fixture_attempt_see_the_cap(attempt):
+    attempt.change(fixture=True)
+    never_ends(attempt, 30)
+    seen = []
+    finish = attempt.run(graders=lambda evidence_dir, trajectory: seen.append(trajectory) or GRADES)
+    assert_failed(attempt, finish, "timeout", None)
+    assert finish["grades"] == GRADES
+    assert seen == [finish["trajectory"]]
+    assert seen[0]["caps_hit"] == "wall_clock"
