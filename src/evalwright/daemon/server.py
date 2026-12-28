@@ -4,7 +4,8 @@
 protocol. This module joins them, looks up tokens and writes the ``refused`` audit rows for
 ``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
 What ``worker.finish`` does is in ``finalize.py``, and what ``task.add`` and ``task.cancel`` do in
-``tasks.py``. What ``task.list`` and ``task.show`` return is in ``task_views.py``.
+``tasks.py``. What ``task.list`` and ``task.show`` return is in ``task_views.py``, and what
+``gate.list`` and ``gate.decide`` do in ``gates.py``.
 """
 
 import contextlib
@@ -23,12 +24,13 @@ from evalwright.core.errors import ErrorCode
 from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
 from evalwright.daemon.finalize import finalize
+from evalwright.daemon.gates import decide_gate, list_gates, verify_decided
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.daemon.log import log
 from evalwright.daemon.preflight import DRIVERS
-from evalwright.daemon.task_views import list_tasks, show_task
+from evalwright.daemon.task_views import list_tasks, show_task, shown_task_id
 from evalwright.daemon.tasks import add_task, cancel_task
 from evalwright.drivers.base import SourceDriver
 from evalwright.store import db
@@ -61,9 +63,9 @@ class Daemon:
     A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so tokens are looked up, tasks added, read and cancelled, leases extended, attempts
-    finished and audit rows written through connections of their own to ``config.db_path()``, whose
-    schema must already be migrated.
+    opened it, so tokens are looked up, tasks added, read and cancelled, gates listed and decided,
+    leases extended, attempts finished and audit rows written through connections of their own to
+    ``config.db_path()``, whose schema must already be migrated.
 
     ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
@@ -115,6 +117,8 @@ class Daemon:
                 # Not in __init__: the registry is shared by the whole process, so only a daemon
                 # that got the socket may put its own handlers there.
                 for method, handler in (
+                    ("gate.decide", self._decide_gate),
+                    ("gate.list", self._list_gates),
                     ("task.add", self._add_task),
                     ("task.cancel", self._cancel_task),
                     ("task.list", self._list_tasks),
@@ -263,6 +267,22 @@ class Daemon:
             log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
             return None
 
+    def _public_key(self) -> str:
+        """The owner's key in the config, or the empty string, which verifies nothing."""
+        return self._config.data["signing"]["public_key"]
+
+    def _decide_gate(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            store = SqliteStore(conn, self._clock)
+            home = self._config.home
+            return decide_gate(store, self._clock, self._public_key(), params, home=home)
+
+    def _list_gates(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            store = SqliteStore(conn, self._clock)
+            home = self._config.home
+            return list_gates(store, self._clock, self._public_key(), params, home=home)
+
     def _add_task(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
             return add_task(
@@ -283,7 +303,11 @@ class Daemon:
             return list_tasks(conn, params)
 
     def _show_task(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        task_id = shown_task_id(params)
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            store = SqliteStore(conn, self._clock)
+            home = self._config.home
+            verify_decided(store, self._clock, self._public_key(), home=home, task_id=task_id)
             return show_task(conn, params, self.statuses)
 
     def _finish(self, params: dict[str, object], identity: Identity) -> dict[str, object]:

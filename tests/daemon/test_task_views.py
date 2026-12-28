@@ -293,6 +293,14 @@ def test_it_shows_the_status_of_the_newest_gate(daemon):
     assert _show(daemon, task_id)["gate_status"] == "open"
 
 
+def test_a_newer_gate_does_not_hide_a_tampered_one(daemon):
+    task_id = _add(daemon)
+    attempt_id = _add_attempt(daemon, task_id, state="ok", terminal_reason="ok")
+    _add_gate(daemon, task_id, attempt_id, "tampered")
+    _add_gate(daemon, task_id, attempt_id, "open")
+    assert _show(daemon, task_id)["gate_status"] == "tampered"
+
+
 def test_it_shows_why_a_task_failed(daemon):
     task_id = _add(daemon)
     code, reason = "PREFLIGHT_FAILED", "diff_empty: check that the change isn't merged"

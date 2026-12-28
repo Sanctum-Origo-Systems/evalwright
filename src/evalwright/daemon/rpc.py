@@ -13,7 +13,7 @@ from typing import BinaryIO
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Identity, IdentityKind
-from evalwright.daemon.scopes import SCOPES, authorize
+from evalwright.daemon.scopes import SCOPES, USER_SIGNED, authorize
 
 # JSON-RPC's own codes. The package's are in ErrorCode.
 PARSE_ERROR = -32700
@@ -36,6 +36,9 @@ METHOD_SCOPES: dict[str, frozenset[IdentityKind]] = {
     for method in sorted(frozenset().union(*SCOPES.values()))
 }
 
+# The methods that a ``user`` may call only with a signature.
+_SIGNED_METHODS = SCOPES[USER_SIGNED] - SCOPES[IdentityKind.USER]
+
 
 class InvalidParamsError(Exception):
     """Raised by a handler for params it can't use. The caller gets the message."""
@@ -54,7 +57,8 @@ def register(name: str, handler: Handler, scopes: Iterable[IdentityKind]) -> Non
     """Add a method that the identity kinds in ``scopes`` may call.
 
     For a method in ``METHOD_SCOPES``, ``scopes`` isn't used: ``authorize`` decides who may call
-    it.
+    it. If only a signature allows the method, its handler must verify ``params["sig"]`` before it
+    does anything else: it is called for any ``user`` who sends one.
     """
     _methods[name] = _Method(handler, frozenset(scopes))
 
@@ -123,16 +127,28 @@ def _check_caller(identity: Identity, name: str, params: dict[str, object]) -> N
     in SPEC.md#workerfinish decides by scope first. That refuses a bridge token and another
     attempt's token. The attempt's own runner token passes with ``revoked_at`` set, and it is up
     to the handler to answer it with the stored result or ``BAD_TOKEN``.
+
+    On a method that needs a signature, a call without a token passes if it has a ``sig``, and it
+    is up to the handler to refuse a bad one with ``BAD_SIGNATURE``. Without a ``sig`` the caller
+    is the unsigned ``user``, who may not call it. A token is refused whatever is signed.
     """
     if identity.revoked_at is not None and name != "worker.finish":
         raise EvalwrightError(ErrorCode.BAD_TOKEN, "the token was revoked")
     method = _methods.get(name)
+    if method is not None and name in _SIGNED_METHODS and _is_signed_user(identity, params):
+        return
     if method is not None and name not in METHOD_SCOPES:
         if identity.kind not in method.scopes:
             message = "this identity may not call this method"
             raise EvalwrightError(ErrorCode.FORBIDDEN_SCOPE, message)
     elif name in METHOD_SCOPES or identity.token_hash is not None:
         authorize(identity, name, params)  # it refuses a token on an unknown name too
+
+
+def _is_signed_user(identity: Identity, params: dict[str, object]) -> bool:
+    """Whether this is a ``user`` without a token who sent a signature. It isn't verified here."""
+    is_user = identity.kind is IdentityKind.USER and identity.token_hash is None
+    return is_user and params.get("sig") is not None
 
 
 def read_line(stream: BinaryIO) -> bytes | None:

@@ -3,6 +3,7 @@
 import io
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -167,6 +168,30 @@ def test_params_that_are_not_an_object_are_invalid(params):
 )
 def test_a_method_outside_the_users_scope_is_forbidden_without_a_handler(method):
     _assert_error(rpc.dispatch(_request(method), USER), 1001)
+
+
+@pytest.mark.parametrize("method", ["gate.decide", "label.lower"])
+def test_only_a_call_with_a_signature_reaches_the_handler_that_verifies_it(method):
+    signed = _request(method, params={"sig": "AAAA"})
+    _assert_error(rpc.dispatch(signed, USER), 1001)  # there is no handler to verify it
+    handler = Recorder()
+    rpc.register(method, handler, rpc.METHOD_SCOPES[method])
+    for params in ({}, {"payload": "{}"}, {"sig": None}):
+        _assert_error(rpc.dispatch(_request(method, params=params), USER), 1001)
+    for kind in IdentityKind:
+        caller = replace(_identity(kind), token_hash="c" * 64)
+        _assert_error(rpc.dispatch(signed, caller), 1001)
+    assert handler.calls == []
+
+    rpc.dispatch(signed, USER)
+    assert len(handler.calls) == 1
+
+
+def test_a_signature_does_not_open_any_other_method():
+    handler = Recorder()
+    rpc.register("worker.finish", handler, rpc.METHOD_SCOPES["worker.finish"])
+    _assert_error(rpc.dispatch(_request("worker.finish", params={"sig": "AAAA"}), USER), 1001)
+    assert handler.calls == []
 
 
 @pytest.mark.parametrize("method", ["no.such", "", "task.list"])
