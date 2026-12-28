@@ -1,14 +1,22 @@
 """The stored self-test results (SPEC.md#harness-adapter-contract)."""
 
 import hashlib
+import sqlite3
 import stat
 from contextlib import closing
+from functools import partial
 
 import pytest
 
 from evalwright.adapters.base import SelfTestReport
 from evalwright.core.clock import FakeClock
-from evalwright.daemon.selftests import SelfTestKey, latest_passed, record, record_sandbox_off
+from evalwright.daemon.selftests import (
+    SelfTestKey,
+    latest_passed,
+    record,
+    record_sandbox_off,
+    retry_while_locked,
+)
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
@@ -71,6 +79,24 @@ def test_a_report_that_cannot_be_saved_adds_no_row(store, tmp_path):
     with pytest.raises(OSError):
         record(store, *KEY, PASSING, 0.25, home=tmp_path)
     assert rows(store) == []
+
+
+def test_another_error_after_a_lock_ends_the_tries(store, tmp_path):
+    write = partial(record, store, *KEY, PASSING, 0.25, home=tmp_path)
+    timeouts = []
+
+    def wait(seconds):
+        timeouts.append(store.conn.execute("PRAGMA busy_timeout").fetchone())
+        other.execute("DROP TABLE selftests")
+        other.execute("COMMIT")
+
+    store.conn.execute("PRAGMA busy_timeout = 1")  # so that the first try is short
+    with closing(db.connect(tmp_path / "evalwright.db")) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            retry_while_locked(store, write, wait=wait, on_locked=lambda: None)
+    assert timeouts == [(0,)]  # SQLite's own wait is off meanwhile, and back after it
+    assert store.conn.execute("PRAGMA busy_timeout").fetchone() == (1,)
 
 
 def test_record_sandbox_off_adds_a_free_failing_row(store):

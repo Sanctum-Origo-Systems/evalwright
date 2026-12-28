@@ -6,13 +6,18 @@ Rows are only ever added, and only a key's newest one counts.
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
 from evalwright.adapters.base import SelfTestReport
 from evalwright.security.signing import canonical
 from evalwright.store.repo import SqliteStore, transaction
+
+# For how long ``retry_while_locked`` tries again.
+RETRY_SECONDS = 60
 
 
 class SelfTestKey(NamedTuple):
@@ -46,6 +51,47 @@ def record(
     _save(home / "selftest" / f"{sha256}.json", data)
     key = SelfTestKey(endpoint, harness_version, policy_hash, auth_path)
     _add_row(store, key, passed=report.passed, report_sha256=sha256, cost_usd=cost_usd)
+
+
+def retry_while_locked(
+    store: SqliteStore,
+    write: Callable[[], None],
+    *,
+    wait: Callable[[float], object],
+    on_locked: Callable[[], None],
+) -> None:
+    """Call ``write``, and while the database is locked, again each second for a minute.
+
+    ``write`` must change nothing in the database of ``store`` when it raises. ``on_locked`` is
+    called once, before the first ``wait``. Raises the error of the last try, or at once one that
+    isn't about a lock.
+    """
+    try:
+        return write()
+    except sqlite3.OperationalError as error:
+        if not _is_locked(error):
+            raise
+    on_locked()
+    conn, clock = store.conn, store.clock
+    deadline = clock.monotonic_ms() + RETRY_SECONDS * 1000
+    [timeout] = conn.execute("PRAGMA busy_timeout").fetchone()
+    # From here only ``wait`` waits: Ctrl-C has no effect until SQLite's own wait is over.
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        while True:
+            wait(1)
+            try:
+                return write()
+            except sqlite3.OperationalError as error:
+                if not _is_locked(error) or clock.monotonic_ms() >= deadline:
+                    raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {timeout}")
+
+
+def _is_locked(error: sqlite3.OperationalError) -> bool:
+    # The low byte is the primary code. An error that isn't SQLite's own has no code.
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY
 
 
 def record_sandbox_off(store: SqliteStore, key: SelfTestKey, attempt_id: int) -> None:
