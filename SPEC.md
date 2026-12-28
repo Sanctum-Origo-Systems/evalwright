@@ -138,7 +138,8 @@ never print artifact content or a secret.
 | 7 | Invalid state |
 
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
-`add research|plan "<text>"` and `add mr <url>` (FR-11, FR-12, FR-13), `status`, `show <id>`,
+`add research|plan "<text>"` and `add mr <url> [--target <branch>]` (FR-11, FR-12, FR-13),
+`status`, `show <id>`,
 `cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
 (FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
@@ -251,8 +252,9 @@ is plain code, it only reads, and it is the only part that talks to a source hos
 - **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
   during a fetch, leaves files there.
 - **Failures** are `PREFLIGHT_FAILED`. `data.check` is the name the driver gives, such as
-  `diff_empty`, or else the preflight check's. A failed fetch may leave files in `work/`: the task
-  has ended, and retention deletes them with the rest.
+  `diff_empty`, or else the preflight check's. `tasks.fail_reason` holds that name, then `: ` and
+  the hint, so that `status` and `show` can print it. A failed fetch may leave files in `work/`: the
+  task has ended, and retention deletes them with the rest.
 
 A driver for a real host also keeps these rules:
 
@@ -282,18 +284,23 @@ until then `drivers.gitlab.cli` isn't used.
   `.` or `..`. The number has 1 to 10 digits and no leading zero. What follows it from a `/`, `?` or
   `#` is dropped, except the query's `target`. The canonical form has the host in lower case.
 - **Target branch.** Git can't tell which branch a merge request targets. `add mr <url> --target
-  <branch>` names it, kept in the URL as `?target=<branch>`: 1 to 200 ASCII letters, digits, `_`,
-  `-`, `.` and `/`; a URL with any other target isn't handled. Without one, the project's default
-  branch is used. `source_probe` passes when the head and the target exist. The diff runs from the
-  merge base of the target and the head to the head. A wrong target gives a wrong diff, so the
-  review names its target.
+  <branch>` names it: the CLI replaces the URL's query and fragment with `?target=<branch>`. A
+  branch is 1 to 200 ASCII letters, digits, `_`, `-`, `.` and `/`; a URL with any other target, or
+  with two, isn't handled. Without one, the project's default branch is used. `source_probe` passes
+  when the head and the target exist. A wrong target gives a wrong diff, so the review names its
+  target.
+- **Diff.** `git diff --find-renames <base> <head>`, where `<base>` is the first answer of
+  `git merge-base <target> <head>`, in that order: after merges both ways there can be several. None
+  is `no_merge_base`. A file git takes for binary is one line without content.
 - **Refs.** The head is `refs/merge-requests/<number>/head` in the target project, for forks too.
   GitLab deletes it 14 days after a close or merge; then `source_probe` fails. `/merge` isn't used:
   it can be missing or out of date. After a merge commit there is nothing left to compare:
-  `diff_empty`.
-- **What git doesn't give.** `meta.json` has `title` `""`, `body` the messages of the commits under
-  review (oldest first, the first 20,000 characters), `base` the target branch and `head` the head
-  commit's SHA. Whether the merge request is a draft, open or closed is unknown and changes nothing.
+  `diff_empty`. `git ls-remote` also lists refs that only end in the name asked for, such as a
+  branch called `refs/heads/main`: only a ref whose whole name is equal counts.
+- **What git doesn't give.** `meta.json` has `title` `""`, `body` the messages of the commits that
+  the head has and the target hasn't (oldest first, the first 20,000 characters), `base` the target
+  branch and `head` the head commit's SHA. Whether the merge request is a draft, open or closed is
+  unknown and changes nothing.
 - **Visibility** is always `unknown`, without a call. So the label comes from a host rule, or is
   `private`, and never `public`.
 - **Commands.** Only `git` and `ssh`, from argument lists without a shell, to
@@ -302,16 +309,21 @@ until then `drivers.gitlab.cli` isn't used.
   settings, such as a certificate, another host name or a port, belong in the user's
   `~/.ssh/config`, which `ssh` reads itself.
 - **git is confined:** `GIT_ALLOW_PROTOCOL=ssh`, `GIT_TERMINAL_PROMPT=0`, no system or user git
-  config, credential helper, hook, template, submodule, LFS filter, external diff or `textconv`. It
-  never checks out and never runs `git archive`, and the project's `.gitattributes` has no effect:
-  it could hide a change.
+  config or attributes file, credential helper, hook, template, submodule, LFS filter, external diff
+  or `textconv`. It never checks out and never runs `git archive`, and the project's
+  `.gitattributes` has no effect: it could hide a change.
 - **ssh never asks:** `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ConnectTimeout=15`, and no
   agent or port forwarding. An unknown host key fails.
-- **Scratch repository.** `tasks/<id>/source.git`, bare, new for each fetch and deleted before
-  `fetch` returns, also on failure; a leftover is deleted first. It gets commits without files to
-  find the merge base, and files only for the two commits compared.
-- **Limits.** 30 s for login and for probe, 300 s and 1 GiB for a fetch (`fetch_too_large`). At a
-  limit the whole process group is killed. Nothing is retried.
+- **One revision.** `fetch` lists the refs once. Everything after that uses the two SHAs it got,
+  never a ref, so a push in between changes nothing.
+- **Scratch repositories.** Two, bare, in `tasks/<id>/source.git/`, new for each fetch and deleted
+  before `fetch` returns, also on failure; a leftover is deleted first. `commits` gets the history
+  of both SHAs without files (`--filter=tree:0`), for the merge base and the messages. `files` gets
+  only the two commits compared (`--depth 1`). In one repository git would take the files for
+  present and then fetch them one by one, so `GIT_NO_LAZY_FETCH=1` is set.
+- **Limits.** 30 s for login and for probe, which then fail; 300 s for a fetch (`fetch_timeout`) and
+  1 GiB on disk for `source.git/` (`fetch_too_large`). At a limit the whole process group is killed.
+  Nothing is retried.
 - **Login.** `source_login` runs `ssh -T git@<host>`. Exit 255 or a timeout fails it, with one line:
   sign in to the host again, then check with that command. An expired certificate ends there.
 - **Credentials.** The environment is `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`,
@@ -416,8 +428,8 @@ they never open a user gate.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
   `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
   harness can start on the task folder, while the old row exists.
-- A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
-  harness process group and exits without writing state.
+- A worker that gets `LEASE_LOST` or `BAD_TOKEN`, or can't reach the daemon for longer than the TTL,
+  kills its harness process group and exits without writing state.
 - A SIGKILLed daemon leaves the worker running; after restart its next heartbeat succeeds.
   Exactly one live attempt exists in every case.
 - A replacement attempt never starts before the old one has stopped: process group gone, lease
@@ -621,7 +633,7 @@ class Harness(Protocol):
 @dataclass(frozen=True)
 class RunSpec:
     task_dir: Path  # the task folder; the harness runs in task_dir / "work"
-    prompt: str  # rendered class template, inputs inside an untrusted-data block
+    prompt: str  # rendered class template; only paths, no source text
     turn_cap: int
     allowed_tools: tuple[str, ...]
     endpoint_env: Mapping[str, str]  # only the endpoint's variables, chosen by the daemon
@@ -707,6 +719,8 @@ pinned version repeats the self-test and the recordings.
   which message other sessions or start remote runs. With it, the init event lists only the
   named tools and the `evalwright` MCP tools.
 - **`dontAsk`** refuses anything the settings don't allow, instead of prompting.
+- **`--no-session-persistence`** is passed too: without it the harness keeps a transcript, diff
+  included, in its own folder, out of reach of retention.
 - **No ambient config:** with `--setting-sources ""` and `--strict-mcp-config`, none of these
   applied: a user-level hook, a user-level MCP server, the login's account connectors, or a
   project-level setting that allowed `curl` and `gh`. The init event listed only `evalwright`.
@@ -725,11 +739,13 @@ pinned version repeats the self-test and the recordings.
   `allowUnsandboxedCommands: false` and `autoAllowBashIfSandboxed: false`.
   The daemon sets that field: config `harness.claude_code.sandbox: auto` (the default) makes it
   true for a class that needs the sandbox.
-- **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache
-  variables under evalwright's `cache/`, and the endpoint's variables). Never a source host
-  token or `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`;
-  the runner token never does. The harness's own socket under `TMPDIR` (`cc-socks/`) is never
-  staged: copying takes regular files only.
+- **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache variables
+  under evalwright's `cache/`, and the endpoint's variables). Always set, and refused in an
+  endpoint's `env`: `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, or a `CLAUDE.md` in `files/` would be read
+  as instructions, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Never a source host token or
+  `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`; the runner
+  token never does. The harness's own socket under `TMPDIR` (`cc-socks/`) is never staged: copying
+  takes regular files only.
 - **Hooks:** evalwright-owned hooks in the settings file, each `evalwright hook <event>`,
   append one metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class
   denies), `PostToolUse` (log the result status), `SubagentStop` (log `agent_id` and
@@ -1182,7 +1198,10 @@ and a `detail` saying why.
 ## Review output checks
 
 FR-12. What the runner does with a review, in plain code, after the harness has exited and before the
-evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps.
+evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps. The
+harness can write `work/`, so the runner reads `diff.patch` and `meta.json` before it starts the
+harness and uses only those copies. A run that failed for another reason keeps its outcome and code,
+and its files are staged unchecked.
 
 1. `artifacts/review.json` must be valid `review.v1` ([format](#reviewv1-and-expectedjson)) with the
    task's `source` and at most 200 comments. Otherwise the output check `review_schema` fails, and
@@ -1194,8 +1213,8 @@ evidence is staged ([finalize](#finalize)). Real and fixture tasks go through th
 3. The runner writes `review.json` with the comments that stayed, and `review.md` from them: first the
    source, `base` and `head` of `meta.json`, then the comments by severity (`blocker` first), file and
    line, or a line saying there are none. Control characters other than newline and tab are removed.
-4. Both count as the runner's own files: they replace what the harness left under those names, in the
-   evidence and in `artifacts/`.
+4. Both are written like the runner's own files: they replace what the harness left under those
+   names, in the evidence and in `artifacts/`. They stay the gate's artifacts.
 5. Scores: `comments`, how many stayed, and `anchors_dropped`.
 
 ## Export rule
