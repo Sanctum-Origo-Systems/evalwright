@@ -164,6 +164,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             version = _version(harness)  # before: the harness may update itself during the test
             policy_hash = harness.policy_hash(tools, sandbox)
             report = harness.self_test(args.home, tools, sandbox)
+            # Before anything is printed: that may block, and a failure may be stored meanwhile.
+            after = _newest_id(store) if report.passed else None  # a failure is always stored
             if isinstance(report, EndedReport):
                 # Before the row: what ended the self-test, a full disk say, may stop that too.
                 # Whatever is wrong with stderr must not stop the row either.
@@ -174,9 +176,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 # Before the row too: the runs are paid, so their result must be seen.
                 _print_probes(", ".join(names), report)
             finally:
-                _store_result(store, key, report, home=args.home, wait=args.wait)
+                _store_result(store, key, report, after=after, home=args.home, wait=args.wait)
             all_passed = all_passed and report.passed
     return 0 if all_passed else 1
+
+
+def _newest_id(store: SqliteStore) -> int | Exception:
+    """``selftests.newest_id``, or its error, for ``_store_result`` to raise."""
+    try:
+        return selftests.newest_id(store)
+    except Exception as error:
+        return error
 
 
 def _store_result(
@@ -184,13 +194,15 @@ def _store_result(
     key: selftests.SelfTestKey,
     report: SelfTestReport,
     *,
+    after: int | Exception | None,
     home: Path,
     wait: Callable[[float], object],
 ) -> None:
     """Add the self-test's row, if need be once the database is no longer locked.
 
-    Raises ``SelfTestError`` if it can't be added, or if it passed and a failure for the same key
-    was stored meanwhile: the older pass would hide it.
+    ``after`` is the ``_newest_id`` from the end of the self-test, or None if it failed. Raises
+    ``SelfTestError`` if the row can't be added, if ``after`` is an error, or if the self-test
+    passed and a failure for the same key was stored since: the older pass would hide it.
     """
 
     def on_locked() -> None:
@@ -201,10 +213,12 @@ def _store_result(
         with suppress(Exception):  # as for the cause: the row matters more
             print(line, file=sys.stderr, flush=True)
 
-    write = partial(selftests.record, store, *key, report, report.cost_usd, home=home)
     try:
-        if report.passed:  # a failure is always stored, so nothing is read for it
-            write = partial(write, after=selftests.newest_id(store))
+        if isinstance(after, Exception):
+            raise after
+        write = partial(
+            selftests.record, store, *key, report, report.cost_usd, home=home, after=after
+        )
         selftests.retry_while_locked(store, write, wait=wait, on_locked=on_locked)
     except Exception as error:
         problem = "the result of the self-test was not stored"

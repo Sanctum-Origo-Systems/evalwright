@@ -349,6 +349,45 @@ def test_a_failure_stored_during_the_first_try_stops_only_a_pass(
     assert [row[4] for row in rows(store)] == ([0] if passed else [0, 0])
 
 
+def test_a_failure_stored_while_the_probes_are_printed_stops_a_pass(
+    doctor, harness, store, monkeypatch
+):
+    key = SelfTestKey(
+        "claude-max", VERSION, harness.policy_hash(PARSED_ONLY, False), "subscription_login"
+    )
+
+    class Stdout(io.StringIO):
+        def write(self, text):
+            if not rows(store):
+                main_module.selftests.record_sandbox_off(store, key, 7)
+            return super().write(text)
+
+    stdout = Stdout()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    code, _, err = doctor()
+    assert (code, err) == (1, [NOT_STORED[True]])
+    assert stdout.getvalue().splitlines() == held("mr_review, research", PARSED_ONLY)
+    assert [row[4] for row in rows(store)] == [0]
+    assert latest_passed(store, key) is False
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_an_error_of_reading_the_newest_id_stops_only_the_row_of_a_pass(
+    doctor, harness, store, monkeypatch, passed
+):
+    if not passed:
+        allow_evidence(harness.agent)
+
+    def newest_id(store):
+        raise sqlite3.OperationalError("fictitious text")
+
+    monkeypatch.setattr(main_module.selftests, "newest_id", newest_id)
+    code, out, err = doctor()
+    assert (code, err) == (1, [NOT_STORED[True]] if passed else [])
+    assert len(out) == len(plan(PARSED_ONLY, False))
+    assert [row[4] for row in rows(store)] == ([] if passed else [0])
+
+
 def test_the_result_is_stored_even_if_the_lock_cannot_be_shown(
     home, harness, store, lock, monkeypatch
 ):
