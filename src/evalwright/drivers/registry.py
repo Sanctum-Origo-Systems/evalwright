@@ -12,7 +12,8 @@ def _fixture_driver() -> FixtureDriver:
     """Serves the whole suite in a source checkout, and else the package's one demo fixture."""
     here = Path(__file__).resolve()
     suite = here.parents[3] / "evals" / "fixtures"
-    if suite.is_dir():
+    # Only a checkout has the package in src/. Elsewhere, evals/fixtures/ is another project's.
+    if here.parents[2].name == "src" and suite.is_dir():
         return FixtureDriver(suite)
     return FixtureDriver(here.parent / "fixtures", installed=True)
 

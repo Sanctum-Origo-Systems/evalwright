@@ -85,10 +85,11 @@ def test_the_default_config_has_the_registered_drivers(tmp_path):
 # The fixture in the package
 
 
-def test_the_packaged_fixture_is_the_suites_without_the_answer_key():
+def test_the_packaged_fixture_is_the_suites_without_the_answer_key(tmp_path):
     expected = _contents(SUITE / NAME)
     del expected[ANSWER_KEY]
-    assert _contents(Path(registry.__file__).parent / "fixtures" / NAME) == expected
+    # Like the build, the copy leaves out any __pycache__ in the source tree.
+    assert _contents(_copy_package(tmp_path) / "fixtures" / NAME) == expected
 
 
 def test_the_packaged_manifest_is_the_suites_entries_without_the_answer_key():
@@ -135,6 +136,13 @@ def test_a_checkout_serves_its_suite_and_not_the_packaged_fixture(tmp_path):
     package = _copy_package(tmp_path / "src")
     shutil.rmtree(package / "fixtures")
     _assert_fetches_the_fixture(_registered_driver(package), tmp_path / "work")
+
+
+def test_the_fixtures_of_a_project_that_holds_the_package_are_not_served(tmp_path):
+    foreign = shutil.copytree(SUITE, tmp_path / "evals" / "fixtures")
+    (foreign / "manifest.json").write_text("{}")
+    driver = _registered_driver(_copy_package(tmp_path / "vendor"))
+    _assert_fetches_the_fixture(driver, tmp_path / "work")
 
 
 def test_bytecode_in_the_suite_of_a_checkout_is_refused(tmp_path):
