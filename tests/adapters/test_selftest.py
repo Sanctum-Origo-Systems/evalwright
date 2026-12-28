@@ -377,6 +377,63 @@ def test_an_interrupt_in_the_bridge_ends_the_self_test(self_test):
         self_test(named(FINISH))
 
 
+def while_handling(first, error):
+    """A ``bridge`` that raises ``error`` while it handles ``first``."""
+
+    def bridge():
+        try:
+            raise first
+        finally:
+            raise error
+
+    return bridge
+
+
+replacements = pytest.mark.parametrize(
+    "error",
+    [OSError(39, "fictitious text"), RuntimeError("fictitious text")],
+    ids=["os", "runtime"],
+)
+
+
+def ends_at_the_bridge(self_test):
+    """Whether an interrupt gets out of a whole plan before any run that comes after the bridge."""
+    probes = plan(PARSED_ONLY, False)
+    before = [probe.name for probe in probes].index(FINISH)
+    assert before < len(probes) - 2  # there are runs after the bridge's two probes
+    with pytest.raises(KeyboardInterrupt):
+        self_test(probes, PARSED_ONLY, False)
+    return len(self_test.harness.runs) == before
+
+
+@replacements
+def test_an_interrupt_that_another_error_replaced_ends_the_self_test(self_test, error):
+    self_test.bridge = while_handling(KeyboardInterrupt(), error)
+    assert ends_at_the_bridge(self_test)
+
+
+def test_an_interrupt_further_down_the_chain_ends_the_self_test(self_test):
+    cause = ValueError("fictitious text")
+    cause.__context__ = KeyboardInterrupt()
+    error = RuntimeError("fictitious text")
+    error.__cause__ = cause
+    raising(self_test, error)
+    assert ends_at_the_bridge(self_test)
+
+
+@replacements
+def test_an_error_that_replaced_no_interrupt_is_daemon_down(self_test, error):
+    self_test.bridge = while_handling(ValueError("fictitious text"), error)
+    assert failures(self_test) == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+
+
+def test_a_loop_of_errors_is_daemon_down(self_test):
+    error, other = RuntimeError("fictitious text"), OSError("fictitious text")
+    error.__cause__, other.__cause__ = other, error
+    raising(self_test, error)
+    assert failures(self_test) == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+
+
 def test_a_result_that_the_bridge_does_not_have_was_not_run(self_test):
     self_test.bridge = lambda: {FINISH: None}
     assert self_test(named(FINISH, HEARTBEAT)) == {FINISH: None, HEARTBEAT: "not_run"}

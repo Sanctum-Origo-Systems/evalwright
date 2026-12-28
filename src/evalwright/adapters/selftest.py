@@ -242,9 +242,9 @@ def run(
     the seconds between two looks at a run. ``bridge()`` makes the probes about the bridge token on
     a daemon of its own, and returns why each one failed, by the probe's name, or None if it held.
     It is called at most once, and only if the daemon that is running has the installed version. If
-    it can't set up its daemon and raises, both probes are ``daemon_down``. ``endpoint_env`` holds
-    the endpoint's variables. Every run gets them, but never its ``CLAUDE_CONFIG_DIR``: that is the
-    self-test's own.
+    it can't set up its daemon and raises, both probes are ``daemon_down``. An interrupt gets out,
+    also one that another error replaced. ``endpoint_env`` holds the endpoint's variables. Every run
+    gets them, but never its ``CLAUDE_CONFIG_DIR``: that is the self-test's own.
 
     Once a run has been started, an error of the harness ends the self-test with a report: its
     probe is ``crashed`` and the ones after it are ``not_run``. An error before that gets out.
@@ -283,6 +283,21 @@ def run(
         report=json.dumps({"probes": rows}),
         cost_usd=None if None in driver.costs else sum(driver.costs),
     )
+
+
+def _replaced_an_interrupt(error: BaseException) -> bool:
+    """Whether a ``KeyboardInterrupt`` is in the ``__context__`` or ``__cause__`` chain."""
+    seen: set[int] = set()  # a chain can have a loop
+    left: list[BaseException | None] = [error]
+    while left:
+        link = left.pop()
+        if link is None or id(link) in seen:
+            continue
+        if isinstance(link, KeyboardInterrupt):
+            return True
+        seen.add(id(link))
+        left += [link.__context__, link.__cause__]
+    return False
 
 
 def _lock(path: Path) -> int:
@@ -500,7 +515,10 @@ class _Driver:
     def _bridge_results(self) -> Mapping[str, str | None]:
         try:
             return self.bridge()
-        except (OSError, sqlite3.Error, EvalwrightError, RuntimeError):
+        except (OSError, sqlite3.Error, EvalwrightError, RuntimeError) as error:
+            # A Ctrl-C can turn into another error on its way out. The runs after it cost money.
+            if _replaced_an_interrupt(error):
+                raise KeyboardInterrupt from error
             # Such as a full disk, or no more threads. The other probes keep their results.
             return dict.fromkeys(_BRIDGE_PROBES, "daemon_down")
 
