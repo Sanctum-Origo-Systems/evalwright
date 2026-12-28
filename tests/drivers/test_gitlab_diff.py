@@ -430,6 +430,19 @@ def test_a_submodule_counts_as_no_bytes(read, monkeypatch):
     assert read({}, {"library": (SUBMODULE, b"ab" * 20)}).changed == ("library",)
 
 
+def test_a_file_whose_id_a_submodule_has_too_counts(repo, commands, clock, monkeypatch):
+    """Such a tree is valid, as nothing checks that the ID of a submodule is one of a commit."""
+    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 4)
+    large = b"1234\n"
+    blob = repo._write("blob", large).encode()
+    base = repo.commit({"a": b""})
+    for head in ({"a": large, "z": (SUBMODULE, blob)}, {"a": (SUBMODULE, blob), "z": large}):
+        for old, new in ((base, repo.commit(head)), (repo.commit(head), base)):
+            with _refuses(TOO_LARGE_FILES):
+                read_diff(commands, repo.path, old, new, Budget(clock, SECONDS))
+    assert commands.started == []
+
+
 @pytest.mark.parametrize(
     ("limit", "names"),
     [("_MAX_LISTING", [MARKER]), ("_MAX_TREE_LISTING", [MARKER, MARKER + "2"])],

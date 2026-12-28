@@ -124,12 +124,14 @@ def _entries(commands: Commands, repo: Path, commit: str, budget: Budget) -> dic
             if count > _MAX_ENTRIES or length > _MAX_TREE_LISTING or len(rest) > _MAX_LISTING:
                 refuse("diff_too_large", _TOO_MANY_FILES)
             for record in records:
-                # <mode> <type> <ID> <size>\t<path>. The size of a submodule is "-". That of a
-                # missing file is no number either: git fails on it, but only if it changed.
-                file_id, size = record.split(maxsplit=4)[2:4]
-                sizes[file_id] = int(size) if size.isdigit() else 0
-                if sizes[file_id] > _MAX_FILE:
-                    refuse("diff_too_large", _TOO_LARGE_FILES)
+                # <mode> <type> <ID> <size>\t<path>. A submodule stores nothing, as its ID can be
+                # that of a file, whose size must stay. The size of a missing file is no number:
+                # git fails on it, but only if it changed.
+                _, kind, file_id, size = record.split(maxsplit=4)[:4]
+                if kind != b"commit" and size.isdigit():
+                    sizes[file_id] = int(size)
+                    if sizes[file_id] > _MAX_FILE:
+                        refuse("diff_too_large", _TOO_LARGE_FILES)
                 paths.add(hashlib.sha256(record.partition(b"\t")[2]).digest())
             if len(paths) != count:
                 refuse("snapshot_unsafe", _UNSAFE_NAME)
