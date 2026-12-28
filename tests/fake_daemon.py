@@ -21,6 +21,7 @@ class FakeDaemon:
     def __init__(self, answer: Callable[["FakeDaemon", socket.socket], None]) -> None:
         self._answer = answer
         self.asked = threading.Event()  # a request has arrived
+        self.requests: list[bytes] = []  # each line that has arrived
         self.stopped = threading.Event()
         self.sent = 0  # how many bytes ``endless`` got rid of
 
@@ -32,7 +33,7 @@ class FakeDaemon:
                     return
                 conn.settimeout(GIVE_UP_SECONDS)
                 with conn.makefile("rb") as stream:
-                    stream.readline()
+                    self.requests.append(stream.readline())
                 self.asked.set()
                 self._answer(self, conn)
 
@@ -40,6 +41,11 @@ class FakeDaemon:
 def silent(daemon: FakeDaemon, conn: socket.socket) -> None:
     """Never answer."""
     daemon.stopped.wait(GIVE_UP_SECONDS)
+
+
+def silent_until_left(daemon: FakeDaemon, conn: socket.socket) -> None:
+    """Never answer, but take the next client once this one has given up."""
+    conn.recv(1)
 
 
 def dripping(daemon: FakeDaemon, conn: socket.socket) -> None:
