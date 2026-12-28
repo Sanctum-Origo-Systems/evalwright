@@ -9,20 +9,26 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
-from task_daemon import NOW, serve
+from task_daemon import NOW, WAIT_SECONDS, serve
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import TaskLabel
+from evalwright.daemon import gates
 from evalwright.daemon.gates import list_gates
 from evalwright.daemon.identities import issue_tokens
 from evalwright.security import signing
 from evalwright.security.keystore_linux import LinuxFileKeyStore
 from evalwright.security.tty import FakeTty
 from evalwright.store.repo import transaction
+from evalwright.worker.folders import hash_artifacts
 
 FORBIDDEN_SCOPE = 1001
 BAD_SIGNATURE = 1003
@@ -363,6 +369,34 @@ def test_unusable_params_are_invalid(daemon, keys, change):
     assert _rows(daemon, *TABLES, "audit") == before
 
 
+def test_a_key_that_is_sent_along_is_not_used(daemon, keys, short_tmp):
+    gate, other = _add_gate(daemon), _key_store(short_tmp / "other")
+    public_key = other.public_key()
+    payload = _payload(daemon, keys, gate, key_id=_key_id(public_key))
+    before = _rows(daemon, *TABLES, "audit")
+    response = daemon.call("gate.decide", **_signed(other, payload), public_key=public_key)
+    assert response["error"]["code"] == INVALID_PARAMS
+    assert _rows(daemon, *TABLES, "audit") == before
+
+
+@pytest.mark.parametrize("method", ["gate.decide", "gate.list"])
+def test_the_name_of_an_unknown_param_is_not_in_the_answer(daemon, keys, method):
+    gate = _add_gate(daemon)
+    params = _signed(keys, _payload(daemon, keys, gate)) if method == "gate.decide" else {}
+    response = daemon.call(method, **params, **{MARKER: 1})
+    assert response["error"]["code"] == INVALID_PARAMS
+    assert MARKER not in json.dumps(response)
+
+
+@pytest.mark.parametrize("form", [" {}", "{}\n"], ids=["space before", "line break after"])
+def test_a_right_signature_with_an_extra_character_is_refused(daemon, keys, form):
+    gate = _add_gate(daemon)
+    params = _signed(keys, _payload(daemon, keys, gate))
+    changed = params | {"sig": form.format(params["sig"])}
+    _refused(daemon, BAD_SIGNATURE, "bad_signature", **changed)
+    assert daemon.call("gate.decide", **params)["result"]["state"] == "done"
+
+
 @pytest.mark.parametrize("which", [0, 1], ids=["runner", "bridge"])
 @pytest.mark.parametrize("method", ["gate.decide", "gate.list"])
 def test_a_worker_token_is_refused_whatever_is_signed(daemon, keys, method, which):
@@ -582,3 +616,156 @@ def test_a_gate_that_changes_before_its_turn_does_not_fail_the_list(daemon, keys
     home = daemon.config.home
     listed = list_gates(daemon.store, Meanwhile(NOW), keys.public_key(), {}, home=home)
     assert listed == {"gates": [_entry(waiting)]}
+
+
+# Other writers during a verification
+
+
+def _connect(daemon):
+    """A second connection, for any thread, that fails instead of waiting for the write lock."""
+    conn = sqlite3.connect(daemon.config.db_path())
+    conn.execute("PRAGMA busy_timeout = 0")
+    return closing(conn)
+
+
+def test_an_intact_decision_is_verified_without_the_write_lock(daemon, keys, monkeypatch):
+    gate = _decided(daemon, keys)
+    before = _rows(daemon, *TABLES, "audit")
+    hashed = []
+
+    def probe(*args):
+        with _connect(daemon) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+        hashed.append(args)
+        return hash_artifacts(*args)
+
+    monkeypatch.setattr(gates, "hash_artifacts", probe)
+    assert _list(daemon) == []
+    assert _show(daemon, gate) == ("done", NOW, "decided")
+    assert len(hashed) == 2
+    assert _rows(daemon, *TABLES, "audit") == before
+
+
+@pytest.mark.parametrize(
+    "methods",
+    [("gate.list", "gate.list"), ("gate.list", "task.show"), ("task.show", "task.show")],
+    ids=" and ".join,
+)
+def test_two_calls_that_find_a_changed_file_together_reopen_the_task_once(
+    daemon, keys, monkeypatch, methods
+):
+    gate = _decided(daemon, keys)
+    (_artifacts(daemon, gate[1]) / "review.md").write_bytes(CHANGED)
+    both = threading.Barrier(2)
+    waited = threading.local()  # the daemon has a thread for each connection
+
+    def hash_together(*args):
+        """Let neither call go on to write before both have read the changed file."""
+        found = hash_artifacts(*args)
+        if not hasattr(waited, "once"):
+            waited.once = True
+            both.wait(WAIT_SECONDS)
+        return found
+
+    monkeypatch.setattr(gates, "hash_artifacts", hash_together)
+    calls = {
+        "gate.list": lambda: _list(daemon) == [_entry(gate, "tampered")],
+        "task.show": lambda: _show(daemon, gate) == ("waiting_gate", None, "tampered"),
+    }
+    with ThreadPoolExecutor(2) as pool:
+        answers = [pool.submit(calls[method]) for method in methods]
+        assert [answer.result() for answer in answers] == [True, True]
+
+    assert _stored(daemon, gate) == ("tampered", "waiting_gate", None)
+    assert len(_events(daemon, "gate_tampered")) == 1
+
+
+@pytest.mark.parametrize("method", ["gate.list", "task.show"])
+@pytest.mark.parametrize("left", ["nothing", "a changed file"])
+def test_a_task_that_is_purged_between_the_two_checks_is_a_purged_one(
+    daemon, keys, monkeypatch, method, left
+):
+    gate = _decided(daemon, keys)
+    hashed = []
+
+    def purge_first(*args):
+        if not hashed:
+            with _connect(daemon) as conn, transaction(conn):
+                conn.execute("UPDATE tasks SET purged_at = ? WHERE id = ?", (NOW, gate[1]))
+            if left == "nothing":
+                shutil.rmtree(daemon.task_dir(gate[1]))
+            else:
+                (_artifacts(daemon, gate[1]) / "review.json").unlink()
+                (_artifacts(daemon, gate[1]) / "review.md").write_bytes(CHANGED)
+        hashed.append(args)
+        return hash_artifacts(*args)
+
+    monkeypatch.setattr(gates, "hash_artifacts", purge_first)
+    status = "decided" if left == "nothing" else "tampered"
+    if method == "gate.list":
+        assert _listed(daemon, gate) == (None if status == "decided" else status)
+    else:
+        assert _show(daemon, gate) == ("done", NOW, status)
+
+    assert len(hashed) == 2
+    assert _stored(daemon, gate) == (status, "done", NOW)
+    assert len(_events(daemon, "gate_tampered")) == (0 if status == "decided" else 1)
+
+
+# Damaged rows
+
+
+def _damage(daemon, column, task_id):
+    """Make a text of the task one that isn't UTF-8, with ``MARKER`` in it."""
+    # So that the test's own connection can still read every row.
+    daemon.conn.text_factory = lambda data: data.decode("utf-8", "surrogateescape")
+    daemon.conn.execute("PRAGMA ignore_check_constraints = ON")  # the state has one
+    table, name = column.split(".")
+    where, value = "id = ?", task_id
+    if table == "evidence_files":
+        where, value = "path = 'review.md' AND attempt_id = ?", task_id + 40
+    damaged = f"UPDATE {table} SET {name} = CAST(x'ff' || ? AS TEXT) WHERE {where}"
+    _write(daemon, damaged, MARKER, value)
+
+
+@pytest.mark.parametrize(
+    ("column", "status"),
+    [
+        ("evidence_files.sha256", "open"),
+        ("evidence_files.path", "open"),
+        ("tasks.state", "open"),
+        ("tasks.state", "decided"),
+    ],
+)
+def test_a_damaged_row_does_not_hide_the_other_gates(daemon, keys, capsys, column, status):
+    gate = _add_gate(daemon) if status == "open" else _decided(daemon, keys)
+    other = _add_gate(daemon)
+    _damage(daemon, column, gate[1])
+    before = _rows(daemon, *TABLES, "evidence_files", "audit")
+    capsys.readouterr()
+
+    assert _list(daemon) == [_entry(gate, status, {}), _entry(other)]
+
+    [line] = capsys.readouterr().err.splitlines()
+    assert f"gate {gate[0]} " in line
+    assert MARKER not in line
+    assert _rows(daemon, *TABLES, "evidence_files", "audit") == before
+
+    readable = {"review.json": _hashes(FILES)["review.json"]}
+    for decision in ("accepted", "edited", "rejected"):
+        for artifacts in (_hashes(FILES), readable):
+            payload = _payload(daemon, keys, gate, decision=decision, artifacts=artifacts)
+            _refused(daemon, INVALID_STATE, "invalid_state", **_signed(keys, payload))
+
+    _decide(daemon, keys, other)
+    assert _list(daemon) == [_entry(gate, status, {})]
+
+
+def test_a_changed_file_is_still_found_when_the_state_is_damaged(daemon, keys):
+    gate = _decided(daemon, keys)
+    _damage(daemon, "tasks.state", gate[1])
+    (_artifacts(daemon, gate[1]) / "review.md").write_bytes(CHANGED)
+    for _ in range(2):
+        assert _list(daemon) == [_entry(gate, "tampered", {})]
+        assert len(_events(daemon, "gate_tampered")) == 1
