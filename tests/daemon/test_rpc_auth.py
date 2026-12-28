@@ -205,7 +205,10 @@ def test_a_live_runner_token_reaches_the_handler_of_its_own_attempt(client, conn
     assert _audit(conn) == []
 
 
-def test_a_live_runner_token_is_not_refused_without_a_handler_either(client, conn, tokens):
+def test_a_live_runner_token_is_not_refused_without_a_handler_either(
+    client, conn, tokens, monkeypatch
+):
+    monkeypatch.delitem(rpc._methods, "worker.finish")
     response = client.call("worker.finish", tokens[ATTEMPT].runner, attempt_id=ATTEMPT)
     assert _code(response) == METHOD_NOT_FOUND
     assert _audit(conn) == []
@@ -239,7 +242,10 @@ def test_any_other_token_is_refused_and_changes_nothing(
     client, conn, store, clock, tokens, method, owner, which, revoked, on_finish, on_heartbeat
 ):
     handler = Recorder()
-    rpc.register(method, handler, {IdentityKind.WORKER})
+    # A revoked runner token gets through to the handler of its own attempt's finish. There the
+    # daemon's own handler stays, which has no stored result and refuses it too.
+    if (method, owner, which) != ("worker.finish", ATTEMPT, "runner"):
+        rpc.register(method, handler, {IdentityKind.WORKER})
     if revoked:
         revoke_attempt(store, owner, clock)
     token = getattr(tokens[owner], which) if owner else which
