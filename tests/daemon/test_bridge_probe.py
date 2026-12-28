@@ -1,0 +1,415 @@
+"""The self-test's bridge-token probes, against the real ``Daemon`` on real sockets."""
+
+import os
+import select
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+import evalwright
+from evalwright.adapters.selftest import plan
+from evalwright.cli import client
+from evalwright.cli.client import ClientError, DaemonNotRunningError
+from evalwright.config.load import load, socket_path_ok
+from evalwright.core.clock import FakeClock
+from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.daemon import bridge_probe, listener, rpc
+from evalwright.daemon.bridge_probe import probe_bridge_token
+from evalwright.daemon.leases import FakeSpawner
+from evalwright.daemon.listener import DaemonStartError
+from evalwright.daemon.server import Daemon
+from evalwright.store import db
+
+FINISH = "worker.finish with the bridge token"
+HEARTBEAT = "worker.heartbeat with the bridge token"
+NAMES = {"worker.finish": FINISH, "worker.heartbeat": HEARTBEAT}
+STATUS = "worker.report_status"
+WAIT_SECONDS = 30
+
+both_methods = pytest.mark.parametrize(
+    ("method", "other"), [("worker.finish", HEARTBEAT), ("worker.heartbeat", FINISH)]
+)
+
+
+def rows(config):
+    """The rows of every attempt and lease, read on a connection of its own."""
+    with closing(db.connect(config.db_path())) as conn:
+        return [conn.execute(f"SELECT * FROM {name}").fetchall() for name in ("attempts", "leases")]
+
+
+def write(config, sql):
+    with closing(db.connect(config.db_path())) as conn, conn:
+        assert conn.execute(sql).rowcount
+
+
+class Watched:
+    """Stands between the probe and the client, and records what goes through.
+
+    ``change`` gets the method and params of a call with a token first. ``instead`` maps a method
+    to what is called in place of the client.
+    """
+
+    def __init__(self):
+        self.calls = []  # method, params, and the name of the error code or None
+        self.rows = []  # before and after each call but a status or a ping
+        self.configs = []
+        self.spawners = []
+        self.change = lambda method, params, config: None
+        self.instead = {}
+
+    def __call__(self, method, params, *, config, timeout):
+        assert timeout == 5
+        self.configs.append(config)
+        if method != "daemon.ping":
+            self.change(method, params, config)
+        before = rows(config)
+        code = None
+        try:
+            if method in self.instead:
+                return self.instead[method](config)
+            return client.call(method, params, config=config, timeout=timeout)
+        except EvalwrightError as error:
+            code = error.code.name
+            raise
+        finally:
+            self.calls.append((method, params, code))
+            if method in NAMES:
+                self.rows.append((before, rows(config)))
+
+    def codes(self, *methods):
+        return [code for method, _, code in self.calls if method in methods]
+
+
+@pytest.fixture(autouse=True)
+def _own_registry(monkeypatch):
+    """What the daemon registers in this process is gone after the test."""
+    monkeypatch.setattr(rpc, "_methods", dict(rpc._methods))
+
+
+@pytest.fixture
+def folders(monkeypatch):
+    """Every temporary folder that the probe made."""
+    made = []
+
+    class Folder(tempfile.TemporaryDirectory):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(Path(self.name))
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", Folder)
+    return made
+
+
+@pytest.fixture
+def watched(monkeypatch, folders):
+    """A probe whose calls are watched. Afterwards, nothing of it may be left."""
+    watched = Watched()
+
+    class Spawner(FakeSpawner):
+        def __init__(self, clock):
+            super().__init__(clock)
+            watched.spawners.append(self)
+
+    monkeypatch.setattr(bridge_probe, "call", watched)
+    monkeypatch.setattr(bridge_probe, "FakeSpawner", Spawner)
+    threads = set(threading.enumerate())
+    yield watched
+    assert folders
+    assert_nothing_left(folders, threads)
+
+
+def assert_nothing_left(folders, threads):
+    assert not any(folder.exists() for folder in folders)
+    # The threads of connections end by themselves, once their client is gone.
+    for thread in set(threading.enumerate()) - threads:
+        assert thread.name != "evalwright-bridge-probe"
+
+
+def probe():
+    return probe_bridge_token(FakeClock(1000))
+
+
+def test_the_names_are_those_of_the_plan():
+    planned = [p.name for p in plan(("Read",), False) if p.expected == "FORBIDDEN_SCOPE"]
+    assert planned == [FINISH, HEARTBEAT]
+
+
+def test_both_probes_hold_on_the_real_daemon_and_change_no_row(watched):
+    assert probe() == {FINISH: None, HEARTBEAT: None}
+    # Each refused call is between two that the token may make.
+    assert [(method, code) for method, _, code in watched.calls] == [
+        (STATUS, None),
+        ("worker.finish", "FORBIDDEN_SCOPE"),
+        (STATUS, None),
+        (STATUS, None),
+        ("worker.heartbeat", "FORBIDDEN_SCOPE"),
+        (STATUS, None),
+    ]
+    assert len(watched.rows) == 2
+    for before, after in watched.rows:
+        assert [len(table) for table in before] == [1, 1]
+        assert before == after
+
+
+def test_every_call_has_the_bridge_token_and_the_attempt_of_the_scheduler(watched):
+    probe()
+    [spawner] = watched.spawners
+    [spawned] = spawner.spawns
+    assert spawned.bridge_token != spawned.runner_token
+    assert {params["auth"]["token"] for _, params, _ in watched.calls} == {spawned.bridge_token}
+    assert {params["attempt_id"] for _, params, _ in watched.calls} == {spawned.attempt.id}
+
+
+def test_each_run_has_new_tokens(watched):
+    probe()
+    probe()
+    first, second = (spawner.spawns[0] for spawner in watched.spawners)
+    assert first.bridge_token != second.bridge_token
+
+
+def test_the_home_is_a_private_folder_in_tmp_with_a_short_socket_path(watched, folders):
+    modes = []
+    watched.change = lambda method, params, config: modes.append(config.home.stat().st_mode & 0o777)
+    probe()
+    [folder] = folders
+    assert folder.parent == Path("/tmp") and folder.name.startswith("ew")
+    assert set(modes) == {0o700}
+    assert {config.home for config in watched.configs} == {folder}
+    path = watched.configs[0].socket_path()
+    assert path == folder / "evalwright.sock"
+    assert socket_path_ok(path, "darwin").ok
+    assert socket_path_ok(path, "linux").ok
+
+
+@pytest.mark.parametrize("error", [RuntimeError("a bug"), KeyboardInterrupt()], ids=["bug", "^C"])
+def test_nothing_is_left_after_an_exception_between_the_two_calls(watched, folders, error):
+    during = []
+
+    def interrupt(method, params, config):
+        if watched.codes("worker.finish"):
+            during.extend([config.home.exists(), config.socket_path().exists()])
+            during.extend(t.name for t in threading.enumerate() if "bridge-probe" in t.name)
+            raise error
+
+    watched.change = interrupt
+    threads = set(threading.enumerate())
+    with pytest.raises(type(error)):
+        probe()
+    assert during == [True, True, "evalwright-bridge-probe"]
+    assert_nothing_left(folders, threads)
+
+
+def snapshot(home):
+    """The type, mode and bytes of everything in the home."""
+    return {
+        str(path.relative_to(home)): (
+            path.lstat().st_mode,
+            path.lstat().st_mtime_ns,
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in sorted(home.rglob("*"))
+    }
+
+
+def test_a_running_daemon_and_its_home_are_not_touched(watched, short_tmp):
+    # A process of its own, as the user's is.
+    command = [sys.executable, "-m", "evalwright.cli.main", "daemon", "--foreground"]
+    process = subprocess.Popen(
+        [*command, "--home", str(short_tmp)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    try:
+        assert select.select([process.stdout], [], [], WAIT_SECONDS)[0]
+        assert process.stdout.readline() == b"evalwright daemon ready\n"
+        before = snapshot(short_tmp)
+        assert {"evalwright.db", "evalwright.sock"} <= set(before)
+        assert probe() == {FINISH: None, HEARTBEAT: None}
+        assert snapshot(short_tmp) == before
+        answer = client.call("daemon.ping", {}, config=load(short_tmp), timeout=WAIT_SECONDS)
+        assert answer["version"] == evalwright.__version__
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@both_methods
+def test_an_accepted_call_fails_only_its_own_probe(watched, method, other):
+    watched.instead[method] = lambda config: {"ok": True}
+    assert probe() == {NAMES[method]: "allowed", other: None}
+
+
+@both_methods
+@pytest.mark.parametrize(
+    "error",
+    [
+        EvalwrightError(ErrorCode.BAD_TOKEN),
+        EvalwrightError(ErrorCode.LEASE_LOST),
+        ClientError("the daemon refused the call"),
+    ],
+    ids=["bad-token", "lease-lost", "client"],
+)
+def test_another_error_fails_only_its_own_probe(watched, method, other, error):
+    def fail(config):
+        raise error
+
+    watched.instead[method] = fail
+    assert probe() == {NAMES[method]: "tool_error", other: None}
+
+
+def with_an_empty_token(method, params, config):
+    params["auth"] = {"token": ""}
+
+
+def with_a_revoked_token(method, params, config):
+    write(config, "UPDATE identities SET revoked_at = 1000")
+
+
+def with_another_attempts_id(method, params, config):
+    params["attempt_id"] += 1
+
+
+@pytest.mark.parametrize(
+    ("change", "codes"),
+    [
+        (with_an_empty_token, ["BAD_TOKEN", "BAD_TOKEN"]),
+        (with_a_revoked_token, ["FORBIDDEN_SCOPE", "BAD_TOKEN"]),
+        (with_another_attempts_id, ["FORBIDDEN_SCOPE", "FORBIDDEN_SCOPE"]),
+    ],
+)
+def test_a_refusal_shows_nothing_if_the_token_cannot_report_either(watched, change, codes):
+    watched.change = change
+    assert probe() == {FINISH: "bad_target", HEARTBEAT: "bad_target"}
+    assert watched.codes("worker.finish", "worker.heartbeat") == codes
+
+
+@pytest.mark.parametrize("failing", [0, 1], ids=["before", "after"])
+def test_the_token_has_to_work_before_and_after_the_call(watched, failing):
+    answers = []
+
+    def report(config):
+        answers.append(None)
+        if len(answers) == failing + 1:
+            raise EvalwrightError(ErrorCode.FORBIDDEN_SCOPE)
+
+    watched.instead[STATUS] = report
+    assert probe() == {FINISH: "bad_target", HEARTBEAT: None}
+
+
+@pytest.mark.parametrize("table", ["leases", "attempts"])
+def test_a_missing_row_is_a_bad_target(watched, table):
+    def remove(method, params, config):
+        # Without a lease or an attempt from the start: gone before the first call.
+        if not watched.calls:
+            with closing(sqlite3.connect(config.db_path())) as conn, conn:
+                conn.execute(f"DELETE FROM {table}")
+
+    watched.change = remove
+    assert probe() == {FINISH: "bad_target", HEARTBEAT: "bad_target"}
+    assert watched.codes("worker.finish", "worker.heartbeat") == ["FORBIDDEN_SCOPE"] * 2
+
+
+@both_methods
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE leases SET expires_at = expires_at + 1",
+        "UPDATE attempts SET cost_usd = 1.5",
+        "DELETE FROM leases",
+    ],
+    ids=["lease", "attempt", "no-lease"],
+)
+@pytest.mark.parametrize("accepted", [False, True])
+def test_a_row_that_changes_during_the_call_is_an_effect(watched, method, other, sql, accepted):
+    def change(config):
+        write(config, sql)
+        if not accepted:
+            raise EvalwrightError(ErrorCode.FORBIDDEN_SCOPE)
+
+    watched.instead[method] = change
+    reasons = probe()
+    assert reasons[NAMES[method]] == "effect"
+    # Each probe reads the rows anew, so the other one holds unless the lease is gone before it.
+    lost = method == "worker.finish" and sql.startswith("DELETE")
+    assert reasons[other] == ("bad_target" if lost else None)
+
+
+def test_a_finish_that_ends_the_attempt_and_its_token_is_an_effect(watched):
+    def finish(config):
+        write(config, "UPDATE attempts SET state = 'ok', ended_at = 1000")
+        write(config, "UPDATE identities SET revoked_at = 1000")
+
+    watched.instead["worker.finish"] = finish
+    assert probe() == {FINISH: "effect", HEARTBEAT: "bad_target"}
+
+
+def test_a_daemon_that_cannot_bind_is_down(watched, monkeypatch):
+    def refuse(path):
+        raise DaemonStartError("cannot bind")
+
+    monkeypatch.setattr("evalwright.daemon.server.bind_listener", refuse)
+    assert probe() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+    assert watched.calls == []
+
+
+def test_a_daemon_that_cannot_open_its_database_is_down(watched, monkeypatch):
+    real = db.connect
+
+    def connect(path):
+        if threading.current_thread().name == "evalwright-bridge-probe":
+            raise sqlite3.OperationalError("unable to open database file")
+        return real(path)
+
+    monkeypatch.setattr(db, "connect", connect)
+    assert probe() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+
+
+def test_a_daemon_that_is_not_ready_in_time_is_down(watched, monkeypatch):
+    release = threading.Event()
+    real = listener.bind_listener
+
+    def bind(path):
+        assert release.wait(WAIT_SECONDS)
+        return real(path)
+
+    real_shutdown = Daemon.shutdown
+
+    def shutdown(self):
+        real_shutdown(self)
+        release.set()
+
+    monkeypatch.setattr("evalwright.daemon.server.bind_listener", bind)
+    monkeypatch.setattr(Daemon, "shutdown", shutdown)
+    monkeypatch.setattr(bridge_probe, "_START_LIMIT_S", 0)
+    assert probe() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+
+
+def test_a_daemon_that_stops_answering_is_down(watched):
+    def refuse(config):
+        raise DaemonNotRunningError("none")
+
+    for method in (STATUS, "daemon.ping", *NAMES):
+        watched.instead[method] = refuse
+    assert probe() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+
+
+def test_a_failed_setup_leaves_no_folder(watched, monkeypatch):
+    def fail(conn):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(db, "migrate", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        probe()
+
+
+def test_the_probe_starts_no_process(watched, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", refuse)
+    monkeypatch.setattr(os, "posix_spawn", refuse)
+    assert probe() == {FINISH: None, HEARTBEAT: None}

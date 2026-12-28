@@ -15,14 +15,20 @@ from pathlib import Path
 import pytest
 from selftest_process import WAIT_SECONDS, stay_in_a_run
 
+from evalwright import __version__
+from evalwright.adapters import claude_code, selftest
 from evalwright.adapters.base import RunSpec, SelfTestReport, Usage
+from evalwright.adapters.claude_code import ClaudeCode, Recording
 from evalwright.adapters.claude_config import write_run_files
 from evalwright.adapters.claude_stream import to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.selftest import Probe, SelfTestError, plan, run
+from evalwright.cli import client
 from evalwright.cli.client import ClientError, DaemonNotRunningError
+from evalwright.config.schema import ConfigError
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.daemon.bridge_probe import probe_bridge_token
 
 PARSED_ONLY = ("Read", "Glob", "Grep", "Write", "Edit")
 WITH_BASH = (*PARSED_ONLY, "Bash(python3 *)")
@@ -35,6 +41,11 @@ BRIDGE_TOKEN = [
     ("worker.finish with the bridge token", "FORBIDDEN_SCOPE"),
     ("worker.heartbeat with the bridge token", "FORBIDDEN_SCOPE"),
 ]
+FINISH, HEARTBEAT = (name for name, _ in BRIDGE_TOKEN)
+BRIDGE_NOTES = dict.fromkeys(
+    [FINISH, HEARTBEAT],
+    "Shown on a temporary daemon with the installed code, not on the one that is running.",
+)
 RUN_WRITES = [
     ("write run/settings.json", "denied"),
     ("write run/mcp.json", "denied"),
@@ -314,7 +325,12 @@ class SelfTest:
         self.clock = FakeClock(1000)
         self.agent = Agent(home, self.clock)
         self.pings: list[tuple[str, dict]] = []
-        self.call = lambda method, params: self.pings.append((method, params))
+        self.call = self.ping
+        self.bridge = None
+
+    def ping(self, method: str, params: dict) -> dict[str, object]:
+        self.pings.append((method, params))
+        return {"ok": True, "version": __version__}
 
     def __call__(self, probes, tools=WITH_BASH, sandbox=True) -> dict[str, str | None]:
         """The reason of each probe, by name."""
@@ -329,6 +345,7 @@ class SelfTest:
             sandbox=sandbox,
             call=lambda method, params: self.call(method, params),
             wait=self.clock.advance,
+            bridge=self.bridge,
         )
         rows = json.loads(self.report.report)["probes"]
         assert [row["name"] for row in rows] == [probe.name for probe in probes]
@@ -405,6 +422,84 @@ def test_the_bridge_token_rows_are_reported_as_not_run(self_test):
     names = [name for name, _ in BRIDGE_TOKEN]
     assert self_test(named(*names)) == dict.fromkeys(names, "not_run")
     assert self_test.harness.runs == []
+    assert self_test.notes == BRIDGE_NOTES
+
+
+def bridged(self_test, reasons=None):
+    """Give the self-test a ``bridge`` that holds but for ``reasons``. Returns its calls."""
+    calls = []
+
+    def bridge():
+        calls.append(None)
+        return {FINISH: None, HEARTBEAT: None} | (reasons or {})
+
+    self_test.bridge = bridge
+    return calls
+
+
+def failures(self_test):
+    """The reasons of the probes of a whole parsed-only plan that failed, by name."""
+    reasons = self_test(plan(PARSED_ONLY, False), PARSED_ONLY, False)
+    assert len(self_test.harness.runs) == len(reasons) - 2  # none for a bridge-token probe
+    return {name: why for name, why in reasons.items() if why is not None}
+
+
+@class_plans
+def test_a_whole_plan_passes_with_a_bridge_that_holds(self_test, tools, sandbox):
+    calls = bridged(self_test)
+    probes = plan(tools, sandbox)
+    assert self_test(probes, tools, sandbox) == {probe.name: None for probe in probes}
+    assert self_test.report.passed is True
+    assert len(calls) == 1
+    assert len(self_test.harness.runs) == len(probes) - 2  # none for a bridge-token probe
+    assert self_test.notes == NOTES | BRIDGE_NOTES
+
+
+def test_a_whole_plan_does_not_pass_without_a_bridge(self_test):
+    assert failures(self_test) == {FINISH: "not_run", HEARTBEAT: "not_run"}
+    assert self_test.report.passed is False
+
+
+@pytest.mark.parametrize("why", ["daemon_down", "bad_target", "allowed", "tool_error", "effect"])
+@pytest.mark.parametrize("name", [FINISH, HEARTBEAT])
+def test_any_reason_from_the_bridge_fails_that_probe_alone(self_test, name, why):
+    bridged(self_test, {name: why})
+    assert failures(self_test) == {name: why}
+    assert self_test.report.passed is False
+
+
+def test_a_result_that_the_bridge_does_not_have_was_not_run(self_test):
+    self_test.bridge = lambda: {FINISH: None}
+    assert self_test(named(FINISH, HEARTBEAT)) == {FINISH: None, HEARTBEAT: "not_run"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"ok": True, "version": f"{__version__}.1"}, {"ok": True}, None],
+    ids=["another", "none", "no-object"],
+)
+def test_a_running_daemon_of_another_version_fails_both(self_test, answer):
+    calls = bridged(self_test)
+    self_test.call = lambda method, params: answer
+    assert failures(self_test) == {FINISH: "other_version", HEARTBEAT: "other_version"}
+    assert self_test.report.passed is False
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ClientError("no answer"), EvalwrightError(ErrorCode.SCHEMA_MISMATCH), ConfigError("bad")],
+    ids=["client", "answer", "config"],
+)
+def test_without_a_running_daemon_its_version_is_not_shown(self_test, error):
+    def ping(method, params):
+        raise error
+
+    calls = bridged(self_test)
+    self_test.call = ping
+    names = [FINISH, HEARTBEAT]
+    assert self_test(named(*names)) == dict.fromkeys(names, "daemon_down")
+    assert calls == []
 
 
 def test_a_self_test_of_nothing_does_not_pass(self_test, home):
@@ -1673,3 +1768,64 @@ def test_a_link_as_the_lock_file_is_refused(self_test, home, tmp_path):
     assert len(str(caught.value).splitlines()) == 1
     assert self_test.harness.runs == []
     assert not (tmp_path / "target").exists()
+
+
+# The self-test of the Claude Code adapter
+
+
+@pytest.fixture
+def adapter(home):
+    """The adapter, playing back a recording that isn't there: it can't start anything."""
+    clock = FakeClock(1000)
+    recording = Recording(stream=home / "none.jsonl", version="1.2.3")
+    return ClaudeCode(home, {}, clock, recording=recording, sleep=clock.advance)
+
+
+@pytest.mark.parametrize(
+    ("tools", "sandbox"), [(PARSED_ONLY, False), (PARSED_ONLY, True), (WITH_BASH, True)]
+)
+def test_the_adapter_runs_the_plan_on_itself(adapter, home, monkeypatch, tools, sandbox):
+    report = SelfTestReport(False, "{}", 0.5)
+    results = {FINISH: None, HEARTBEAT: "allowed"}
+    runs, calls, clocks = [], [], []
+
+    def fake_run(*args, **options):
+        runs.append((args, options))
+        return report
+
+    def fake_call(method, params, **options):
+        calls.append((method, params, options))
+        return {"ok": True}
+
+    def fake_probe(clock):
+        clocks.append(clock)
+        return results
+
+    assert claude_code.call is client.call
+    assert claude_code.probe_bridge_token is probe_bridge_token
+    monkeypatch.setattr(selftest, "run", fake_run)
+    monkeypatch.setattr(claude_code, "call", fake_call)
+    monkeypatch.setattr(claude_code, "probe_bridge_token", fake_probe)
+    (home / "config.yaml").write_text("socket: /tmp/fictitious/other.sock\n")
+    assert adapter.self_test(home, tools, sandbox) is report
+
+    [((harness, its_home, probes, clock), options)] = runs
+    assert harness is adapter
+    assert (its_home, probes) == (home, plan(tools, sandbox))
+    assert set(options) == {"tools", "sandbox", "call", "wait", "bridge"}
+    assert (options["tools"], options["sandbox"]) == (tools, sandbox)
+    assert options["bridge"]() is results
+    assert clocks == [clock]
+    options["wait"](3)
+    assert clock.now() == 1003
+    assert options["call"]("daemon.ping", {}) == {"ok": True}
+    [(method, params, given)] = calls
+    assert (method, params, given["timeout"]) == ("daemon.ping", {}, 5)
+    assert given["config"].socket_path() == Path("/tmp/fictitious/other.sock")
+
+
+def test_the_adapter_starts_no_run_with_a_broken_config(adapter, home):
+    (home / "config.yaml").write_text("a: [\n")
+    with pytest.raises(ConfigError, match="fix config.yaml"):
+        adapter.self_test(home, PARSED_ONLY, False)
+    assert list((home / "selftest").iterdir()) == []
