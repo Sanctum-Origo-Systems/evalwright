@@ -713,6 +713,26 @@ def test_a_task_that_is_purged_between_the_two_checks_is_a_purged_one(
     assert len(_events(daemon, "gate_tampered")) == (0 if status == "decided" else 1)
 
 
+def test_the_check_that_leads_to_a_write_holds_the_write_lock(daemon, keys, monkeypatch):
+    gate = _decided(daemon, keys)
+    (_artifacts(daemon, gate[1]) / "review.md").write_bytes(CHANGED)
+    locked = []
+
+    def probe(*args):
+        with _connect(daemon) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("ROLLBACK")
+                locked.append(False)
+            except sqlite3.OperationalError:
+                locked.append(True)
+        return hash_artifacts(*args)
+
+    monkeypatch.setattr(gates, "hash_artifacts", probe)
+    assert _listed(daemon, gate) == "tampered"
+    assert locked == [False, True]
+
+
 # Damaged rows
 
 
