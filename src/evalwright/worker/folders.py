@@ -1,6 +1,7 @@
 """The folders of one attempt: the task folder it runs in, and its evidence folder.
 
-Preflight calls ``empty_work_folder`` before it fetches the source. Before the harness starts,
+Preflight calls ``empty_work_folder`` before it fetches the source. A driver that needs
+repositories for that calls ``remove_source_folders`` before and after. Before the harness starts,
 ``remove_run_files``, ``prepare_harness_folders`` and ``write_run_file`` make the task folder
 ready. ``read_work_file`` reads what preflight fetched, before the harness can change it.
 ``snapshot_scope`` records what is in the task folder.
@@ -19,12 +20,14 @@ follows a symlink.
 import errno
 import hashlib
 import io
+import itertools
 import os
 import shutil
 import stat
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO
 
@@ -48,6 +51,9 @@ RUNNER_FILES = frozenset(
     {"scores.json", "trajectory.jsonl", "run.json", "grades.json", "scope.json"}
 )
 """The evidence files the runner makes itself. Every other one is a class output."""
+
+SOURCE_FOLDER = "source.git"
+"""The folder in the task folder where a source driver keeps its repositories during a fetch."""
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,23 @@ def empty_work_folder(task_dir: Path) -> None:
         if not stat.S_ISDIR(_mode(task, "work")):
             raise NotADirectoryError(errno.ENOTDIR, "not a real folder", "work")
         _empty_folder(task, "work")
+
+
+def remove_source_folders(task_dir: Path) -> None:
+    """Remove every ``source*.git`` of the task folder, a symlink as itself.
+
+    A ``git`` that outlived the daemon may still write in ``source.git``. It works in its own
+    folder, so ``source.git`` is renamed first: the writer never reaches a new one of that name.
+    What it writes meanwhile can make a removal fail, so that is tried twice.
+
+    Raises ``OSError`` if that can't be done, or if the task folder is not a real folder.
+    """
+    with _open_folder(task_dir) as task:
+        _move_source_folder(task)
+        try:
+            _remove_source_entries(task)
+        except OSError:
+            _remove_source_entries(task)
 
 
 def prepare_harness_folders(task_dir: Path) -> None:
@@ -326,11 +349,30 @@ def _empty_folder(parent: int, name: str) -> None:
     os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
     with _open_folder(name, parent) as folder:
         for entry in os.listdir(folder):
-            if stat.S_ISDIR(_mode(folder, entry)):
-                _empty_folder(folder, entry)
-                os.rmdir(entry, dir_fd=folder)
-            else:
-                os.unlink(entry, dir_fd=folder)
+            _remove(folder, entry)
+
+
+def _remove(parent: int, name: str) -> None:
+    """Remove a folder with all that is in it, or anything else as itself."""
+    if stat.S_ISDIR(_mode(parent, name)):
+        _empty_folder(parent, name)
+        os.rmdir(name, dir_fd=parent)
+    else:
+        os.unlink(name, dir_fd=parent)
+
+
+def _move_source_folder(task: int) -> None:
+    """Rename ``source.git``, if there is one, to the first free ``source-<n>.git``."""
+    names = set(os.listdir(task))
+    if SOURCE_FOLDER in names:
+        free = next(name for n in itertools.count(1) if (name := f"source-{n}.git") not in names)
+        os.rename(SOURCE_FOLDER, free, src_dir_fd=task, dst_dir_fd=task)
+
+
+def _remove_source_entries(task: int) -> None:
+    for name in os.listdir(task):
+        if fnmatchcase(name, "source*.git"):
+            _remove(task, name)
 
 
 def _add_entries(folder: int, prefix: str, entries: dict[str, str]) -> None:
