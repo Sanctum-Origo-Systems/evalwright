@@ -396,6 +396,35 @@ def test_a_repeated_path_is_found_across_chunks(read, commands, monkeypatch):
     assert commands.started == []
 
 
+def test_files_that_git_compares_though_both_commits_have_them_count(
+    repo, commands, clock, monkeypatch
+):
+    """In trees that aren't sorted, git takes such files for deleted and added, and loads them."""
+    big, small = b"\n" * 100 + b"1234\n", b"x\n"
+    folder = (FOLDER, repo.tree({"a.b": big}).encode())
+    other = (FOLDER, repo.tree({"c": small}).encode())
+    base = repo.commit({"a": folder, "a.b": big})
+    head = repo.commit({"a.b": big, "b": other, "a": folder})
+    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 4 * len(big) + len(small) - 1)
+    with _refuses(TOO_LARGE_FILES):
+        read_diff(commands, repo.path, base, head, Budget(clock, SECONDS))
+    assert commands.started == []
+
+
+def test_a_single_file_over_its_limit_is_refused_even_if_it_did_not_change(
+    read, commands, monkeypatch
+):
+    monkeypatch.setattr(gitlab_diff, "_MAX_FILE", 5)
+    small: Files = {"a": b"1234\n"}
+    assert read(small, small | {"b": b"x\n"}).changed == ("b",)
+    commands.started.clear()
+    large: Files = {"a": b"12345\n"}
+    for old, new in ((large, large | {"b": b"x\n"}), (large, {}), ({}, large)):
+        with _refuses(TOO_LARGE_FILES):
+            read(old, new)
+    assert commands.started == []
+
+
 def test_a_submodule_counts_as_no_bytes(read, monkeypatch):
     monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 0)
     assert read({}, {"library": (SUBMODULE, b"ab" * 20)}).changed == ("library",)
