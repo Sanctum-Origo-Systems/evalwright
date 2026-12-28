@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from task_daemon import NOW, serve
 
+from evalwright.cli.main import main
 from evalwright.core.types import IdentityKind, TaskLabel
 from evalwright.daemon import rpc
 from evalwright.daemon.identities import revoke_attempt
@@ -161,6 +162,21 @@ def test_a_live_runner_token_finishes_its_attempt(served):
     assert result == {"state": "waiting_gate", "gate_id": gate_id, "terminal_reason": "ok"}
     assert gates == [(gate_id, attempt.task_id, attempt.id, "open")]
     assert "refused" not in [action for _, _, _, action, _ in served.audit()]
+
+
+def test_show_says_that_a_task_hit_the_turn_cap(served, short_tmp, capsys):
+    attempt = served.start()
+    capped = {"schema": 1, "source": "claude_stream", "complete": 1, "caps_hit": "turns"}
+    response = served.finish(attempt, outcome="error", trajectory=capped, gate=None)
+    assert response["result"] == {"state": "failed", "terminal_reason": "error"}
+
+    argv = ["show", str(attempt.task_id), "--home", str(short_tmp)]
+    assert main(argv, clock=served.clock) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert "  state: failed" in lines
+    assert "  fail_reason: turn_cap" in lines
+    assert not [line for line in lines if "fail_code" in line]
 
 
 def test_a_repeated_finish_gets_the_stored_result(served):

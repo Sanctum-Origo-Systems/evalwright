@@ -264,6 +264,11 @@ def _move_task(
         conn.execute(
             "UPDATE tasks SET not_before = ? WHERE id = ?", (decision.not_before, attempt.task_id)
         )
+    if decision.task_state is TaskState.FAILED:
+        conn.execute(
+            "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
+            (decision.fail_code, decision.fail_reason, attempt.task_id),
+        )
     return gate_id
 
 

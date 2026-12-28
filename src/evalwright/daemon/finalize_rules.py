@@ -11,6 +11,7 @@ from evalwright.core.errors import ErrorCode
 from evalwright.core.types import (
     TERMINAL_TO_ATTEMPT_STATE,
     AttemptState,
+    FailReason,
     TaskState,
     TerminalReason,
 )
@@ -41,6 +42,9 @@ class FinishDecision:
     open_gate: bool
     gate_ignored: bool  # for the note in the ``attempt_ended`` audit row
     void_grades: bool  # store every grade as failed: ``evidence failed verification``
+    # The task's, both None unless it moves to ``failed``.
+    fail_code: str | None  # the name of an ``ErrorCode``
+    fail_reason: str | None  # a ``FailReason``, with the name of the check after ``output_check``
 
 
 def decide_finish(
@@ -91,6 +95,7 @@ def decide_finish(
     else:
         new = TaskState.FAILED
 
+    failed = new is TaskState.FAILED
     return FinishDecision(
         terminal_reason=reason,
         attempt_state=TERMINAL_TO_ATTEMPT_STATE[reason],
@@ -102,7 +107,38 @@ def decide_finish(
             not fixture and outcome is not TerminalReason.OK and gate_artifacts is not None
         ),
         void_grades=not evidence_verified,
+        fail_code=code if failed and code in ErrorCode.__members__ else None,
+        fail_reason=_fail_reason(reason, code, caps_hit) if failed else None,
     )
+
+
+def _fail_reason(reason: TerminalReason, code: str | None, caps_hit: str | None) -> str:
+    """The ``fail_reason`` of a task whose last attempt ended like this.
+
+    Missing evidence and a sandbox that was off come before a cap. A cap comes before any other
+    code, since it alone rules out a retry.
+    """
+    if code == ErrorCode.EVIDENCE_MISSING.name:
+        return FailReason.EVIDENCE_MISSING
+    if code == ErrorCode.SANDBOX_OFF.name:
+        return FailReason.SANDBOX_OFF
+    if reason is TerminalReason.CANCELLED:  # only the runner says so: the task isn't cancelled
+        return FailReason.CANCELLED
+    if reason is TerminalReason.TIMEOUT or caps_hit == "wall_clock":
+        return FailReason.WALL_CLOCK_CAP
+    if caps_hit == "turns":
+        return FailReason.TURN_CAP
+    if code is not None and _names_a_check(code):
+        return f"{FailReason.OUTPUT_CHECK}: {code}"
+    return FailReason.HARNESS_EXIT
+
+
+def _names_a_check(code: str) -> bool:
+    """Whether ``code`` is in snake_case, like the name of an output check.
+
+    An ``ErrorCode``'s name isn't. Nor is free text, which has no place in a ``fail_reason``.
+    """
+    return code.isascii() and code.isidentifier() and code.islower()
 
 
 def _retryable(reason: TerminalReason, code: str | None, caps_hit: str | None) -> bool:
