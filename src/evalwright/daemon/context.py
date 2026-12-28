@@ -1,0 +1,102 @@
+"""What the daemon tells a worker about its attempt: the ``AttemptContext`` of a task.
+
+The prompt holds only paths. The author of the merge request wrote its title, description and diff,
+so the harness reads them from the files, as data, and none of that text is put in the prompt.
+"""
+
+from pathlib import Path
+from string import Template
+
+from evalwright.adapters.base import Harness, RunSpec
+from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.classes.loader import class_spec
+from evalwright.config.load import Config
+from evalwright.core.types import Attempt, Task
+from evalwright.security.endpoints import Endpoint, endpoints
+from evalwright.worker.runner import AttemptContext
+
+# The files of artifacts/ that become evidence and that a gate shows, by class.
+_CLASS_OUTPUTS = {"mr_review": ("review.md", "review.json")}
+
+# What a prompt template may name, relative to the task folder.
+_PROMPT_PATHS = {
+    "meta_path": "work/meta.json",
+    "diff_path": "work/diff.patch",
+    "files_path": "work/files",
+    "review_json_path": "artifacts/review.json",
+}
+
+
+def build_context(
+    task: Task,
+    attempt: Attempt,
+    runner_token: str,
+    bridge_token: str,
+    *,
+    config: Config,
+    harness: Harness,
+) -> AttemptContext:
+    """The context of ``attempt``, from its row, its task's class and the config.
+
+    It reads and writes no file of the task. Raises ``ValueError`` for a class without an entry in
+    the output table and for an endpoint that isn't in the config, and ``ValueError`` or
+    ``KeyError`` for a broken prompt template.
+    """
+    class_outputs = _class_outputs(task.class_)
+    endpoint = _endpoint(config, attempt.endpoint)
+    bounds, scheduler = config.data["bounds"], config.data["scheduler"]
+    spec = class_spec(
+        task.class_,
+        turn_cap=bounds["turn_cap"],
+        wall_clock_minutes=bounds["wall_clock_minutes"],
+    )
+    sandbox = needs_sandbox(spec.allowed_tools)
+    task_dir = config.home / "tasks" / str(task.id)
+    return AttemptContext(
+        attempt_id=attempt.id,
+        attempt_uid=attempt.uid,
+        n=attempt.n,
+        home=config.home,
+        db_path=config.db_path(),
+        run_spec=RunSpec(
+            task_dir=task_dir,
+            prompt=_prompt(spec.prompt_template, task_dir),
+            turn_cap=spec.turn_cap,
+            allowed_tools=spec.allowed_tools,
+            endpoint_env=dict(endpoint.env),
+            mcp_config=task_dir / "run/mcp.json",
+            sandbox=sandbox,
+            evidence_dir=Path(attempt.evidence_dir),
+        ),
+        # Not by the source: a fixture:// task that a user added is a real task and gets a gate.
+        fixture=task.eval_run_id is not None,
+        class_outputs=class_outputs,
+        endpoint=attempt.endpoint,
+        auth_path=endpoint.auth,
+        policy_hash=harness.policy_hash(spec.allowed_tools, sandbox),
+        runner_token=runner_token,
+        bridge_token=bridge_token,
+        wall_clock_s=spec.wall_clock_minutes * 60,
+        lease_ttl_s=scheduler["lease_ttl_minutes"] * 60,
+        heartbeat_s=scheduler["lease_heartbeat_minutes"] * 60,
+    )
+
+
+def _class_outputs(class_: str) -> tuple[str, ...]:
+    outputs = _CLASS_OUTPUTS.get(class_)
+    if outputs is None:
+        raise ValueError(f"class {class_!r} has no entry in the output table")
+    return outputs
+
+
+def _endpoint(config: Config, id_: str) -> Endpoint:
+    for endpoint in endpoints(config):
+        if endpoint.id == id_:
+            return endpoint
+    raise ValueError(f"endpoint {id_!r} is not in the config")
+
+
+def _prompt(template: str, task_dir: Path) -> str:
+    # Not safe_substitute(): a broken template must never reach a model.
+    paths = {name: str(task_dir / path) for name, path in _PROMPT_PATHS.items()}
+    return Template(template).substitute(paths)
