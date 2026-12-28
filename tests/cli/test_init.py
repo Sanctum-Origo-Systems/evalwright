@@ -406,14 +406,6 @@ def test_a_key_can_be_made_after_a_failed_run(short_tmp):
     assert _signing(home)["key_id"]
 
 
-def test_macos_has_no_key_store_yet(short_tmp, capsys):
-    home = short_tmp / "h"
-    tty = _user()
-    assert _init(home, tty=tty, platform="darwin") == 1
-    assert "macOS keychain store is not yet available" in _assert_no_key(home, capsys)
-    assert tty.prompts == 0
-
-
 def test_no_secret_reaches_the_output_the_logs_or_the_config(short_tmp, capfd, caplog):
     caplog.set_level(logging.DEBUG)
     home = short_tmp / "h"

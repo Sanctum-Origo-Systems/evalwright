@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
@@ -19,6 +19,7 @@ from evalwright.config.schema import ConfigError
 from evalwright.security import signing
 from evalwright.security.keystore import KeyStore
 from evalwright.security.keystore_linux import KEY_FILE, LinuxFileKeyStore
+from evalwright.security.keystore_macos import SERVICE, MacKeychainKeyStore
 from evalwright.security.tty import Tty
 from evalwright.store import db
 
@@ -38,7 +39,8 @@ def init_home(home: Path, platform: str, tty: Tty) -> Iterator[str]:
 
     The config and the socket path are checked first, so a refusal by either changes nothing on
     disk. The signing key comes last, so if it can't be made the rest is still set up.
-    ``platform`` is a ``sys.platform`` value. A new key's passphrase is read from ``tty``.
+    ``platform`` is a ``sys.platform`` value. A new key needs an interactive ``tty``: on Linux
+    its passphrase is read from there.
     """
     if not os.path.exists(home):
         # With no config yet, the socket is the default one. Checked before load, which gets a
@@ -59,7 +61,8 @@ def init_home(home: Path, platform: str, tty: Tty) -> Iterator[str]:
     path = config.db_path()
     shown = path.relative_to(home) if path.is_relative_to(home) else path
     yield f"{shown}: {_make_database(path)}"
-    yield f"{KEY_FILE}: {_make_key(config, _key_store(home, platform, tty))}"
+    name, store, discard = _key_store(config, platform, tty)
+    yield f"{name}: {_make_key(config, store, discard)}"
 
 
 def _check_socket(config: Config, platform: str) -> None:
@@ -108,17 +111,15 @@ def _make_database(path: Path) -> str:
     return _THERE if is_set_up else _CREATED
 
 
-def _key_store(home: Path, platform: str, tty: Tty) -> KeyStore:
+def _key_store(config: Config, platform: str, tty: Tty) -> tuple[str, KeyStore, Callable[[], None]]:
+    """What the report calls the platform's key, its store, and what removes a key just made."""
     if platform == "darwin":
-        # Never the file store instead: SPEC.md#signed-actions puts this key in the keychain.
-        raise InitError(
-            "no signing key made, the macOS keychain store is not yet available: "
-            "run init again after an upgrade that adds it"
-        )
-    return LinuxFileKeyStore(home, tty)
+        keychain = MacKeychainKeyStore(config.data["signing"]["key_id"], tty)
+        return f"keychain item {SERVICE}", keychain, keychain.delete
+    return KEY_FILE, LinuxFileKeyStore(config.home, tty), (config.home / KEY_FILE).unlink
 
 
-def _make_key(config: Config, store: KeyStore) -> str:
+def _make_key(config: Config, store: KeyStore, discard: Callable[[], None]) -> str:
     """Make the signing key and put its public half in ``config.yaml``: both or neither."""
     if store.exists():
         if config.data["signing"]["public_key"]:
@@ -135,7 +136,7 @@ def _make_key(config: Config, store: KeyStore) -> str:
         raw = base64.b64decode(public_key.removeprefix("ed25519:"), validate=True)
         _replace(path, _with_key(path, signing.key_id(raw), public_key))
     except BaseException:
-        (config.home / KEY_FILE).unlink()  # made just now and never used; it would block a retry
+        discard()  # made just now and never used; a key file would block a retry
         raise
     return f"{_CREATED}, public key written to config.yaml"
 
