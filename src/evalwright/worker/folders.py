@@ -2,7 +2,8 @@
 
 Preflight calls ``empty_work_folder`` before it fetches the source. Before the harness starts,
 ``remove_run_files``, ``prepare_harness_folders`` and ``write_run_file`` make the task folder
-ready. ``snapshot_scope`` records what is in it.
+ready. ``read_work_file`` reads what preflight fetched, before the harness can change it.
+``snapshot_scope`` records what is in the task folder.
 
 After it has exited come the runner's steps 1 and 3 of SPEC.md#finalize. ``stage_evidence`` and
 ``seal_evidence`` are separate calls, so the graders (step 2) can run between them.
@@ -119,6 +120,22 @@ def prepare_harness_folders(task_dir: Path) -> None:
         _empty_folder(task, "artifacts")
         with _open_folder("work", task) as work:
             _make_folder(work, "tmp")
+
+
+def read_work_file(task_dir: Path, name: str) -> bytes:
+    """Read one file directly in ``work/``. It has no size limit: a driver wrote it.
+
+    Raises ``ValueError`` if the name isn't a plain file name. Raises ``OSError`` if the file is
+    missing or isn't a regular file that can be read, or if the task folder or ``work/`` is not a
+    real folder.
+    """
+    _check_names([name])
+    with (
+        _open_folder(task_dir) as task,
+        _open_folder("work", task) as work,
+        _open_regular_file(work, name) as file,
+    ):
+        return file.read()
 
 
 def snapshot_scope(task_dir: Path) -> dict[str, str]:
@@ -344,13 +361,20 @@ def _file_entry(folder: int, name: str) -> str:
 
 
 def _hash_regular_file(folder: int, name: str) -> str:
+    with _open_regular_file(folder, name) as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+@contextmanager
+def _open_regular_file(folder: int, name: str) -> Iterator[BinaryIO]:
+    """Open a file for reading. Raises ``OSError`` if it isn't a regular file."""
     # O_NONBLOCK: opening a fifo that has no writer would wait for one.
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "not a regular file", name)
         with open(fd, "rb", closefd=False) as file:
-            return hashlib.file_digest(file, "sha256").hexdigest()
+            yield file
     finally:
         os.close(fd)
 
