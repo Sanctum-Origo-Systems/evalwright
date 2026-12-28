@@ -15,7 +15,7 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.ids import new_ulid
 from evalwright.core.types import Attempt, AttemptState, Check, Lease, TaskLabel, TaskState
 from evalwright.daemon.leases import FakeSpawner, Leases
-from evalwright.daemon.preflight import Preflight
+from evalwright.daemon.preflight import Preflight, SelfTestCheck
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
@@ -474,6 +474,29 @@ def test_the_harness_version_is_read_once_for_each_dispatch(daemon):
     daemon.tick()
     assert daemon.version_calls == 2
     assert [attempt.harness_version for attempt in daemon.attempts()] == ["1.2.1", "1.2.2"]
+
+
+def test_a_version_that_changed_since_its_check_fails_the_task_for_good(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    versions = iter(["1.2.3", "1.2.4", "1.2.4", "1.2.4"])
+    daemon.version = lambda: next(versions)
+    daemon.check = lambda task, path: SelfTestCheck(True, "fake", "", daemon.version())
+
+    daemon.tick()
+
+    task = daemon.store.get_task(first)
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "SELFTEST_REQUIRED", "fake")
+    assert daemon.audit(first) == [
+        ("preflight_started", {}),
+        ("preflight_failed", {"check": "fake", "code": "SELFTEST_REQUIRED"}),
+    ]
+    daemon.assert_nothing_started()
+    assert daemon.spawner.spawns == []
+
+    daemon.clock.advance(3600)
+    daemon.tick()  # the version is the same at both readings
+    assert daemon.states(first, second) == ["failed", "running"]
+    assert [attempt.harness_version for attempt in daemon.attempts()] == ["1.2.4"]
 
 
 @pytest.mark.parametrize(

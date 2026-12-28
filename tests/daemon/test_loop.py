@@ -398,6 +398,23 @@ def test_a_source_with_a_git_folder_is_refused_after_the_fetch(make_home):
     assert (task.state, task.fail_reason) == ("failed", "no_git_in_work")
 
 
+def test_a_harness_updated_during_the_fetch_is_refused(make_home):
+    home = make_home()
+
+    def update():
+        home.harness.installed = "1.2.4"
+
+    home.driver = RecordingDriver(update)
+    task_id = home.add_task()
+    home.run()
+    task = home.store.get_task(task_id)
+    assert (task.state, task.fail_code) == ("failed", "SELFTEST_REQUIRED")
+    assert task.fail_reason == "selftest_present"
+    assert home.driver.fetched == [FIXTURE_URL]
+    assert home.rows("SELECT * FROM attempts") == home.rows("SELECT * FROM leases") == []
+    assert home.spawner.spawns == []
+
+
 def test_each_attempt_records_the_version_at_its_dispatch(make_home):
     home = make_home("scheduler: { workers: 2 }")
     source = FakeSource("t", "b", "main", "x", (), "", {}, "public")

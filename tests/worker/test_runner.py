@@ -193,6 +193,7 @@ class Attempt:
             endpoint="claude-max",
             auth_path="subscription_login",
             policy_hash="b" * 64,
+            harness_version="1.2.3",
             runner_token=RUNNER_TOKEN,
             bridge_token=BRIDGE_TOKEN,
             wall_clock_s=900,
@@ -320,9 +321,33 @@ def test_each_attempt_has_its_own_idempotency_key(attempt):
 
 
 def test_the_harness_version_is_the_one_the_harness_reports_itself(attempt, monkeypatch):
+    attempt.change(harness_version="9.9.9")
     monkeypatch.setattr(attempt.harness, "version", lambda: "9.9.9")
     assert attempt.run()["usage"]["harness_version"] == "9.9.9"
     assert read_json(attempt.evidence_dir / "run.json")["harness_version"] == "9.9.9"
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+def test_a_harness_of_another_version_is_not_started(attempt, monkeypatch, fixture):
+    attempt.change(fixture=fixture)
+    attempt.leave_files()
+    before = tree(attempt.task_dir)
+    monkeypatch.setattr(attempt.harness, "version", lambda: "1.2.4")
+    finish = attempt.run()
+    assert attempt.harness.runs == []
+    assert tree(attempt.task_dir) == before
+    assert (finish["outcome"], finish["error_code"]) == ("error", "SELFTEST_REQUIRED")
+    assert "gate" not in finish
+    assert finish["usage"]["harness_version"] == "1.2.4"  # what a new self-test must cover
+    assert listed(finish) == ["run.json", "scores.json", "trajectory.jsonl"]
+
+
+def test_a_cancelled_task_stays_cancelled_whatever_the_harness_version(attempt, monkeypatch):
+    monkeypatch.setattr(attempt.harness, "version", lambda: "1.2.4")
+    attempt.client.replies["worker.heartbeat"] = [CANCELLED]
+    finish = attempt.run()
+    assert attempt.harness.runs == []
+    assert (finish["outcome"], finish["error_code"]) == ("cancelled", None)
 
 
 def test_the_mcp_config_starts_the_bridge_and_is_there_before_the_harness(attempt):

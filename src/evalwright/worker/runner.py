@@ -101,6 +101,7 @@ class AttemptContext:
     endpoint: str  # its ID in the config
     auth_path: str  # the endpoint's ``auth``
     policy_hash: str
+    harness_version: str  # the one in the attempt's row; no other version is started
     runner_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
     wall_clock_s: int  # the cap on the run's time, counted from the start of the harness
@@ -122,8 +123,9 @@ def run_attempt(
     heartbeat. If it accepts none, its error is raised.
 
     If the task has been cancelled by then, the harness isn't started and the outcome is
-    ``cancelled``. If the task folder can't be made ready, the harness isn't started either and
-    the outcome is ``error``. Otherwise ``_classify`` judges how the run ended. A run is stopped
+    ``cancelled``. If the harness's version isn't the context's, or the task folder can't be made
+    ready, the harness isn't started either and the outcome is ``error``, for the version with
+    ``SELFTEST_REQUIRED``. Otherwise ``_classify`` judges how the run ended. A run is stopped
     first if the task is cancelled, if ``run_spec`` asks for the sandbox and it isn't confirmed,
     or if the run isn't over at the wall-clock cap. An ``ok`` run becomes an ``error`` if its
     class outputs can't be staged safely.
@@ -161,6 +163,10 @@ def run_attempt(
 
     if cancelled:
         finish_unstarted(TerminalReason.CANCELLED, None)
+        return
+    # An update between this reading and the start below still goes unnoticed. That time is short.
+    if version != ctx.harness_version:
+        finish_unstarted(TerminalReason.ERROR, ErrorCode.SELFTEST_REQUIRED.name)
         return
     try:
         before = _prepare(ctx)

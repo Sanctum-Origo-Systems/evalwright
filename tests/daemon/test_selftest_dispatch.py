@@ -17,10 +17,10 @@ from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.classes import loader
 from evalwright.classes.loader import ClassSpec, class_spec
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import Check, TaskLabel, TaskState
+from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon import selftests
 from evalwright.daemon.leases import FakeSpawner
-from evalwright.daemon.preflight import Preflight, selftest_present
+from evalwright.daemon.preflight import Preflight, SelfTestCheck, selftest_present
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
 from evalwright.worker.runner import AttemptContext, run_attempt
@@ -46,6 +46,10 @@ class Harness(FakeHarness):
             FakeScript(clock, 60, 0, (SANDBOX_IS_OFF,), {}, usage, trajectory, PASSING)
         )
         self.hashed = []  # the arguments of each policy_hash call
+        self.installed = VERSION
+
+    def version(self):
+        return self.installed
 
     def policy_hash(self, tools, sandbox):
         self.hashed.append((tools, sandbox))
@@ -75,7 +79,7 @@ class World:
             self.spawner,
             endpoint=endpoint["id"],
             harness=self.harness.name,
-            harness_version=lambda: VERSION,
+            harness_version=self.harness.version,
             rng=lambda size: hashlib.shake_256(str(next(calls)).encode()).digest(size),
         )
 
@@ -131,6 +135,7 @@ class World:
             endpoint=attempt.endpoint,
             auth_path="subscription_login",
             policy_hash=self.harness.policy_hash(spec.allowed_tools, sandbox),
+            harness_version=attempt.harness_version,
             runner_token=runner_token,
             bridge_token=bridge_token,
             wall_clock_s=900,
@@ -194,7 +199,8 @@ def test_the_error_says_what_to_do_and_a_pass_is_a_passed_check(world):
     assert caught.value.data == {"check": "selftest_present", "hint": hint}
 
     world.passes(world.key(PARSED_ONLY, sandbox=False))
-    assert world.check(task, world.home) == Check(True, "selftest_present", "")
+    passed = SelfTestCheck(True, "selftest_present", "", VERSION)
+    assert world.check(task, world.home) == passed
 
 
 def test_a_newer_sandbox_off_takes_a_pass_away(world):
@@ -228,6 +234,52 @@ def test_a_pass_for_another_key_does_not_count(world):
     ):
         world.passes(key._replace(**other))
     assert_refused(world)
+
+
+@pytest.mark.parametrize(
+    ("installed", "configured", "needed"),
+    [
+        ("1.2.4", {}, {"harness_version": "1.2.4"}),
+        (VERSION, {"id": "other"}, {"endpoint": "other"}),
+        (VERSION, {"auth": "cloud_profile"}, {"auth_path": "cloud_profile"}),
+    ],
+    ids=["version", "endpoint", "auth"],
+)
+def test_the_key_is_that_of_the_harness_and_the_config(short_tmp, installed, configured, needed):
+    endpoint = {
+        "id": "claude-max",
+        "harness": "claude_code",
+        "auth": "subscription_login",
+        "labels": ["public"],
+    }
+    config = {"endpoints": [endpoint | configured]}
+    (short_tmp / "config.yaml").write_text(json.dumps(config))  # JSON is YAML too
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        world.harness.installed = installed
+        key = world.key(PARSED_ONLY, sandbox=False)
+        world.passes(key)
+        assert_refused(world)
+        world.passes(key._replace(**needed))
+        assert world.dispatch(PARSED_ONLY).state is TaskState.RUNNING
+
+
+def test_a_harness_updated_after_the_dispatch_is_not_started(world):
+    world.passes(world.key(PARSED_ONLY, sandbox=False))
+    task = world.dispatch(PARSED_ONLY)
+    assert task.state is TaskState.RUNNING
+    world.harness.installed = "1.2.4"
+    attempt_id = world.run()
+
+    world.outlast_the_backoff()  # it isn't retried
+    assert world.harness.runs == []
+    assert len(world.spawner.spawns) == 1
+    attempts = world.rows("SELECT id, state, terminal_reason, error_code FROM attempts")
+    assert attempts == [(attempt_id, "error", "error", "SELFTEST_REQUIRED")]
+    task = world.store.get_task(task.id)
+    assert task.state is TaskState.FAILED
+    assert (task.fail_code, task.fail_reason) == ("SELFTEST_REQUIRED", "preflight_failed")
+    assert world.rows("SELECT * FROM gates") == []
 
 
 def test_a_parsed_only_class_is_looked_up_without_the_sandbox(world):

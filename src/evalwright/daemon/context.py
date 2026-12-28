@@ -74,6 +74,7 @@ def build_context(
         endpoint=attempt.endpoint,
         auth_path=endpoint.auth,
         policy_hash=harness.policy_hash(spec.allowed_tools, sandbox),
+        harness_version=attempt.harness_version,
         runner_token=runner_token,
         bridge_token=bridge_token,
         wall_clock_s=spec.wall_clock_minutes * 60,

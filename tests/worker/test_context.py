@@ -38,6 +38,7 @@ CTX = AttemptContext(
     endpoint="claude-max",
     auth_path="subscription_login",
     policy_hash="b" * 64,
+    harness_version="1.2.3",
     runner_token=TOKEN,
     bridge_token="fictitious-bridge-token",
     wall_clock_s=900,

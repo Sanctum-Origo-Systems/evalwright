@@ -59,6 +59,7 @@ ATTEMPT = Attempt(
         "task_id": 7,
         "n": 2,
         "endpoint": "cloud",
+        "harness_version": "1.2.4",  # the harness here can't be asked for its own
         "state": AttemptState.RUNNING,
         # Not under the home, to show that it's the row's and isn't put together again.
         "evidence_dir": "/example/evidence/uid-1",
@@ -131,6 +132,7 @@ def test_every_field_of_a_review(home, monkeypatch):
         endpoint="cloud",
         auth_path="cloud_profile",
         policy_hash=HARNESS.policy_hash(FILE_TOOLS, False),
+        harness_version="1.2.4",
         runner_token=RUNNER_TOKEN,
         bridge_token=BRIDGE_TOKEN,
         wall_clock_s=45 * 60,
