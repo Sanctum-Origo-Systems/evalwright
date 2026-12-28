@@ -4,6 +4,7 @@ A check takes a ``DoctorContext`` and returns a ``CheckResult``. It never raises
 """
 
 import functools
+import os
 import shlex
 import stat
 import sys
@@ -19,7 +20,7 @@ from evalwright.config.load import Config, load, socket_path_ok
 from evalwright.config.schema import ConfigError
 from evalwright.core.clock import Clock
 from evalwright.daemon.listener import SOCKET_MODE
-from evalwright.security.keystore import KeyStore
+from evalwright.security.keystore import KeyStore, KeyStoreError
 from evalwright.security.keystore_macos import Runner
 from evalwright.security.secrets import find_secrets
 
@@ -130,13 +131,20 @@ def home_mode(ctx: DoctorContext) -> _Outcome:
 def _mode_problem(path: Path, expected: int) -> str | None:
     """What to do if the mode of ``path`` isn't ``expected``. Raises if nothing is there."""
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
+        found = path.stat().st_mode
     except FileNotFoundError:
         raise
     except OSError as error:
         return f"can't check the mode of {path}: {error.strerror}: check the folders above it"
+    mode = stat.S_IMODE(found)
     if mode == expected:
         return None
+    if expected == SOCKET_MODE and not stat.S_ISSOCK(found):
+        # As the daemon says it. A chmod would lock the user out of a folder, and help nothing.
+        return (
+            f"{path} exists and is not a socket: "
+            "move it away, or set socket: in config.yaml to another path"
+        )
     # Five digits: with fewer, GNU chmod keeps the setgid bit that a folder may have inherited.
     fix = f"chmod {expected:05o} {shlex.quote(str(path))}"
     return f"{path} has mode {mode:04o}, not {expected:04o}: run {fix}"
@@ -145,6 +153,10 @@ def _mode_problem(path: Path, expected: int) -> str | None:
 @_check
 def socket_path(ctx: DoctorContext) -> _Outcome:
     if ctx.config is None:
+        # The system can't look inside a home that is far too long, so its config doesn't load.
+        check = socket_path_ok(ctx.home / "evalwright.sock", ctx.platform)
+        if not check.ok and not os.path.exists(ctx.home):
+            return Status.FAIL, check.hint
         return Status.FAIL, f"can't tell where the socket is: {_NO_CONFIG}"
     check = socket_path_ok(ctx.config.socket_path(), ctx.platform)
     return _PASS if check.ok else (Status.FAIL, check.hint)
@@ -167,8 +179,11 @@ def signing_key(ctx: DoctorContext) -> _Outcome:
     """Only asks whether there is a key: reading it would ask the user to unlock it."""
     if ctx.key_store is None:
         return Status.FAIL, f"can't look for the signing key: {_NO_CONFIG}"
-    if ctx.key_store.exists():
-        return _PASS
+    try:
+        if ctx.key_store.exists():
+            return _PASS
+    except KeyStoreError:  # only macOS raises it here, for a keychain that gives no answer
+        return Status.FAIL, "can't look in the keychain: unlock the login keychain, then try again"
     return Status.FAIL, "there is no signing key: run evalwright init to make one"
 
 

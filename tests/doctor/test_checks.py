@@ -11,6 +11,7 @@ from evalwright.config.load import Config, load
 from evalwright.core.clock import FakeClock
 from evalwright.doctor import checks
 from evalwright.doctor.checks import CHECKS, CheckResult, DoctorContext, Status
+from evalwright.security.keystore import KeyStoreError
 
 SECRET = "fictitious secret text"
 LIMITS = [("darwin", 103), ("linux", 107)]
@@ -170,6 +171,23 @@ def test_a_socket_with_another_mode_fails(short_tmp, name, mode):
     assert hint == f"{path} has mode {mode:04o}, not 0600: run chmod 00600 {path}"
 
 
+def test_a_folder_in_the_place_of_the_socket_gets_no_chmod(short_tmp):
+    home, folder = short_tmp / "home", short_tmp / "folder"
+    home.mkdir(mode=0o700)
+    folder.mkdir(mode=0o700)
+    (home / "config.yaml").write_text(f"socket: {folder}")
+    hint = _not_passed(checks.home_mode(_ctx(home)), "home_mode")
+    assert f"{folder} exists and is not a socket" in hint
+    assert "chmod" not in hint
+
+
+def test_a_home_that_is_a_link_to_a_private_folder_passes(short_tmp):
+    (short_tmp / "real").mkdir(mode=0o700)
+    home = short_tmp / "home"
+    home.symlink_to(short_tmp / "real")
+    assert checks.home_mode(_ctx(home)).status == Status.PASS
+
+
 def test_a_missing_home_fails_and_names_init(tmp_path):
     hint = _not_passed(checks.home_mode(_ctx(tmp_path / "none")), "home_mode")
     assert str(tmp_path / "none") in hint
@@ -230,6 +248,16 @@ def test_a_socket_path_from_the_config_is_measured_in_bytes(tmp_path, platform, 
         _assert_too_long(_with_socket(tmp_path, platform, path), path, limit)
 
 
+@pytest.mark.parametrize(("platform", "limit"), LIMITS)
+def test_a_home_too_long_to_look_inside_still_gets_its_length(platform, limit):
+    home = Path("/" + "h" * 300)  # longer than a file name may be, so its config can't load
+    hint = _not_passed(
+        checks.socket_path(_ctx(home, config=None, platform=platform)), "socket_path"
+    )
+    for part in (f"{home}/evalwright.sock is 317 bytes", f"limit of {limit}", "socket:"):
+        assert part in hint
+
+
 def test_a_short_socket_path_in_the_config_makes_up_for_a_long_home():
     home = _home_with_socket_bytes(200)
     ctx = _ctx(home, config=Config(home, {"socket": "/tmp/example.sock"}))
@@ -261,6 +289,20 @@ def test_config_fails_for_an_invalid_file(tmp_path, name, text, problem):
     assert problem in _not_passed(checks.config(_ctx(tmp_path, config=None)), "config")
 
 
+def test_config_looks_at_the_files_not_at_the_loaded_config(tmp_path):
+    ctx = _ctx(tmp_path)
+    (tmp_path / "config.yaml").write_text("wokers: 2")
+    assert str(tmp_path) in _not_passed(checks.config(ctx), "config")
+
+
+def test_config_fails_without_the_message_of_an_unexpected_error(tmp_path, monkeypatch):
+    def broken(home: Path) -> Config:
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(checks, "load", broken)
+    assert SECRET not in _not_passed(checks.config(_ctx(tmp_path, config=None)), "config")
+
+
 def test_config_does_not_show_a_token_in_the_place_of_a_key(tmp_path):
     token = dict(FAKE_TOKENS)["github"]
     (tmp_path / "config.yaml").write_text(f"{token}: 1")
@@ -278,6 +320,13 @@ def test_signing_key_only_asks_whether_there_is_one(tmp_path):
 def test_signing_key_fails_without_the_message_of_an_error(tmp_path, error):
     ctx = _ctx(tmp_path, key_store=ExistsOnlyKeyStore(error))
     assert SECRET not in _not_passed(checks.signing_key(ctx), "signing_key")
+
+
+def test_signing_key_says_what_to_do_about_a_locked_keychain(tmp_path):
+    ctx = _ctx(tmp_path, key_store=ExistsOnlyKeyStore(KeyStoreError(SECRET)))
+    hint = _not_passed(checks.signing_key(ctx), "signing_key")
+    assert "unlock the login keychain" in hint
+    assert SECRET not in hint
 
 
 def test_signing_key_fails_without_a_key_store(tmp_path):
