@@ -1,8 +1,9 @@
 """Reading tasks: what ``task.list`` and ``task.show`` return.
 
-SPEC.md#task-lifecycle. Both return metadata only and write nothing. No file is opened: the paths
-and sizes of a task's files are those in the store. The paths of its spec and of its evidence
-folders are left out, and so is every hash.
+SPEC.md#task-lifecycle. Both return metadata only. Nothing here writes, and no file is opened: the
+paths and sizes of a task's files are those in the store. The paths of its spec and of its evidence
+folders are left out, and so is every hash. The server verifies the task's stored gate decisions
+with ``gates.verify_decided`` before it calls ``show_task``.
 """
 
 import re
@@ -13,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from evalwright.adapters.redact import redact_args
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskState
+from evalwright.daemon.gates import gate_status
 from evalwright.daemon.identities import find_tokens
 from evalwright.daemon.rpc import InvalidParamsError
 
@@ -89,22 +91,31 @@ def list_tasks(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[s
     return {"tasks": [_task((*_LIST_COLUMNS, "attempts"), row) for row in rows]}
 
 
-def show_task(
-    conn: sqlite3.Connection, params: Mapping[str, object], statuses: Mapping[int, str]
-) -> dict[str, object]:
-    """One task with its attempts, latest status line, gate status and files.
+def shown_task_id(params: Mapping[str, object]) -> int:
+    """The ``task_id`` that the params of ``task.show`` name. There may be no such task.
 
-    ``statuses`` holds the latest status of each attempt by ID, as the harness sent it. The gate
-    status is that of the newest gate, as stored: no signature is checked here. A value the task
-    doesn't have is None.
-
-    Raises ``InvalidParamsError`` for params it can't use and ``NOT_FOUND`` for an unknown task.
+    Raises ``InvalidParamsError`` for params it can't use.
     """
     if params.keys() - _SHOW_PARAMS:
         raise InvalidParamsError("a param is not one of task_id and auth")
     task_id = params.get("task_id")
     if type(task_id) is not int:  # True is an instance of int too
         raise InvalidParamsError("task_id is not a whole number")
+    return task_id
+
+
+def show_task(
+    conn: sqlite3.Connection, params: Mapping[str, object], statuses: Mapping[int, str]
+) -> dict[str, object]:
+    """One task with its attempts, latest status line, gate status and files.
+
+    ``statuses`` holds the latest status of each attempt by ID, as the harness sent it. The gate
+    status is the one from ``gates.gate_status``: no signature is checked here. A value the task
+    doesn't have is None.
+
+    Raises ``InvalidParamsError`` for params it can't use and ``NOT_FOUND`` for an unknown task.
+    """
+    task_id = shown_task_id(params)
     conn.execute("BEGIN")  # so that every query sees the same moment, without the write lock
     try:
         return _show(conn, task_id, statuses)
@@ -137,16 +148,13 @@ def _show(conn: sqlite3.Connection, task_id: int, statuses: Mapping[int, str]) -
             (task_id,),
         )
     ]
-    gate = conn.execute(
-        "SELECT status FROM gates WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)
-    ).fetchone()
     artifacts = conn.execute(
         "SELECT path, bytes FROM artifacts WHERE task_id = ? ORDER BY path", (task_id,)
     )
     return _task(_SHOW_COLUMNS, row) | {
         "attempts": attempts,
         "status_line": _status_line(conn, task_id, attempts, statuses),
-        "gate_status": gate[0] if gate else None,
+        "gate_status": gate_status(conn, task_id),
         "files": _files(artifacts),
     }
 

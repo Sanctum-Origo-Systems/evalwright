@@ -1,6 +1,8 @@
 """The owner's signed decisions on gates (SPEC.md#signed-actions).
 
-``decide`` applies a new one and ``verify_stored`` checks a stored one again.
+``decide`` applies a new one and ``verify_stored`` checks a stored one again. ``decide_gate`` and
+``list_gates`` are what ``gate.decide`` and ``gate.list`` do. ``task.show`` uses
+``verify_decided`` and ``gate_status`` too.
 """
 
 import base64
@@ -9,11 +11,13 @@ import json
 import re
 import sqlite3
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import TaskState
+from evalwright.core.types import GateStatus, TaskState
+from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.security import signing
 from evalwright.store.repo import SqliteStore, append_audit, apply_transition, transaction
 from evalwright.worker.folders import RUNNER_FILES, hash_artifacts
@@ -28,6 +32,8 @@ _DECISIONS = ("accepted", "edited", "rejected")
 _DECIDABLE = ("open", "tampered")
 _UNDECIDED = ("open", "closed")
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
+_DECIDE_PARAMS = frozenset({"payload", "sig", "auth"})
+_LIST_PARAMS = frozenset({"auth"})
 
 # What opening or reading a file fails with while the process or the system is out of file handles
 # or memory. It says nothing about the file.
@@ -186,6 +192,128 @@ def verify_stored(
         else:
             append_audit(store.conn, **event)
         return False
+
+
+def decide_gate(
+    store: SqliteStore, clock: Clock, public_key: str, params: Mapping[str, object], *, home: Path
+) -> dict[str, object]:
+    """Apply the decision in ``params``. Returns its ``gate_id``, ``task_id`` and new ``state``.
+
+    ``payload`` is the signed text and ``sig`` its signature in base64. Raises as ``decide`` does,
+    which also refuses a ``sig`` that isn't base64, as ``BAD_SIGNATURE``. Raises
+    ``InvalidParamsError``, writing nothing, for params it can't use.
+    """
+    if params.keys() - _DECIDE_PARAMS:
+        # The message doesn't name the key, which may be any text.
+        raise InvalidParamsError("a param is not one of payload, sig and auth")
+    text, encoded = params.get("payload"), params.get("sig")
+    if not isinstance(text, str) or not isinstance(encoded, str):
+        raise InvalidParamsError("payload or sig is not a string")
+    # A JSON string may hold a lone surrogate. Its bytes aren't UTF-8, so decide() refuses them.
+    payload = text.encode("utf-8", "surrogatepass")
+    try:
+        signature = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        signature = b""  # no key makes this one, so decide() refuses it and audits that
+    decide(store, clock, public_key, payload, signature, home=home)
+    fields = json.loads(payload)
+    return {
+        "gate_id": fields["gate_id"],
+        "task_id": fields["task_id"],
+        "state": TaskState.DONE,
+    }
+
+
+def list_gates(
+    store: SqliteStore, clock: Clock, public_key: str, params: Mapping[str, object], *, home: Path
+) -> dict[str, object]:
+    """``{"gates": [...]}``: every ``open`` or ``tampered`` gate, in the order of their tasks.
+
+    Every stored decision is verified first, so one that fails now is in the list. A task that
+    ``_done_without_decision`` finds is one ``tampered`` entry without artifacts, whatever its gate
+    rows say. ``artifacts`` has the hashes in the evidence, never content.
+
+    Raises ``InvalidParamsError`` for params it can't use, and ``OSError`` as ``verify_stored``
+    does.
+    """
+    if params.keys() - _LIST_PARAMS:
+        raise InvalidParamsError("a param is not auth")
+    verify_decided(store, clock, public_key, home=home)
+    conn = store.conn
+    conn.execute("BEGIN")  # so that every query sees the same moment, without the write lock
+    try:
+        undecided = _done_without_decision(conn)
+        entries = [
+            {"gate_id": gate_id, "task_id": task_id, "status": GateStatus.TAMPERED, "artifacts": {}}
+            for task_id, gate_id in undecided.items()
+        ]
+        waiting = conn.execute(
+            "SELECT id, task_id, status, attempt_id FROM gates WHERE status IN (?, ?) ORDER BY id",
+            _DECIDABLE,
+        )
+        entries += [
+            {
+                "gate_id": gate_id,
+                "task_id": task_id,
+                "status": status,
+                "artifacts": gate_artifacts(conn, attempt_id),
+            }
+            for gate_id, task_id, status, attempt_id in waiting
+            if task_id not in undecided
+        ]
+    finally:
+        conn.execute("ROLLBACK")
+    return {"gates": sorted(entries, key=lambda entry: entry["task_id"])}
+
+
+def verify_decided(
+    store: SqliteStore, clock: Clock, public_key: str, *, home: Path, task_id: int | None = None
+) -> None:
+    """Call ``verify_stored`` for every ``decided`` gate, or only for those of one task.
+
+    Each is a transaction of its own. A task that doesn't exist has none. Raises ``OSError`` as
+    ``verify_stored`` does.
+    """
+    if task_id is not None and not _is_id(task_id):
+        return  # Python can't pass SQLite a larger one
+    decided = store.conn.execute(
+        "SELECT id FROM gates WHERE status = ? AND (? IS NULL OR task_id = ?) ORDER BY id",
+        (GateStatus.DECIDED, task_id, task_id),
+    ).fetchall()
+    for (gate_id,) in decided:
+        # NOT_FOUND or INVALID_STATE: the gate has changed since the query, for example because
+        # another call found it tampered and its task was then cancelled. So it has no decision.
+        with suppress(EvalwrightError):
+            verify_stored(store, clock, public_key, gate_id, home=home)
+
+
+def gate_status(conn: sqlite3.Connection, task_id: int) -> str | None:
+    """The status of the task's newest gate, None without one, or ``tampered`` if any gate is.
+
+    It is ``tampered`` for a task that ``_done_without_decision`` finds too. Nothing is verified
+    here: call ``verify_decided`` first.
+    """
+    rows = conn.execute("SELECT status FROM gates WHERE task_id = ? ORDER BY id DESC", (task_id,))
+    statuses = [status for (status,) in rows]
+    if GateStatus.TAMPERED in statuses or task_id in _done_without_decision(conn):
+        return GateStatus.TAMPERED
+    return statuses[0] if statuses else None
+
+
+def _done_without_decision(conn: sqlite3.Connection) -> dict[int, int | None]:
+    """The real tasks that are ``done`` without a ``decided`` or ``tampered`` gate, by ID.
+
+    Each has the ID of its newest gate, or None if it has no gate. A real task reaches ``done``
+    only through a decided gate (SPEC.md#task-lifecycle), so its rows were changed by hand.
+    """
+    return dict(
+        conn.execute(
+            "SELECT tasks.id, max(gates.id) FROM tasks LEFT JOIN gates ON gates.task_id = tasks.id "
+            "WHERE tasks.state = ? AND tasks.eval_run_id IS NULL AND tasks.id NOT IN "
+            "(SELECT task_id FROM gates WHERE status IN (?, ?)) GROUP BY tasks.id",
+            (TaskState.DONE, GateStatus.DECIDED, GateStatus.TAMPERED),
+        )
+    )
 
 
 def _stored_fields(

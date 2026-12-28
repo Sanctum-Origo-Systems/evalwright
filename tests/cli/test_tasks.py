@@ -633,7 +633,8 @@ def test_cancel_of_a_done_task_is_exit_7(short_tmp, daemon, run):
     assert "task 40: " in err
     assert "done" in err
     assert "evalwright show 40" in err
-    assert json.loads(run(*SHOW, "--json", "--home", short_tmp)[1])["state"] == "done"
+    # Not with show: that would find that the gate has no signed decision, and reopen the task.
+    assert daemon.store.get_task(40).state == "done"
 
 
 @pytest.mark.parametrize(
