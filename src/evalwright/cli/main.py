@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -81,6 +82,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     config = load_config(args.home)
     endpoint = _endpoint_for_tasks(config)
     harness = args.harness or _harness(args.home, endpoint)
+    _check_command_on_path()
     with closing(_open_database(config.db_path())) as conn:
         clock = SystemClock()
 
@@ -139,6 +141,31 @@ def _endpoint_for_tasks(config: Config) -> Mapping[str, object]:
     return endpoint
 
 
+def _check_command_on_path() -> None:
+    """Raise ``DaemonStartError`` unless ``evalwright`` on PATH is a command of this installation.
+
+    A run finds its launcher, its hooks and its MCP bridge through PATH, from another current
+    folder. So the entries of PATH are made absolute first.
+    """
+    hint = "add the folder of the evalwright command to PATH, then start again"
+    if path := os.environ.get("PATH"):
+        # Joined, not normalized: after a link, ".." isn't the folder that the text says.
+        entries = [
+            entry if os.path.isabs(entry) else os.path.join(os.getcwd(), entry)
+            for entry in path.split(os.pathsep)
+        ]
+        os.environ["PATH"] = os.pathsep.join(entries)
+    found = shutil.which("evalwright")
+    if found is None:
+        raise DaemonStartError(f"evalwright isn't on PATH: {hint}")
+    # The interpreter itself isn't resolved: in a venv, it's a link that leads out of it. The
+    # folders are compared, not their names: a bind mount, say, gives one folder two names.
+    if not os.path.samefile(Path(found).resolve().parent, Path(sys.executable).parent):
+        raise DaemonStartError(
+            f"evalwright on PATH is {found}, which isn't this installation: {hint}"
+        )
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     """Self-test the first endpoint, once for each tool list that its classes have."""
     config = load_config(args.home)
@@ -153,6 +180,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if not classes:
         raise ConfigError("config: endpoints[0].classes is empty: name a class to test")
     harness = args.harness or _harness(args.home, endpoint)
+    _check_command_on_path()
 
     all_passed = True
     # Opened first: a self-test costs money, so there must be a place for its result.

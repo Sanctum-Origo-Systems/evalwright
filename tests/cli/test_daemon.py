@@ -5,6 +5,7 @@ import fcntl
 import os
 import select
 import selectors
+import shutil
 import signal
 import socket
 import stat
@@ -37,6 +38,9 @@ MARKER = "marker-88c1"
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
 PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 1}
 FOREGROUND = ["daemon", "--foreground"]
+BIN = Path(sys.executable).parent
+COMMAND = BIN / "evalwright"  # the real command
+PATH_HINT = "add the folder of the evalwright command to PATH, then start again"
 SIGNUMS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # those that stop it
 
 
@@ -56,12 +60,16 @@ def _sighup_not_ignored():
 
 @pytest.fixture
 def spawn():
-    """Start ``evalwright <args>`` as a process. Those still running are killed at the end."""
+    """Start ``evalwright <args>`` as a process. Those still running are killed at the end.
+
+    ``command`` is what to start it with, and ``path`` its PATH if not that of the tests.
+    """
     processes = []
 
-    def run(*args):
+    def run(*args, command=(sys.executable, "-m", "evalwright.cli.main"), path=None):
         process = subprocess.Popen(
-            [sys.executable, "-m", "evalwright.cli.main", *map(str, args)],
+            [*map(str, command), *map(str, args)],
+            env=os.environ if path is None else {**os.environ, "PATH": str(path)},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -79,8 +87,8 @@ def spawn():
 def spawn_ready(spawn):
     """Start a daemon on a home and return it once it says it's ready."""
 
-    def run(home):
-        process = spawn(*FOREGROUND, "--home", home)
+    def run(home, **options):
+        process = spawn(*FOREGROUND, "--home", home, **options)
         readable, _, _ = select.select([process.stdout], [], [], WAIT_SECONDS)
         assert readable, "the daemon printed nothing"
         line = process.stdout.readline()
@@ -352,6 +360,93 @@ def test_the_command_puts_the_handlers_and_the_wakeup_fd_back(run_steps):
             after = signal.set_wakeup_fd(original)
         assert after == sender.fileno()
     assert [signal.getsignal(signum) for signum in SIGNUMS] == handlers
+
+
+# The command on PATH
+
+
+@pytest.fixture
+def folders(short_tmp):
+    """An empty home, and an empty folder to be on PATH."""
+    home, folder = short_tmp / "h", short_tmp / "bin"
+    home.mkdir()
+    folder.mkdir()
+    return home, folder
+
+
+def test_a_path_without_the_command_stops_the_start(folders, spawn):
+    home, folder = folders
+    process = spawn(*FOREGROUND, "--home", home, command=[COMMAND], path=folder)
+    out, err = process.communicate(timeout=WAIT_SECONDS)
+    assert (process.returncode, out) == (1, "")
+    assert err == f"evalwright: evalwright isn't on PATH: {PATH_HINT}\n"
+    assert os.listdir(home) == []  # no database and no socket
+
+
+def test_another_command_first_on_path_stops_the_start_and_is_not_run(folders, spawn):
+    home, folder = folders
+    other = folder / "evalwright"
+    other.write_text(f"#!/bin/sh\necho > '{folder}/was-run'\n")
+    other.chmod(0o755)
+    process = spawn(*FOREGROUND, "--home", home, command=[COMMAND], path=f"{folder}:{BIN}")
+    out, err = process.communicate(timeout=WAIT_SECONDS)
+    assert (process.returncode, out) == (1, "")
+    problem = f"evalwright on PATH is {other}, which isn't this installation"
+    assert err == f"evalwright: {problem}: {PATH_HINT}\n"
+    assert os.listdir(home) == []
+    assert os.listdir(folder) == ["evalwright"]
+
+
+def test_a_link_to_the_command_is_accepted(folders, spawn_ready):
+    home, folder = folders
+    (folder / "evalwright").symlink_to(COMMAND)  # as `uv tool install` does
+    spawn_ready(home, command=[COMMAND], path=f"{folder}:{os.defpath}")
+
+
+@pytest.mark.parametrize("linked", ["interpreter", "path"])
+def test_an_environment_behind_a_link_is_accepted(folders, spawn_ready, linked):
+    home, folder = folders
+    link = folder / "venv"
+    link.symlink_to(BIN.parent)
+    if linked == "interpreter":
+        python, on_path = link / BIN.name / Path(sys.executable).name, BIN
+    else:
+        python, on_path = sys.executable, link / BIN.name
+    command = [python, "-m", "evalwright.cli.main"]
+    spawn_ready(home, command=command, path=f"{on_path}:{os.defpath}")
+
+
+@pytest.mark.parametrize("entry", ["bin", ""])
+def test_a_relative_entry_of_path_leads_the_run_to_the_same_command(folders, monkeypatch, entry):
+    home, folder = folders
+    (folder / "evalwright").symlink_to(COMMAND)
+    monkeypatch.chdir(folder if entry == "" else folder.parent)
+    monkeypatch.setenv("PATH", f"{entry}:{os.defpath}")
+    main_module._check_command_on_path()
+    monkeypatch.chdir(home)
+    assert os.path.samefile(shutil.which("evalwright"), COMMAND)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_dots_after_a_link_in_path_lead_where_the_system_goes(folders, monkeypatch, relative):
+    home, folder = folders
+    (home / "inner").mkdir()
+    (home / "evalwright").symlink_to(COMMAND)
+    (folder / "link").symlink_to(home / "inner")
+    monkeypatch.chdir(folder)
+    entry = "link/.." if relative else f"{folder}/link/.."
+    monkeypatch.setenv("PATH", f"{entry}:{os.defpath}")
+    main_module._check_command_on_path()
+    monkeypatch.chdir(home / "inner")
+    assert os.path.samefile(shutil.which("evalwright"), COMMAND)
+
+
+def test_status_works_without_the_command_on_path(folders, spawn, spawn_ready):
+    home, folder = folders
+    spawn_ready(home)
+    process = spawn("status", "--home", home, command=[COMMAND], path=folder)
+    _, err = process.communicate(timeout=WAIT_SECONDS)
+    assert (process.returncode, err) == (0, "")
 
 
 # The scheduler
