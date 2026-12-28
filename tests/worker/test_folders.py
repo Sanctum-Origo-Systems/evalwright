@@ -8,12 +8,15 @@ from pathlib import Path
 import pytest
 
 from evalwright.worker.folders import (
+    MAX_OUTPUT_BYTES,
     EvidenceEntry,
     StagedEvidence,
+    UnsafeOutputError,
     add_runner_file,
     empty_work_folder,
     hash_artifacts,
     prepare_harness_folders,
+    read_class_output,
     remove_run_files,
     seal_evidence,
     snapshot_scope,
@@ -602,3 +605,180 @@ def test_a_name_that_is_no_plain_file_name_is_refused_before_hashing(task_dir, n
     (task_dir / "artifacts/folder").mkdir()
     with pytest.raises(ValueError, match="plain file name"):
         hash_artifacts(task_dir, ["folder", name])
+
+
+KIB, MIB, TIB = 1 << 10, 1 << 20, 1 << 40
+
+
+@pytest.fixture
+def reads(monkeypatch) -> list[int]:
+    """The number of bytes that each ``os.read`` returned."""
+    sizes = []
+    read = os.read
+
+    def counted(fd: int, length: int) -> bytes:
+        data = read(fd, length)
+        sizes.append(len(data))
+        return data
+
+    monkeypatch.setattr(os, "read", counted)
+    return sizes
+
+
+def grow_during_read(monkeypatch, path: Path, size: int) -> None:
+    """Make the file this long, sparsely, right after the first read from it."""
+    read, inode = os.read, path.stat().st_ino
+
+    def growing(fd: int, length: int) -> bytes:
+        data = read(fd, length)
+        if os.fstat(fd).st_ino == inode:
+            os.truncate(path, size)
+        return data
+
+    monkeypatch.setattr(os, "read", growing)
+
+
+def assert_stopped_at_the_limit(reads: list[int]) -> None:
+    assert max(reads) < MAX_OUTPUT_BYTES
+    assert MAX_OUTPUT_BYTES < sum(reads) <= MAX_OUTPUT_BYTES + max(reads)
+
+
+@pytest.mark.parametrize(
+    ("sizes", "unsafe"),
+    [
+        ([MIB], []),
+        ([MIB + 1], [0]),
+        ([MIB] * 4, []),
+        ([MIB] * 4 + [1], [4]),
+        ([MIB] * 4 + [0], []),
+        ([MIB] * 3 + [600 * KIB, 600 * KIB, 100 * KIB], [4]),
+        ([MIB + 1] + [MIB] * 4, [0]),
+    ],
+)
+def test_outputs_over_a_size_limit_are_unsafe(task_dir, evidence_dir, sizes, unsafe):
+    outputs = {f"{n}.md": bytes([n]) * size for n, size in enumerate(sizes)}
+    for name, data in outputs.items():
+        (task_dir / "artifacts" / name).write_bytes(data)
+    refused = tuple(f"{n}.md" for n in unsafe)
+    assert stage(task_dir, evidence_dir, list(outputs)).unsafe == refused
+    kept = {name: data for name, data in outputs.items() if name not in refused}
+    assert contents(evidence_dir) == RUNNER_FILES | kept
+
+
+def test_a_huge_sparse_output_is_refused_unread(task_dir, evidence_dir, reads):
+    os.truncate(task_dir / "artifacts/review.md", TIB)
+    assert stage(task_dir, evidence_dir, ["review.md"]).unsafe == ("review.md",)
+    assert contents(evidence_dir) == RUNNER_FILES
+    with pytest.raises(UnsafeOutputError):
+        read_class_output(task_dir, "review.md")
+    assert reads == []
+
+
+def test_an_output_that_grows_while_it_is_copied_is_cut_off_and_removed(
+    task_dir, evidence_dir, reads, monkeypatch
+):
+    grow_during_read(monkeypatch, task_dir / "artifacts/review.md", TIB)
+    assert stage(task_dir, evidence_dir, ["review.md"]).unsafe == ("review.md",)
+    assert_stopped_at_the_limit(reads)
+    assert contents(evidence_dir) == RUNNER_FILES
+
+
+def test_an_output_that_grows_over_the_total_is_removed_and_not_counted(
+    task_dir, evidence_dir, monkeypatch
+):
+    sizes = [MIB, MIB, MIB, MIB - 1, 1, 1]  # 1 byte is left for the last two
+    outputs = {f"{n}.md": b"x" * size for n, size in enumerate(sizes)}
+    for name, data in outputs.items():
+        (task_dir / "artifacts" / name).write_bytes(data)
+    grow_during_read(monkeypatch, task_dir / "artifacts/4.md", 2)
+    assert stage(task_dir, evidence_dir, list(outputs)).unsafe == ("4.md",)
+    del outputs["4.md"]
+    assert contents(evidence_dir) == RUNNER_FILES | outputs
+
+
+def test_at_most_eight_outputs_are_staged(task_dir, evidence_dir):
+    names = [f"{n}.md" for n in range(9)]
+    for folder in [task_dir, None]:
+        with pytest.raises(ValueError, match="more than 8"):
+            stage(folder, evidence_dir, names)
+        assert not evidence_dir.exists()
+    assert stage(task_dir, evidence_dir, names[:8]).unsafe == ()
+
+
+def test_a_runner_file_has_no_size_limit(task_dir, evidence_dir):
+    files = {"trajectory.jsonl": b"x" * (5 * MIB)}
+    (task_dir / "artifacts/review.md").write_bytes(b"x" * MIB)
+    assert stage_evidence(task_dir, evidence_dir, files, ["review.md"]).unsafe == ()
+    assert contents(evidence_dir) == files | {"review.md": b"x" * MIB}
+
+
+@pytest.mark.parametrize("data", [b"", CLASS_OUTPUTS["review.json"], b"x" * MIB])
+def test_a_class_output_is_read_whole(task_dir, data):
+    (task_dir / "artifacts/review.md").write_bytes(data)
+    assert read_class_output(task_dir, "review.md") == data
+
+
+def test_reading_an_output_that_does_not_exist_gives_none(task_dir):
+    assert read_class_output(task_dir, "missing.md") is None
+    (task_dir / "artifacts").rename(task_dir / "moved")
+    assert read_class_output(task_dir, "review.md") is None
+
+
+def plant_a_file_over_the_limit(path: Path) -> None:
+    path.write_bytes(b"x" * (MIB + 1))
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        plant_link,
+        plant_dangling_link,
+        os.mkfifo,
+        os.mkdir,
+        plant_socket,
+        plant_locked_file,
+        plant_a_file_over_the_limit,
+    ],
+)
+def test_reading_an_unsafe_output_is_an_error_with_only_its_name(
+    task_dir, outside, no_hang, reads, plant
+):
+    (task_dir / "artifacts/review.md").unlink()
+    plant(task_dir / "artifacts/review.md")
+    with pytest.raises(UnsafeOutputError) as caught:
+        read_class_output(task_dir, "review.md")
+    assert str(caught.value) == "review.md"
+    assert reads == []
+
+
+@pytest.mark.parametrize("leave", [leave_a_link, leave_a_dangling_link, leave_a_file])
+def test_reading_from_an_artifacts_that_is_no_real_folder_is_an_error(
+    task_dir, outside, reads, leave
+):
+    leave(task_dir / "artifacts", outside)
+    with pytest.raises(UnsafeOutputError) as caught:
+        read_class_output(task_dir, "review.md")
+    assert str(caught.value) == "review.md"
+    assert reads == []
+
+
+def test_reading_an_output_that_grows_stops_at_the_limit(task_dir, reads, monkeypatch):
+    grow_during_read(monkeypatch, task_dir / "artifacts/review.md", TIB)
+    with pytest.raises(UnsafeOutputError):
+        read_class_output(task_dir, "review.md")
+    assert_stopped_at_the_limit(reads)
+
+
+def test_reading_raises_other_errors_and_refuses_a_linked_task_folder(task_dir):
+    with pytest.raises(OSError):
+        read_class_output(task_dir, "x" * 300)  # ENAMETOOLONG
+    real = task_dir.rename(task_dir.with_name("moved"))
+    task_dir.symlink_to(real)
+    with pytest.raises(OSError):
+        read_class_output(task_dir, "review.md")
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../spec.md", "/etc/hostname"])
+def test_reading_a_name_that_is_no_plain_file_name_is_refused(task_dir, name):
+    with pytest.raises(ValueError, match="plain file name"):
+        read_class_output(task_dir, name)

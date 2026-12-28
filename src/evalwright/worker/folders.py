@@ -6,6 +6,7 @@ ready. ``snapshot_scope`` records what is in it.
 
 After it has exited come the runner's steps 1 and 3 of SPEC.md#finalize. ``stage_evidence`` and
 ``seal_evidence`` are separate calls, so the graders (step 2) can run between them.
+``read_class_output`` is for a check of an output's content before it is staged.
 
 ``hash_artifacts`` is for the gate that follows: a signed decision covers the class outputs.
 
@@ -16,6 +17,7 @@ follows a symlink.
 
 import errno
 import hashlib
+import io
 import os
 import shutil
 import stat
@@ -32,8 +34,14 @@ _UNSAFE_ERRNOS = frozenset(
         errno.ENXIO,  # a socket on Linux
         errno.EOPNOTSUPP,  # a socket on macOS
         errno.EACCES,  # any type, with its read permission taken away
+        errno.ENOTDIR,  # anything but a real folder, where a folder is asked for
     }
 )
+
+# The limits on class outputs in SPEC.md#finalize.
+MAX_OUTPUTS = 8
+MAX_OUTPUT_BYTES = 1 << 20
+MAX_OUTPUTS_BYTES = 4 << 20
 
 RUNNER_FILES = frozenset(
     {"scores.json", "trajectory.jsonl", "run.json", "grades.json", "scope.json"}
@@ -54,11 +62,16 @@ class EvidenceEntry:
 class StagedEvidence:
     """What ``stage_evidence`` found.
 
-    ``unsafe`` names the class outputs that exist but aren't safe regular files. They were not
-    copied. If there are any, the caller must fail the output check ``artifact_unsafe``.
+    ``unsafe`` names the class outputs that exist but aren't safe regular files within the size
+    limits. No part of them is in the evidence. If there are any, the caller must fail the output
+    check ``artifact_unsafe``.
     """
 
     unsafe: tuple[str, ...]
+
+
+class UnsafeOutputError(Exception):
+    """A class output isn't a safe regular file within the limits. The message is its name."""
 
 
 def remove_run_files(task_dir: Path, names: Iterable[str]) -> None:
@@ -129,8 +142,12 @@ def stage_evidence(
     """Make ``evidence_dir`` with the runner's files and the class outputs in ``artifacts/``.
 
     The runner's files are then copied to ``artifacts/`` for reading, replacing what is there.
-    A class output that doesn't exist is left out. Names are plain file names, each used once,
-    or it's a ``ValueError`` and nothing is made.
+    A class output that doesn't exist is left out. One over ``MAX_OUTPUT_BYTES`` is unsafe, and so
+    is one that would bring those staged before it over ``MAX_OUTPUTS_BYTES``. The runner's files
+    have no limit.
+
+    Names are plain file names, each used once, and at most ``MAX_OUTPUTS`` are class outputs, or
+    it's a ``ValueError`` and nothing is made.
 
     With ``task_dir`` None, for a harness that was never started, the evidence is only the
     runner's files, and no task folder is read or written.
@@ -140,8 +157,11 @@ def stage_evidence(
     (a folder with a runner file's name). The runner's files stay in ``evidence_dir`` then.
     """
     _check_names([*runner_files, *class_outputs])
+    if len(class_outputs) > MAX_OUTPUTS:
+        raise ValueError(f"more than {MAX_OUTPUTS} class outputs: {len(class_outputs)}")
     evidence_dir.mkdir(mode=0o700)
     unsafe = []
+    left = MAX_OUTPUTS_BYTES
     with _open_folder(evidence_dir) as evidence:
         for name, data in runner_files.items():
             _write_new(evidence, name, data)
@@ -149,11 +169,40 @@ def stage_evidence(
             return StagedEvidence(unsafe=())
         with _open_artifacts(task_dir) as artifacts:
             for name in class_outputs:
-                if not _copy_if_safe(artifacts, evidence, name):
+                try:
+                    left -= _copy_output(artifacts, evidence, name, min(left, MAX_OUTPUT_BYTES))
+                except UnsafeOutputError:
                     unsafe.append(name)
             for name, data in runner_files.items():
                 _replace(artifacts, name, data)
     return StagedEvidence(unsafe=tuple(unsafe))
+
+
+def read_class_output(task_dir: Path, name: str) -> bytes | None:
+    """Read one class output from ``artifacts/``, or None if there is no such file.
+
+    Raises ``UnsafeOutputError`` if it isn't a safe regular file of at most ``MAX_OUTPUT_BYTES``,
+    or if ``artifacts/`` is not a real folder. Raises ``ValueError`` if the name isn't a plain file
+    name, and ``OSError`` if the task folder is not a real folder.
+    """
+    _check_names([name])
+    with _open_folder(task_dir) as task:
+        try:
+            with (
+                _open_folder("artifacts", task) as artifacts,
+                _open_output(artifacts, name, MAX_OUTPUT_BYTES) as reader,
+            ):
+                if reader is None:
+                    return None
+                data = io.BytesIO()
+                shutil.copyfileobj(reader, data)
+                return data.getvalue()
+        except FileNotFoundError:  # there is no artifacts/
+            return None
+        except OSError as error:
+            if error.errno in _UNSAFE_ERRNOS:
+                raise UnsafeOutputError(name) from None
+            raise
 
 
 def add_runner_file(task_dir: Path | None, evidence_dir: Path, name: str, data: bytes) -> None:
@@ -306,25 +355,66 @@ def _hash_regular_file(folder: int, name: str) -> str:
         os.close(fd)
 
 
-def _copy_if_safe(source: int, target: int, name: str) -> bool:
-    """Copy a regular file between two open folders. False if it's there but isn't safe."""
+class _OutputReader:
+    """Reads an open class output for ``shutil.copyfileobj``, and counts the bytes.
+
+    Raises ``UnsafeOutputError`` once there are more than the limit: the file can grow after its
+    size was checked.
+    """
+
+    def __init__(self, fd: int, name: str, limit: int) -> None:
+        self._fd = fd
+        self._name = name
+        self._limit = limit
+        self.count = 0
+
+    def read(self, size: int) -> bytes:
+        data = os.read(self._fd, size)
+        self.count += len(data)
+        if self.count > self._limit:
+            raise UnsafeOutputError(self._name)
+        return data
+
+
+@contextmanager
+def _open_output(artifacts: int, name: str, limit: int) -> Iterator[_OutputReader | None]:
+    """Open a class output for reading. Gives None if there is no such file.
+
+    Raises ``UnsafeOutputError`` if it isn't a regular file that can be read, or is over the limit.
+    """
     try:
         # O_NONBLOCK: opening a fifo that has no writer would wait for one.
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=artifacts)
     except FileNotFoundError:
-        return True
+        fd = None
     except OSError as error:
         if error.errno in _UNSAFE_ERRNOS:
-            return False
+            raise UnsafeOutputError(name) from None
         raise
+    if fd is None:
+        yield None
+        return
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
-        with open(fd, "rb", closefd=False) as reader, _create(target, name) as writer:
-            shutil.copyfileobj(reader, writer)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise UnsafeOutputError(name)
+        yield _OutputReader(fd, name, limit)
     finally:
         os.close(fd)
-    return True
+
+
+def _copy_output(artifacts: int, evidence: int, name: str, limit: int) -> int:
+    """Copy a class output, if it exists, and return its size. No part of an unsafe one is kept."""
+    with _open_output(artifacts, name, limit) as reader:
+        if reader is None:
+            return 0
+        with _create(evidence, name) as writer:
+            try:
+                shutil.copyfileobj(reader, writer)
+            except UnsafeOutputError:
+                os.unlink(name, dir_fd=evidence)
+                raise
+        return reader.count
 
 
 def _replace(folder: int, name: str, data: bytes) -> None:
