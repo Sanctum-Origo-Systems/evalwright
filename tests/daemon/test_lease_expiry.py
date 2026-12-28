@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import sqlite3
 from contextlib import closing
@@ -12,7 +13,7 @@ from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon.identities import issue_tokens, resolve
-from evalwright.daemon.leases import FakeSpawner, Leases
+from evalwright.daemon.leases import FakeSpawner, Leases, _read_pgid_file
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
 
@@ -472,15 +473,23 @@ def _deny(path):
     path.chmod(0)
 
 
+def _link(path):
+    target = path.with_name("elsewhere")
+    target.write_text(f"{OTHER_GROUP} {GROUP_STARTED}")
+    path.symlink_to(target)
+
+
 @pytest.mark.parametrize(
     ("spoil", "error"),
     [
         pytest.param(_deny, "PermissionError", id="denied"),
         pytest.param(lambda path: path.mkdir(), "IsADirectoryError", id="folder"),
         pytest.param(lambda path: path.write_bytes(b"\xff 77"), "UnicodeDecodeError", id="bytes"),
+        pytest.param(os.mkfifo, "OSError", id="fifo"),
+        pytest.param(_link, "OSError", id="symlink"),
     ],
 )
-def test_an_unreadable_file_holds_up_only_its_own_lease(daemon, capsys, spoil, error):
+def test_an_unreadable_file_holds_up_only_its_own_lease(daemon, capsys, no_hang, spoil, error):
     line = f"evalwright: lease of attempt 42 failed: {error}\n"
     first = daemon.task_id
     daemon.start_task(42, 1002, OTHER_GROUP)
@@ -507,7 +516,7 @@ def test_an_unreadable_file_holds_up_only_its_own_lease(daemon, capsys, spoil, e
     daemon.spawner.processes.clear()
     daemon.spawner.groups_gone |= {GROUP: True, 700: True}
     assert daemon.expire(10) == []
-    assert capsys.readouterr().err == line
+    assert capsys.readouterr().err == ""
     assert daemon.leased() == [42]
     assert states() == [TaskState.QUEUED, TaskState.RUNNING, TaskState.QUEUED]
 
@@ -577,6 +586,51 @@ def test_an_attempt_whose_runner_cannot_be_checked_is_ended_later(daemon, monkey
     assert daemon.attempt() == ("lease_lost", "worker_lost", NOW + 30)
 
 
+def test_a_failure_is_logged_again_only_after_a_change(daemon, capsys, no_hang):
+    def lines(after):
+        daemon.expire(after)
+        return capsys.readouterr().err.splitlines()
+
+    def failed(attempt_id, error):
+        return f"evalwright: lease of attempt {attempt_id} failed: {error}"
+
+    first = daemon.pgid_file()
+    daemon.start_task(42, 1002, OTHER_GROUP)
+    second = daemon.pgid_file()
+    daemon.name_group(None, None)
+    os.mkfifo(first)
+    second.mkdir()  # no second fifo: no_hang interrupts only one call
+    assert lines(0) == [failed(41, "OSError"), failed(42, "IsADirectoryError")]
+    assert lines(1) == []
+
+    first.unlink()
+    first.mkdir()
+    assert lines(2) == [failed(41, "IsADirectoryError")]
+    assert lines(3) == []
+
+    first.rmdir()  # no file is a good check, and the live runner keeps the lease
+    assert lines(4) == []
+    first.mkdir()
+    assert lines(5) == [failed(41, "IsADirectoryError")]
+    assert lines(6) == []
+
+    daemon.restart()
+    assert lines(7) == [failed(41, "IsADirectoryError"), failed(42, "IsADirectoryError")]
+
+
+def test_a_runner_that_cannot_be_checked_is_logged_once(daemon, monkeypatch, capsys):
+    line = "evalwright: lease of attempt 41 failed: PermissionError\n"
+    with monkeypatch.context() as patch:
+        _break(daemon, patch, "process_alive")
+        daemon.expire()
+        daemon.expire(1)
+    assert capsys.readouterr().err == line
+    daemon.expire(2)
+    _break(daemon, monkeypatch, "process_alive")
+    daemon.expire(3)
+    assert capsys.readouterr().err == line
+
+
 # The harness group from run/harness.pgid
 
 
@@ -629,6 +683,40 @@ def test_a_file_the_launcher_did_not_write_counts_as_missing(daemon, text):
     assert daemon.lease() == (NOW, None)
 
 
+def test_a_file_that_is_too_long_counts_as_missing(daemon):
+    daemon.name_group(None, None)
+    text = f"{GROUP} {GROUP_STARTED}\n"
+    daemon.write_pgid_file(text + " " * 4097)
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    daemon.write_pgid_file(text.ljust(4097))
+    assert daemon.expire(1) == [(RUNNER, TERM, False)]
+    assert daemon.lease() == (NOW, None)
+    daemon.write_pgid_file(text.ljust(4096))
+    assert daemon.expire(2) == _both(TERM)
+
+
+def test_what_the_runner_reads_from_the_file(daemon):
+    path = daemon.pgid_file()
+    assert _read_pgid_file(path) is None
+    text = f"{GROUP} {GROUP_STARTED}"
+    for content, expected in [
+        (text, (GROUP, GROUP_STARTED)),
+        (text.ljust(4096), (GROUP, GROUP_STARTED)),
+        (text.ljust(4097), None),
+        ("é 77", None),
+    ]:
+        path.write_text(content, encoding="utf-8")
+        assert _read_pgid_file(path) == expected
+
+
+@pytest.mark.parametrize("spoil", [os.mkfifo, _link], ids=["fifo", "symlink"])
+def test_the_runner_reads_only_a_regular_file(daemon, no_hang, spoil):
+    path = daemon.pgid_file()
+    spoil(path)
+    with pytest.raises(OSError, match=re.escape(str(path))):
+        _read_pgid_file(path)
+
+
 # Which group may be signalled
 
 
@@ -663,6 +751,25 @@ def test_the_file_replaces_an_id_on_the_lease_that_is_never_a_harness_group(daem
     for after, sig in [(0, TERM), (30, KILL), (90, KILL)]:
         assert daemon.expire(after) == [(RUNNER, sig, False), (OTHER_GROUP, sig, True)]
     _assert_never_a_group(daemon, pgid)
+
+
+@pytest.mark.parametrize("pgid", [2**31, 99999999999])
+def test_a_file_with_an_id_that_is_too_large_counts_as_missing(daemon, pgid):
+    daemon.name_group(None, None)
+    daemon.write_pgid_file(f"{pgid} 5")
+    daemon.end_runner()
+    assert daemon.expire() == []
+    assert daemon.lease() is None
+    assert daemon.task.state is TaskState.QUEUED
+    assert daemon.spawner.group_checks == []
+
+
+def test_the_largest_id_may_be_a_harness_group(daemon):
+    largest = 2**31 - 1
+    daemon.name_group(None, None)
+    daemon.write_pgid_file(f"{largest} 5")
+    daemon.spawner.processes[largest] = 5
+    assert daemon.expire() == [(RUNNER, TERM, False), (largest, TERM, True)]
 
 
 @pytest.mark.parametrize("where", ["lease", "file"])

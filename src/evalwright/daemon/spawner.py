@@ -14,6 +14,7 @@ from typing import IO
 
 from evalwright.cli.launch import process_start_time
 from evalwright.core.types import Attempt, Task
+from evalwright.daemon.leases import MAX_PID
 from evalwright.worker.context import write_context
 from evalwright.worker.runner import AttemptContext
 
@@ -93,7 +94,12 @@ class ProcessSpawner:
         return self.process_started_at(pid) == started_at
 
     def group_gone(self, pgid: int) -> bool:
-        """Whether no process is left in this process group. If that's unclear, it isn't gone."""
+        """Whether no process is left in this process group. If that's unclear, it isn't gone.
+
+        The system can't be asked about an ID above ``MAX_PID``, so that is unclear too.
+        """
+        if pgid > MAX_PID:
+            return False
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -106,10 +112,10 @@ class ProcessSpawner:
         """Send ``sig`` to a process or, if ``group``, to a whole process group.
 
         A target that is gone or may not be signalled is not an error. Raises ``ValueError``,
-        sending nothing, for an ID below 2 and for the daemon's own group.
+        sending nothing, for an ID below 2 or above ``MAX_PID`` and for the daemon's own group.
         """
         # To the system, IDs below 2 mean init, the caller's own group or every process.
-        if pid_or_pgid < 2 or (group and pid_or_pgid == os.getpgrp()):
+        if not 2 <= pid_or_pgid <= MAX_PID or (group and pid_or_pgid == os.getpgrp()):
             raise ValueError(f"refusing to signal {pid_or_pgid}")
         send = os.killpg if group else os.kill
         with contextlib.suppress(ProcessLookupError, PermissionError):

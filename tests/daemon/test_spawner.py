@@ -695,6 +695,32 @@ def test_an_id_below_2_is_never_signalled(looker, sent, target, group):
     assert sent == []
 
 
+@pytest.mark.parametrize("group", [True, False])
+@pytest.mark.parametrize("target", [2**31, 2**40])
+def test_an_id_that_is_too_large_is_never_signalled(looker, sent, target, group):
+    with pytest.raises(ValueError):
+        looker.signal(target, signal.SIGTERM, group)
+    assert sent == []
+
+
+@pytest.mark.parametrize("pgid", [2**31, 2**40])
+def test_a_group_whose_id_is_too_large_is_not_gone(looker, sent, pgid):
+    assert looker.group_gone(pgid) is False
+    assert sent == []
+
+
+def test_the_largest_id_is_accepted(looker, sent):
+    largest = 2**31 - 1
+    looker.signal(largest, signal.SIGTERM, True)
+    looker.signal(largest, signal.SIGTERM, False)
+    looker.group_gone(largest)
+    assert sent == [
+        ("killpg", largest, signal.SIGTERM),
+        ("kill", largest, signal.SIGTERM),
+        ("killpg", largest, 0),
+    ]
+
+
 def test_the_daemons_own_group_is_never_signalled(looker, sent):
     with pytest.raises(ValueError):
         looker.signal(os.getpgrp(), signal.SIGKILL, True)

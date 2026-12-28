@@ -24,7 +24,7 @@ from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
 from evalwright.daemon.finalize import finalize
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
-from evalwright.daemon.leases import Leases
+from evalwright.daemon.leases import MAX_PID, Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.daemon.log import log
 from evalwright.daemon.preflight import DRIVERS
@@ -41,7 +41,7 @@ STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
 
 # What a heartbeat may name as the harness process group, which the daemon may later signal. To
 # killpg(), 0 is the daemon's own group and 1 can be every process the user has.
-_PGIDS = range(2, 2**31)
+_PGIDS = range(2, MAX_PID + 1)
 _STORABLE = range(2**63)  # the start times and attempt IDs that fit in an INTEGER column
 
 # The error codes that get a ``refused`` audit row, with the row's ``reason``.
