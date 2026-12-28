@@ -36,6 +36,12 @@ class FixtureDriver:
         """Whether ``url`` names a fixture. ``probe`` tells whether that fixture exists."""
         return _URL.fullmatch(url) is not None
 
+    def canonical(self, url: str) -> str:
+        """``url`` itself, because a fixture has only one spelling."""
+        if not self.handles(url):
+            raise ValueError("the URL isn't of the form fixture://<name>")
+        return url
+
     def check_login(self, host: str) -> Check:
         """Always ok: a fixture needs no login."""
         return Check(True, "login", "")

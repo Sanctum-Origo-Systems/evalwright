@@ -34,6 +34,11 @@ class FakeDriver:
     def handles(self, url: str) -> bool:
         return url in self._fixtures
 
+    def canonical(self, url: str) -> str:
+        if not self.handles(url):
+            raise ValueError("the fake driver has no fixture for this URL")
+        return url
+
     def check_login(self, host: str) -> Check:
         ok = host in {urlsplit(url).hostname for url in self._fixtures}
         return Check(ok, "login", "" if ok else "add a fixture with a URL on this host")

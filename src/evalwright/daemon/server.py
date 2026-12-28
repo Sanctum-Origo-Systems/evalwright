@@ -29,10 +29,10 @@ from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import MAX_PID, Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.daemon.log import log
-from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.task_views import list_tasks, show_task, shown_task_id
 from evalwright.daemon.tasks import add_task, cancel_task
 from evalwright.drivers.base import SourceDriver
+from evalwright.drivers.registry import DRIVERS
 from evalwright.store import db
 from evalwright.store.base import Store
 from evalwright.store.repo import SqliteStore, append_audit, transaction
