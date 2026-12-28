@@ -27,6 +27,7 @@ HINTS = {
     "snapshot_too_large": "the repository has over 50,000 files or 1 GiB",
     "snapshot_unsafe": "a file name in the repository can't be used here",
 }
+GIT_FOLDER_HINT = "the change holds a git repository made of ordinary files"
 
 type Entry = tuple[str, str | bytes, str]  # mode, name, ID
 
@@ -147,11 +148,11 @@ def _found(dest: Path) -> dict[str, bytes | None]:
     return found
 
 
-def _refuses(check: str):
+def _refuses(check: str, hint: str | None = None):
     def matches(error: EvalwrightError) -> bool:
         return error.code == ErrorCode.PREFLIGHT_FAILED and error.data == {
             "check": check,
-            "hint": HINTS[check],
+            "hint": hint or HINTS[check],
         }
 
     return pytest.raises(EvalwrightError, check=matches)
@@ -267,6 +268,8 @@ def test_an_empty_tree_is_an_empty_folder(repo, write, dest):
         ".git",
         ".GIT",
         "a/.Git/config",
+        ".g\u200cit",
+        "a/\ufeff.GIT/config",
     ],
 )
 def test_an_unsafe_path_is_refused(repo, write, commands, dest, name):
@@ -290,6 +293,95 @@ def test_names_that_only_look_like_unsafe_ones_pass(repo, write, dest):
     names = ["...", "..a", ".github", ".gitignore", "a.git", "back\\slash", "git"]
     write(repo.files(*names))
     assert list(_found(dest)) == sorted(names)
+
+
+def _nested(repo: Repository, *paths: str) -> str:
+    """A commit of files with these paths, each in the folders that its path names."""
+
+    def tree(paths: list[str]) -> list[Entry]:
+        folders: dict[str, list[str]] = {}
+        entries: list[Entry] = []
+        for path in paths:
+            name, slash, rest = path.partition("/")
+            if slash:
+                folders.setdefault(name, []).append(rest)
+            else:
+                entries.append((FILE, name, repo.blob(b"x")))
+        entries += [(TREE, name, repo.tree(*tree(rest))) for name, rest in folders.items()]
+        return sorted(entries, key=lambda entry: entry[1])
+
+    return repo.commit(*tree(list(paths)))
+
+
+@pytest.mark.parametrize("folder", ["", "a/", f"a/{MARKER}/"])
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HEAD", "objects/x", "refs/heads/x"],
+        ["HEAD", "commondir"],
+        ["HEAD/x", "objects", "refs"],
+        ["HEAD/x", "commondir/x"],
+        ["HEAD", "objects/x", "other/deep/x", "refs/x"],  # other folders come in between
+        ["head", "Objects/x", "REFS/x"],
+        ["Head", "CommonDir"],
+        ["HE\u200cAD", "objects/x", "refs/x"],
+        ["HEAD", "obj\u200cects/x", "refs/x"],
+        ["HEAD", "objects/x", "refs\u200c/x"],
+        ["HEAD", "\u200ccommondir"],
+    ],
+)
+def test_a_repository_of_ordinary_files_is_refused(repo, write, commands, dest, folder, names):
+    commit = _nested(repo, *(folder + name for name in names))
+    with _refuses("snapshot_unsafe", GIT_FOLDER_HINT) as raised:
+        write(commit)
+    _assert_only_listed(commands, commit, dest)
+    _assert_no_marker(raised.value)
+
+
+@pytest.mark.parametrize("mode", [LINK, SUBMODULE])
+def test_a_link_or_submodule_is_a_part_of_a_repository(repo, write, commands, dest, mode):
+    x = repo.blob(b"x")
+    objects = (mode, "objects", x if mode == LINK else SUBMODULE_COMMIT)
+    commit = repo.commit((FILE, "HEAD", x), objects, (FILE, "refs", x))
+    with _refuses("snapshot_unsafe", GIT_FOLDER_HINT):
+        write(commit)
+    _assert_only_listed(commands, commit, dest)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"), [("A", "a"), ("caf\u00e9", "cafe\u0301"), ("CAF\u00c9", "cafe\u0301")]
+)
+@pytest.mark.parametrize("rest", [["objects/x", "refs/x"], ["commondir"]])
+def test_a_repository_in_two_spellings_of_a_folder_is_refused(
+    repo, write, commands, dest, one, other, rest
+):
+    """A disk that ignores letter case and Unicode form, as on a Mac, makes one folder of them."""
+    commit = _nested(repo, f"{one}/HEAD", *(f"{other}/{name}" for name in rest))
+    with _refuses("snapshot_unsafe", GIT_FOLDER_HINT):
+        write(commit)
+    _assert_only_listed(commands, commit, dest)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HEAD"],
+        ["objects/x", "refs/x"],
+        ["commondir"],
+        ["commondir", "objects/x", "refs/x"],
+        ["HEAD", "objects/x"],
+        ["HEAD", "refs/x"],
+        ["HEAD", "sub/objects/x", "sub/refs/x"],
+        ["HEAD", "objects/refs/x"],
+        ["HEAD", "sub/commondir"],
+        ["objects/x", "refs/x", "sub/HEAD"],
+        ["one/HEAD", "two/objects/x", "two/refs/x"],
+        ["\u200c/HEAD", "commondir"],
+    ],
+)
+def test_a_part_of_a_repository_is_written(repo, write, dest, names):
+    write(_nested(repo, *names))
+    assert {name for name, content in _found(dest).items() if content is not None} == set(names)
 
 
 @pytest.mark.parametrize("mode", [b"100664", b"040000", b"010644", b"000000"])

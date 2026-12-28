@@ -396,6 +396,91 @@ def test_a_git_entry_in_the_source_fails_the_task(tmp_path, task_dir, plant):
     _assert_fails(tmp_path, task_dir, _checks(Driver(plant)), "no_git_in_work")
 
 
+GIT_ENTRY_HINT = "the source holds a .git entry"
+GIT_FOLDER_HINT = "the change holds a git repository made of ordinary files"
+
+
+def _git_check(task_dir, *names):
+    """Check a work folder with these entries. A name that ends with a slash is a folder's."""
+    for name in names:
+        path = task_dir / "work" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if name.endswith("/"):
+            path.mkdir()
+        else:
+            path.write_text(MARKER)
+    return no_git_in_work(TASK, task_dir)
+
+
+@pytest.mark.parametrize("folder", ["", "files/", f"files/{MARKER}/b/"])
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HEAD", "objects/", "refs/"],
+        ["HEAD", "commondir"],
+        ["HEAD/", "objects", "refs"],
+        ["HEAD/", "commondir/"],
+        ["head", "Objects/", "REFS/"],
+        ["Head", "CommonDir"],
+        ["HE\u200cAD", "objects/", "refs/"],
+        ["HEAD", "obj\u200cects/", "refs/"],
+        ["HEAD", "objects/", "refs\u200c/"],
+        ["HEAD", "\u200ccommondir"],
+    ],
+)
+def test_a_folder_that_git_takes_for_a_repository_fails_the_git_check(task_dir, folder, names):
+    check = _git_check(task_dir, *(folder + name for name in names))
+    assert check == Check(False, "no_git_in_work", GIT_FOLDER_HINT)
+
+
+def test_a_repository_of_ordinary_files_fails_the_task(tmp_path, task_dir):
+    def plant(work):
+        for name in ("objects", "refs"):
+            (work / "files" / name).mkdir()
+        (work / "files/HEAD").write_text("ref: refs/heads/main\n")
+
+    _assert_fails(tmp_path, task_dir, _checks(Driver(plant)), "no_git_in_work")
+
+
+@pytest.mark.parametrize("name", ["HEAD", "objects", "refs"])
+def test_a_symlink_counts_as_a_part_of_a_repository(task_dir, name):
+    _git_check(task_dir, *({"HEAD", "objects", "refs"} - {name}))
+    (task_dir / "work" / name).symlink_to("nowhere")
+    assert no_git_in_work(TASK, task_dir).hint == GIT_FOLDER_HINT
+
+
+@pytest.mark.parametrize("code", [0x200C, 0x200F, 0x202A, 0x202E, 0x206A, 0x206F, 0xFEFF], ids=hex)
+def test_characters_that_hfs_ignores_do_not_hide_a_git_entry(task_dir, code):
+    check = _git_check(task_dir, f"files/.g{chr(code)}it/config")
+    assert check == Check(False, "no_git_in_work", GIT_ENTRY_HINT)
+
+
+@pytest.mark.parametrize("code", [0x200B, 0x2010, 0x2029, 0x202F, 0x2069, 0x2070], ids=hex)
+def test_characters_that_hfs_keeps_make_another_name(task_dir, code):
+    assert _git_check(task_dir, f"files/.g{chr(code)}it").ok is True
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HEAD"],
+        ["objects/", "refs/"],
+        ["commondir"],
+        ["commondir", "objects/", "refs/"],
+        ["HEAD", "objects/"],
+        ["HEAD", "refs/"],
+        ["HEAD", "sub/objects/", "sub/refs/"],
+        ["HEAD", "objects/", "objects/refs/"],
+        ["HEAD", "sub/commondir"],
+        ["sub/HEAD", "objects/", "refs/"],
+        ["HEAD.txt", "objects/", "refs/"],
+    ],
+)
+def test_a_part_of_a_repository_passes(task_dir, names):
+    check = _git_check(task_dir, *(f"files/{name}" for name in names))
+    assert check == Check(True, "no_git_in_work", "")
+
+
 def test_the_walk_for_git_follows_no_symlink(task_dir, outside):
     driver = Driver(lambda work: (work / "linked").symlink_to(outside))
     assert _fetch(task_dir, driver).ok is True
