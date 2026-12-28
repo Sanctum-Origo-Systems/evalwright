@@ -9,10 +9,10 @@ import contextlib
 import errno
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from itertools import groupby
 from pathlib import Path
-from typing import BinaryIO, NamedTuple, NoReturn
+from typing import BinaryIO, Literal, NamedTuple, NoReturn
 
 from evalwright.drivers.base import refuse
 from evalwright.drivers.commands import Budget, CommandError, Commands
@@ -26,6 +26,30 @@ _MAX_PATH = 4096
 _MAX_PARTS = 200
 _CHUNK = 1 << 16
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY
+
+GIT_FOLDER_HINT = "the change holds a git repository made of ordinary files"
+_GIT_NAMES = frozenset({".git", "head", "commondir", "objects", "refs"})  # as fold_name has them
+_IGNORED_BY_HFS = dict.fromkeys(
+    [*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF]
+)
+
+
+def fold_name(name: str) -> str:
+    """``name`` without letter case and without the characters that an HFS+ disk ignores."""
+    return name.translate(_IGNORED_BY_HFS).casefold()
+
+
+def find_repository(names: Set[str]) -> Literal["entry", "folder"] | None:
+    """What git could take for a repository in a folder that holds ``names``, all of them folded.
+
+    It is an ``entry`` named ``.git``, or the ``folder`` itself. The kind of an entry doesn't
+    matter. With a ``commondir``, git reads ``objects``, ``refs`` and ``config`` from elsewhere.
+    """
+    if ".git" in names:
+        return "entry"
+    if "head" in names and ("commondir" in names or {"objects", "refs"} <= names):
+        return "folder"
+    return None
 
 
 class _Entry(NamedTuple):
@@ -81,17 +105,39 @@ def _read_listing(
     entries: list[_Entry] = []
     total = folders = 0
     before: list[bytes] = []
+    git_names: dict[str, set[str]] = {}
     with commands.git_stream(["ls-tree", "-r", "-z", "-l", commit], budget, repo=repo) as stream:
         for record in _records(stream):
             entry = _parse(record)
             entries.append(entry)
             total += entry.size
             parents = entry.path.split(b"/")[:-1]
-            folders += len(parents) - len(os.path.commonprefix([before, parents]))
+            shared = len(os.path.commonprefix([before, parents]))
+            folders += len(parents) - shared
             before = parents
+            _refuse_repository(entry.path, shared, git_names)
             if len(entries) > max_files or folders > max_files or total > max_bytes:
                 refuse("snapshot_too_large", "the repository has over 50,000 files or 1 GiB")
     return entries
+
+
+def _refuse_repository(path: bytes, shared: int, git_names: dict[str, set[str]]) -> None:
+    """Refuse ``path`` if a repository is complete with it.
+
+    ``git_names`` holds the names seen so far that can make one, by folder. The first ``shared``
+    parts of the path have been seen. Folders are folded too: two spellings may be one on a disk.
+    """
+    names = fold_name(path.decode("utf-8")).split("/")
+    for depth in range(shared, len(names)):
+        if names[depth] not in _GIT_NAMES:
+            continue
+        held = git_names.setdefault("".join(f"{name}/" for name in names[:depth]), set())
+        held.add(names[depth])
+        found = find_repository(held)
+        if found == "entry":
+            _refuse_unsafe()
+        if found == "folder":
+            refuse("snapshot_unsafe", GIT_FOLDER_HINT)
 
 
 def _records(stream: BinaryIO) -> Iterator[bytes]:
@@ -119,7 +165,7 @@ def _parse(record: bytes) -> _Entry:
     except UnicodeDecodeError:
         _refuse_unsafe()
     # An absolute path has an empty part too.
-    if any(part.lower() in (b"", b".", b"..", b".git") for part in path.split(b"/")):
+    if any(part in (b"", b".", b"..") for part in path.split(b"/")):
         _refuse_unsafe()
     # A submodule has no size. The size of a file that is missing isn't a number: a ValueError.
     return _Entry(mode, object_id, 0 if mode == _SUBMODULE else int(size), path)

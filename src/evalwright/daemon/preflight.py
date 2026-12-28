@@ -20,6 +20,7 @@ from evalwright.core.types import Check, Task
 from evalwright.daemon.selftests import SelfTestKey, endpoint_sha256, latest_passed
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.registry import DRIVERS, find
+from evalwright.drivers.snapshot import GIT_FOLDER_HINT, find_repository, fold_name
 from evalwright.store.repo import SqliteStore
 from evalwright.worker.folders import empty_work_folder
 
@@ -123,28 +124,32 @@ def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DR
 
 
 def no_git_in_work(task: Task, path: Path) -> Check:
-    """Fail if anything under ``work/`` is named ``.git``, whatever it is. Follows no symlink.
+    """Fail if git could take ``work/``, or anything under it, for a repository.
 
-    Case is ignored, because on a case-insensitive file system ``.GIT`` is a repository too. A
-    folder that can't be read fails the check, as it may hold one.
+    ``find_repository`` has the rule. Follows no symlink. A folder that can't be read fails the
+    check, as it may hold one.
     """
     try:
-        found = _holds_git(path / "work")
+        hint = _git_hint(path / "work")
     except OSError:
         return Check(False, _NO_GIT_IN_WORK, "the work folder can't be read")
-    return Check(not found, _NO_GIT_IN_WORK, "the source holds a .git entry" if found else "")
+    return Check(not hint, _NO_GIT_IN_WORK, hint)
 
 
-def _holds_git(folder: Path) -> bool:
+def _git_hint(folder: Path) -> str:
+    """The hint for the first repository found in ``folder``, or an empty one without any."""
     if folder.is_symlink():  # os.scandir would follow this one
         raise NotADirectoryError
     unread = [os.fspath(folder)]  # not a recursive function: a tree may be nested deeply
     while unread:
+        names: set[str] = set()
         with os.scandir(unread.pop()) as entries:
             for entry in entries:
-                if entry.name.casefold() == ".git":
-                    return True
+                names.add(fold_name(entry.name))
+                found = find_repository(names)
+                if found is not None:
+                    return "the source holds a .git entry" if found == "entry" else GIT_FOLDER_HINT
                 # This may raise. os.walk would take the entry for a file then.
                 if entry.is_dir(follow_symlinks=False):
                     unread.append(entry.path)
-    return False
+    return ""
