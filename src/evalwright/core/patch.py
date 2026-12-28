@@ -15,16 +15,21 @@ _ADDED = re.compile(rb"new file mode [0-7]{6}")
 _DELETED = re.compile(rb"deleted file mode [0-7]{6}")
 _OLD_MODE = re.compile(rb"old mode [0-7]{6}")
 _NEW_MODE = re.compile(rb"new mode [0-7]{6}")
-_SIMILARITY = re.compile(rb"similarity index [0-9]{1,3}%")
+_SIMILARITY = re.compile(rb"similarity index (?P<percent>[0-9]{1,3})%")
 _RENAME_FROM = re.compile(rb"rename from (?P<name>.+)")
 _RENAME_TO = re.compile(rb"rename to (?P<name>.+)")
-_INDEX = re.compile(rb"index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?")
+_INDEX = re.compile(rb"index (?P<old>[0-9a-f]+)\.\.(?P<new>[0-9a-f]+)(?: [0-7]{6})?")
 _HUNK = re.compile(
     rb"@@ -(?P<old>[0-9]{1,10})(?:,(?P<old_count>[0-9]{1,10}))?"
     rb" \+(?P<new>[0-9]{1,10})(?:,(?P<new_count>[0-9]{1,10}))? @@(?: .*)?"
 )
 _NO_NEWLINE = b"\\ No newline at end of file"
 _NO_FILE = b"/dev/null"
+# The IDs of an empty file, with SHA-1 and with SHA-256. git shortens them.
+_EMPTY_BLOBS = (
+    b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    b"473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+)
 
 # git puts a path with any of the excluded bytes in quotes.
 _PLAIN = re.compile(rb'[^\x00-\x1f\x7f"\\]+')
@@ -112,12 +117,14 @@ def _file(lines: _Lines) -> FilePatch:
     names = lines.expect(_DIFF, "the start of a file or a hunk")["names"]
     added = lines.accept(_ADDED) is not None
     deleted = not added and lines.accept(_DELETED) is not None
-    changed_mode = renamed = False
+    changed_mode = renamed = altered = False
     if not added and not deleted:
         changed_mode = lines.accept(_OLD_MODE) is not None
         if changed_mode:
             lines.expect(_NEW_MODE, "the new mode")
-        renamed = lines.accept(_SIMILARITY) is not None
+        similarity = lines.accept(_SIMILARITY)
+        renamed = similarity is not None
+        altered = similarity is not None and similarity["percent"] != b"100"
     if renamed:
         old_name = _prefixed(b"a/", lines.expect(_RENAME_FROM, "the old name")["name"])
         new_name = _prefixed(b"b/", lines.expect(_RENAME_TO, "the new name")["name"])
@@ -133,7 +140,8 @@ def _file(lines: _Lines) -> FilePatch:
         old_path, old_name = None, _NO_FILE
     if deleted:
         new_path, new_name = None, _NO_FILE
-    indexed = lines.accept(_INDEX) is not None
+    index_at = lines.number
+    index = lines.accept(_INDEX)
     binary = lines.line == b"Binary files " + old_name + b" and " + new_name + b" differ"
     new_lines: dict[int, bytes] = {}
     if binary:
@@ -144,9 +152,14 @@ def _file(lines: _Lines) -> FilePatch:
             raise lines.error("expected +++ and the new name of the file")
         lines.advance()
         new_lines = _hunks(lines, added=added, deleted=deleted)
-    elif not (added or deleted) and (indexed or not (changed_mode or renamed)):
+    elif added or deleted:
         # Only an empty file, a mode and a name can change without a line to show.
+        if index is not None and not _is_empty(index["old" if deleted else "new"]):
+            raise lines.error("expected the lines of the file")
+    elif index is not None or not (changed_mode or renamed):
         raise lines.error("expected the change of the file")
+    if index is None and (added or deleted or altered):
+        raise PatchError(index_at, "expected the index line of the file")
     return FilePatch(old_path, new_path, binary, new_lines)
 
 
@@ -154,6 +167,7 @@ def _hunks(lines: _Lines, *, added: bool, deleted: bool) -> dict[int, bytes]:
     """The new side of every hunk of one file."""
     found: dict[int, bytes] = {}
     old_end = new_end = 1  # the first line after the hunks so far
+    ended = False  # a hunk so far showed the end of the file
     start = lines.number
     header = lines.expect(_HUNK, "a hunk")
     while header is not None:
@@ -161,16 +175,18 @@ def _hunks(lines: _Lines, *, added: bool, deleted: bool) -> dict[int, bytes]:
         # A side without lines names the line before it.
         old_at = int(header["old"]) + (old_count == 0)
         new_at = int(header["new"]) + (new_count == 0)
+        # Nothing changed between two hunks, so as many lines lie there on both sides.
         if (
-            old_at < old_end
-            or new_at < new_end
+            ended
+            or old_at < old_end
+            or new_at - new_end != old_at - old_end
             or old_count == new_count == 0
             or (added and old_count)
             or (deleted and new_count)
         ):
             raise PatchError(start, "the hunk can't be in this place")
         old_end, new_end = old_at + old_count, new_at + new_count
-        _hunk(lines, old_count, new_at, new_count, found)
+        ended = _hunk(lines, old_count, new_at, new_count, found)
         start = lines.number
         header = lines.accept(_HUNK)
     return found
@@ -178,8 +194,12 @@ def _hunks(lines: _Lines, *, added: bool, deleted: bool) -> dict[int, bytes]:
 
 def _hunk(
     lines: _Lines, old_left: int, new_at: int, new_left: int, found: dict[int, bytes]
-) -> None:
-    """Read as many lines as the header says, and add those of the new side to ``found``."""
+) -> bool:
+    """Read as many lines as the header says, and add those of the new side to ``found``.
+
+    True if the hunk shows that the file ends there, on either side, without a newline.
+    """
+    ended = False
     kind = b""
     while old_left or new_left:
         line = lines.line
@@ -189,6 +209,7 @@ def _hunk(
             # It says that the line before it is the last one of its side.
             if (kind, old_left) != (b"-", 0) and (kind, new_left) != (b"+", 0):
                 raise lines.error("the end of the file can't be here")
+            ended = True
         elif line[:1] not in (b" ", b"+", b"-"):
             raise lines.error("the hunk is cut off")
         kind = line[:1]
@@ -201,7 +222,14 @@ def _hunk(
             new_at += 1
         lines.advance()
     if lines.line == _NO_NEWLINE:
+        ended = True
         lines.advance()
+    return ended
+
+
+def _is_empty(blob: bytes) -> bool:
+    """Whether ``blob``, an ID as git shortened it, is that of an empty file."""
+    return any(empty.startswith(blob) for empty in _EMPTY_BLOBS)
 
 
 def _count(digits: bytes | None) -> int:
