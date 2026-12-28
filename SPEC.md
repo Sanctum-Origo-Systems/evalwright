@@ -1060,7 +1060,8 @@ match. So a purge sets `purged_at` before it deletes the first file.
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows are
 re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision also fails if a later
-`approvals` row names the same gate. One that fails reopens its gate ([Task
+`approvals` row names the same gate, or if the gate's newest `gate_decided` audit row names another
+approval. One that fails reopens its gate ([Task
 lifecycle](#task-lifecycle)). A `done` task without an intact decision is always reported, as
 `TAMPERED` or as `UNVERIFIED` (below), also if its row says that it's a fixture task. A
 `label_change` or `label_at_add` that fails is void: the task's label goes back to the highest label
@@ -1525,7 +1526,8 @@ CREATE INDEX leases_expiry ON leases(expires_at);
 ```
 
 Migration `0003` adds the column `attempts.selftest_id INTEGER REFERENCES selftests(id)`: the passing
-self-test that dispatch found for the attempt. It is NULL in older rows.
+self-test that dispatch found for the attempt. It is NULL in older rows: a `SANDBOX_OFF` of such an
+attempt adds no `selftests` row.
 
 ### Schema: gates, approvals and scores
 
