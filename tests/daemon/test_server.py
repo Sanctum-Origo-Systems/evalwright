@@ -157,6 +157,18 @@ def _assert_serves(path):
         client.assert_ping()
 
 
+@contextlib.contextmanager
+def _may_be_closed():
+    """Accept only the errors of a send on a connection that the daemon has already closed."""
+    try:
+        yield
+    except ConnectionError:
+        pass
+    except OSError as error:
+        if error.errno != errno.ENOTCONN:  # macOS can raise it, and it's no ConnectionError
+            raise
+
+
 def _audit(conn):
     rows = conn.execute("SELECT at, task_id, actor, action, meta FROM audit ORDER BY seq")
     return [(*row[:4], json.loads(row[4])) for row in rows]
@@ -546,7 +558,10 @@ def test_any_other_accept_error_ends_the_daemon(start, path, monkeypatch, accept
     assert not os.path.lexists(path)
 
 
-def test_threads_that_cannot_start_free_their_slots(start, path, capsys, monkeypatch):
+@pytest.mark.parametrize("not_connected", [False, True], ids=["real-send", "ENOTCONN"])
+def test_threads_that_cannot_start_free_their_slots(
+    start, path, capsys, monkeypatch, not_connected
+):
     start()
     failures = [RuntimeError("can't start new thread") for _ in range(17)]
     start_thread = threading.Thread.start
@@ -556,10 +571,15 @@ def test_threads_that_cannot_start_free_their_slots(start, path, capsys, monkeyp
             raise failures.pop()
         start_thread(self)
 
+    def send_not_connected():
+        raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
+
     monkeypatch.setattr(threading.Thread, "start", fail_first)
     for _ in range(17):
         with Client(path) as client:
-            with contextlib.suppress(ConnectionError):  # already closed
+            if not_connected:
+                monkeypatch.setattr(client, "send", send_not_connected)
+            with _may_be_closed():
                 client.send()
             client.assert_closed_unanswered()
     assert failures == []
@@ -567,6 +587,17 @@ def test_threads_that_cannot_start_free_their_slots(start, path, capsys, monkeyp
     lines = capsys.readouterr().err.splitlines()
     assert len(lines) == 17
     assert all("RuntimeError" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("timed out"), OSError(errno.EBADF, os.strerror(errno.EBADF))],
+    ids=["timeout", "EBADF"],
+)
+def test_an_error_that_does_not_mean_closed_is_not_accepted(error):
+    with pytest.raises(OSError) as caught, _may_be_closed():
+        raise error
+    assert caught.value is error
 
 
 # Log lines that can't be written
