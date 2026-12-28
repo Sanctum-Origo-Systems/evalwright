@@ -13,7 +13,8 @@ from evalwright.drivers.commands import Budget, CommandError, Commands
 
 _OPTIONS = ("--no-ext-diff", "--no-textconv", "--no-color", "--find-renames")
 # git takes a file over this size for binary and leaves its text out. Its default is 512 MiB.
-_BIG_FILE = "2g"
+# No file reaches this one: a text that git can't compare must be an error, not a binary file.
+_BIG_FILE = "1024g"
 _MAX_FILES = 1000
 _MAX_PATCH = 5 * 1024 * 1024
 # Room for 1,000 renames between the longest paths that Linux opens, 4,096 bytes each.

@@ -18,7 +18,7 @@ MARKER = "the-lazy-dog-said-this"
 SECONDS = 30
 MAX_PATCH = 5 * 1024 * 1024
 FILE, EXECUTABLE, LINK, SUBMODULE = "100644", "100755", "120000", "160000"
-BIG_FILE = ["-c", "core.bigFileThreshold=2g"]
+BIG_FILE = ["-c", "core.bigFileThreshold=1024g"]
 OPTIONS = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
 EMPTY = (
     "diff_empty",
