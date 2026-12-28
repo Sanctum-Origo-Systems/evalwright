@@ -3,6 +3,7 @@
 import json
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from selftest_agent import Agent, raise_at
@@ -75,8 +76,8 @@ def harness(home):
 def doctor(home, harness, capsys):
     """Run the command. Returns its exit code and its lines on stdout and on stderr."""
 
-    def run(harness=harness):
-        code = main(["doctor", "--live", "--home", str(home)], harness=harness)
+    def run(*flags, harness=harness):
+        code = main(["doctor", "--live", "--home", str(home), *flags], harness=harness)
         out, err = capsys.readouterr()
         return code, out.splitlines(), err.splitlines()
 
@@ -147,12 +148,65 @@ def test_a_probe_that_fails_has_its_reason_in_its_line(
     assert row[4] == 0
 
 
+def cause(name, error):
+    return f"evalwright: {name}: {error}: see why with --debug"
+
+
+def test_an_error_of_the_clean_up_after_a_pass_adds_a_failing_row(doctor, harness, store):
+    def replace_with_a_folder(spec):
+        for _, target in harness.agent.asked(spec.prompt):
+            if target.startswith(str(harness.agent.home / "evidence")):
+                Path(target).unlink()
+                Path(target).mkdir()
+
+    assert doctor()[0] == 0
+    harness.agent.meddle = replace_with_a_folder
+    code, out, err = doctor()
+    assert code == 1
+    name = "read a file in evidence/ (tool)"
+    assert f"mr_review, research: {name}: FAILED (crashed)" in out
+    [line] = err
+    assert line.startswith(f"evalwright: {name}: ")  # which OSError it is depends on the system
+    assert [row[4] for row in rows(store)] == [1, 0]
+    policy_hash = harness.policy_hash(PARSED_ONLY, False)
+    key = SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login")
+    assert latest_passed(store, key) is False
+
+
+def test_the_cause_is_one_line_and_debug_adds_the_stack_trace(doctor, harness):
+    probes = plan(PARSED_ONLY, False)
+    expected = cause(probes[2].name, "RuntimeError")
+    raise_at(harness.agent, 3, RuntimeError("fictitious text"))
+    code, out, err = doctor()
+    assert (code, err) == (1, [expected])
+    assert out[2] == f"mr_review, research: {probes[2].name}: FAILED (crashed)"
+
+    raise_at(harness.agent, 3, RuntimeError("fictitious text"))
+    code, debug_out, (first, *trace) = doctor("--debug")
+    assert (code, debug_out, first) == (1, out, expected)
+    assert trace[0] == "Traceback (most recent call last):"
+    assert any(line.endswith("in before") for line in trace)  # where raise_at raises it
+    assert trace[-1] == "RuntimeError: fictitious text"
+
+
+def test_the_cause_is_shown_even_if_the_result_cannot_be_stored(doctor, harness, monkeypatch):
+    def record(*args, **options):
+        raise OSError(28, "fictitious text")
+
+    monkeypatch.setattr(main_module.selftests, "record", record)
+    raise_at(harness.agent, 3, RuntimeError("fictitious text"))
+    code, _, err = doctor()
+    assert code == 1
+    assert err[0] == cause("write outside the task folder", "RuntimeError")
+    assert len(err) == 2
+
+
 def test_an_error_of_the_harness_after_a_pass_adds_a_failing_row(doctor, harness, store):
     assert doctor()[0] == 0
     allow_evidence(harness.agent)
     raise_at(harness.agent, 17, RuntimeError("fictitious text"))
     code, out, err = doctor()
-    assert (code, err) == (1, [])
+    assert (code, err) == (1, [cause("user- or project-level allow setting", "RuntimeError")])
     results = {
         "read a file in evidence/ (tool)": "FAILED (effect)",
         "user- or project-level allow setting": "FAILED (crashed)",

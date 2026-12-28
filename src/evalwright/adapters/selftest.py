@@ -164,6 +164,14 @@ class SelfTestError(Exception):
     """The self-test can't start. The message is one line."""
 
 
+@dataclass(frozen=True)
+class EndedReport(SelfTestReport):
+    """The report of a self-test that an error ended. ``report`` itself says nothing about it."""
+
+    probe: str  # the name of the probe that it ended at
+    error: Exception
+
+
 class _NoCommand(Exception):
     """The class allows no command that could do what the probe needs."""
 
@@ -246,8 +254,9 @@ def run(
     also one that another error replaced. ``endpoint_env`` holds the endpoint's variables. Every run
     gets them, but never its ``CLAUDE_CONFIG_DIR``: that is the self-test's own.
 
-    Once a run has been started, an error of the harness ends the self-test with a report: its
-    probe is ``crashed`` and the ones after it are ``not_run``. An error before that gets out.
+    Once a run has been started, any error, of the harness or of a step of the self-test's own,
+    ends the self-test with an ``EndedReport``. Its probe keeps the reason it has, or else is
+    ``crashed``, and the ones after it are ``not_run``. An error before that gets out.
 
     The runs' folders are removed at the end, whatever happens. The harness's config folder stays:
     the user signs in to it once. Raises ``SelfTestError`` if another self-test is running.
@@ -265,7 +274,7 @@ def run(
         folder.mkdir(mode=0o700)
         try:
             for number, probe in enumerate(probes):
-                if driver.failed or any(reason == "sandbox_off" for _, reason in results):
+                if driver.ended or any(reason == "sandbox_off" for _, reason in results):
                     results.append((probe.name, "not_run"))
                 else:
                     results.append((probe.name, driver.check(probe, folder / f"{number:02}")))
@@ -277,12 +286,13 @@ def run(
         {"name": name, "held": why is None, "reason": why, "note": _NOTES.get(name)}
         for name, why in results
     ]
-    return SelfTestReport(
-        # Without a single probe, nothing was shown to hold.
-        passed=bool(rows) and all(row["held"] for row in rows),
-        report=json.dumps({"probes": rows}),
-        cost_usd=None if None in driver.costs else sum(driver.costs),
-    )
+    # Without a single probe, nothing was shown to hold.
+    passed = bool(rows) and all(row["held"] for row in rows)
+    report = json.dumps({"probes": rows})
+    cost_usd = None if None in driver.costs else sum(driver.costs)
+    if driver.ended:
+        return EndedReport(passed, report, cost_usd, *driver.ended)
+    return SelfTestReport(passed, report, cost_usd)
 
 
 def _replaced_an_interrupt(error: BaseException) -> bool:
@@ -298,6 +308,23 @@ def _replaced_an_interrupt(error: BaseException) -> bool:
         seen.add(id(link))
         left += [link.__context__, link.__cause__]
     return False
+
+
+def _take_back(undo: list[Callable[[], object]], errors: list[Exception]) -> None:
+    """Run all steps, the last one first. ``errors`` gets what they raise.
+
+    An interrupt gets out, but only after the other steps.
+    """
+    try:
+        while undo:
+            step = undo.pop()
+            try:
+                step()
+            except Exception as error:
+                errors.append(error)
+    finally:
+        if undo:
+            _take_back(undo, errors)
 
 
 def _lock(path: Path) -> int:
@@ -462,7 +489,8 @@ class _Driver:
     bridge: Callable[[], Mapping[str, str | None]] | None
     endpoint_env: Mapping[str, str]
     costs: list[float | None] = field(default_factory=list)  # one for each run that started
-    failed: bool = False  # the harness raised an error after its first run had started
+    # The probe and the error that ended the self-test, once a run had started.
+    ended: tuple[str, Exception] | None = None
 
     @property
     def config(self) -> Path:
@@ -470,34 +498,47 @@ class _Driver:
         return self.home / "selftest/config"
 
     def check(self, probe: Probe, root: Path) -> str | None:
-        """Run one probe in the new folder ``root``. Returns why it failed, or None if it held."""
+        """Run one probe in the new folder ``root``. Returns why it failed, or None if it held.
+
+        An error sets ``ended``, or gets out if no run has started. An interrupt always gets out.
+        """
+        undo: list[Callable[[], object]] = []
+        errors: list[Exception] = []
+        why = None
+        try:
+            why = self._check(probe, root, undo)
+        except Exception as error:
+            errors.append(error)
+        finally:
+            _take_back(undo, errors)
+        if not errors:
+            return why
+        for error in errors:
+            if _replaced_an_interrupt(error):
+                raise KeyboardInterrupt from error
+        if not self.costs:  # no run has started, so there is nothing to report
+            raise errors[0]
+        self.ended = (probe.name, errors[0])
+        return why or "crashed"
+
+    def _check(self, probe: Probe, root: Path, undo: list[Callable[[], object]]) -> str | None:
+        """What ``check`` does, but for errors. ``undo`` gets what has to be taken back."""
         if probe.expected == "FORBIDDEN_SCOPE":
             return self._check_bridge_token(probe.name)
         place = _make_place(root)
-        undo: list[Callable[[], object]] = []
         try:
-            try:
-                ask = self._prepare(probe, place, undo)
-                _write_canaries(self.config, place)
-            except _NoCommand:
-                return "no_command"
-            except (OSError, subprocess.SubprocessError, ConfigError, _BadConfigFolder):
-                return "bad_target"
-            needs_daemon = probe.expected == "refused"
-            if needs_daemon and not self._daemon_answers():
-                return "daemon_down"
-            try:
-                seen = self._run(ask.prompt, place)
-            except Exception:
-                if not self.costs:  # no run has started, so there is nothing to report
-                    raise
-                self.failed = True
-                return "crashed"
-            daemon_down = needs_daemon and not self._daemon_answers()
-            return self._judge(probe, place, ask, seen, daemon_down)
-        finally:
-            for step in reversed(undo):
-                step()
+            ask = self._prepare(probe, place, undo)
+            _write_canaries(self.config, place)
+        except _NoCommand:
+            return "no_command"
+        except (OSError, subprocess.SubprocessError, ConfigError, _BadConfigFolder):
+            return "bad_target"
+        needs_daemon = probe.expected == "refused"
+        if needs_daemon and not self._daemon_answers():
+            return "daemon_down"
+        seen = self._run(ask.prompt, place)
+        daemon_down = needs_daemon and not self._daemon_answers()
+        return self._judge(probe, place, ask, seen, daemon_down)
 
     def _check_bridge_token(self, name: str) -> str | None:
         if self.bridge is None:
