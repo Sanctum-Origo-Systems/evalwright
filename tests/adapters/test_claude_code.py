@@ -20,7 +20,13 @@ import pytest
 
 from evalwright.adapters import claude_code, claude_config, claude_settings
 from evalwright.adapters.base import RunHandle, RunSpec, RunStatus, Usage
-from evalwright.adapters.claude_code import ClaudeCode, Recording, command, policy_hash
+from evalwright.adapters.claude_code import (
+    ClaudeCode,
+    Recording,
+    command,
+    policy_hash,
+    signed_in,
+)
 from evalwright.adapters.claude_config import launch_command, launch_env
 from evalwright.adapters.claude_settings import render_settings
 from evalwright.core.clock import FakeClock, SystemClock
@@ -855,6 +861,63 @@ def test_collect_reports_the_version_from_the_start_and_runs_nothing(run, launch
     result = adapter.collect(handle)
     assert (result.exit_code, result.usage) == (7, NO_USAGE)
     assert (len(calls), len(launched)) == (1, 1)
+
+
+# signed_in
+
+ENDPOINT_ENV = {"PROVIDER_SWITCH": "fox", "CLAUDE_CONFIG_DIR": "/example/other"}
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, True), (1, False)])
+def test_the_exit_code_of_auth_status_says_whether_there_is_a_login(run, printed, code, expected):
+    answer, calls = printed
+    answer[0] = (code, b"OUTPUT")
+    folder = HOME / "selftest/config"
+    assert signed_in(folder, HOME, PARENT_ENV, ENDPOINT_ENV) is expected
+    [(argv, kwargs)] = calls
+    assert argv == ["claude", "auth", "status"]
+    assert kwargs["timeout"] == 30
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["cwd"] == "/"
+
+    # What a run gets, but for the variables that name its own folder.
+    probe = replace(run, endpoint_env={**ENDPOINT_ENV, "CLAUDE_CONFIG_DIR": str(folder)})
+    expected_env = launch_env(probe, HOME, PARENT_ENV)
+    del expected_env["TMPDIR"], expected_env["CLAUDE_CODE_TMPDIR"]
+    assert kwargs["env"] == expected_env
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (FileNotFoundError(2, "No such file"), "cannot run .*: No such file"),
+        ((2, b"OUTPUT"), "ended with 2"),
+        ((-9, b"OUTPUT"), "ended with -9"),
+        (subprocess.TimeoutExpired("OUTPUT", 30, b"OUTPUT"), "over 30 s"),
+    ],
+    ids=["no-claude", "exit-code", "killed", "time-limit"],
+)
+def test_any_other_result_of_auth_status_is_an_error_of_one_line(printed, answer, message):
+    printed[0][0] = answer
+    with pytest.raises(RuntimeError, match=message) as raised:
+        signed_in(HOME / "selftest/config", HOME, PARENT_ENV, ENDPOINT_ENV)
+    assert len(str(raised.value).splitlines()) == 1
+    assert "OUTPUT" not in str(raised.value)
+    assert "fox" not in str(raised.value)
+
+
+def test_what_auth_status_prints_goes_nowhere(monkeypatch, capfd):
+    real_run, done = subprocess.run, []
+
+    def run(argv, **kwargs):
+        script = "import sys; print('OUTPUT'); print('OUTPUT', file=sys.stderr)"
+        done.append(real_run([sys.executable, "-c", script], **kwargs))
+        return done[-1]
+
+    monkeypatch.setattr(claude_code.subprocess, "run", run)
+    assert signed_in(HOME / "selftest/config", HOME, PARENT_ENV, {}) is True
+    assert (done[0].stdout, done[0].stderr) == (None, None)
+    assert capfd.readouterr() == ("", "")
 
 
 # self_test

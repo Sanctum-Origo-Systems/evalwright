@@ -37,6 +37,7 @@ _POLL_S = 0.02
 _LAUNCH_WAIT_S = 30  # for the launcher to record the process group
 _KILL_WAIT_S = 10  # for a group to be gone after SIGKILL
 _VERSION_WAIT_S = 30
+_LOGIN_WAIT_S = 30
 _DAEMON_WAIT_S = 5  # for each call that the self-test makes to the daemon
 
 # Stand-ins for what differs from run to run, so the policy hash doesn't depend on it.
@@ -99,6 +100,44 @@ def _tools_value(tools: tuple[str, ...]) -> str:
         elif "Bash" not in names:
             names.append("Bash")
     return ",".join(names)
+
+
+def signed_in(
+    config_dir: Path, home: Path, parent_env: Mapping[str, str], endpoint_env: Mapping[str, str]
+) -> bool:
+    """Whether Claude Code has a login in ``config_dir``, as a run with that folder would find it.
+
+    ``home`` is the evalwright home. Raises ``RuntimeError`` if that can't be found out. Its
+    message is one line. What the program prints may hold an email address, so it's never read.
+    """
+    own = {**endpoint_env, "CLAUDE_CONFIG_DIR": str(config_dir)}
+    try:
+        done = subprocess.run(
+            ["claude", "auth", "status"],
+            cwd="/",  # a run ignores the settings of a project in the current folder
+            env=_env_outside_a_run(home, parent_env, own),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_LOGIN_WAIT_S,
+        )
+    except OSError as error:
+        raise RuntimeError(f"cannot run claude auth status: {error.strerror}") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"claude auth status took over {_LOGIN_WAIT_S} s") from None
+    if done.returncode not in (0, 1):
+        raise RuntimeError(f"claude auth status ended with {done.returncode}")
+    return done.returncode == 0
+
+
+def _env_outside_a_run(
+    home: Path, parent_env: Mapping[str, str], endpoint_env: Mapping[str, str]
+) -> dict[str, str]:
+    """A run's environment, but for the variables that name the run's own folder."""
+    env = build_env(parent_env, home, home / "cache", endpoint_env)
+    for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+        del env[name]
+    return env
 
 
 @dataclass(frozen=True)
@@ -249,9 +288,7 @@ class ClaudeCode:
         """
         if self._recording is not None:
             return self._recording.version
-        env = build_env(self._parent_env, self._home, self._home / "cache", {})
-        for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
-            del env[name]  # a run's own folder, and this is no run
+        env = _env_outside_a_run(self._home, self._parent_env, {})
         try:
             done = subprocess.run(
                 ["claude", "--version"],
