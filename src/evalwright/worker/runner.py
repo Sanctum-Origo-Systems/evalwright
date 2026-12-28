@@ -17,7 +17,15 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from evalwright.adapters.base import Harness, RunHandle, RunSpec, Trajectory, Usage, to_jsonl
+from evalwright.adapters.base import (
+    Harness,
+    RunHandle,
+    RunSpec,
+    Trajectory,
+    Usage,
+    open_run_file,
+    to_jsonl,
+)
 from evalwright.adapters.sandbox_gate import SandboxGate, SandboxState
 from evalwright.adapters.trajectory_counters import summarize
 from evalwright.cli.client import ClientError
@@ -115,8 +123,10 @@ def run_attempt(
 
     If the lease is lost while the harness runs, the harness is stopped, and there is no evidence
     and no finish. An error or an interrupt while the harness runs stops the harness as well, even
-    if more interrupts follow, and is then raised. Any other error from the daemon or the harness
-    is raised, and so is one that leaves no valid evidence to send. Then the lease runs out.
+    if more interrupts follow, and is then raised. If the sandbox wasn't confirmed and the
+    harness's ``collect`` or ``trajectory`` fails, the finish has an empty usage and trajectory.
+    Any other error from the daemon or the harness is raised, and so is one that leaves no valid
+    evidence to send. Then the lease runs out.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
@@ -131,7 +141,7 @@ def run_attempt(
             clock,
             graders,
             started_at=started_at,
-            usage=Usage(None, None, None, None, None, None, harness_version=version),
+            usage=_no_usage(version),
             trajectory=_no_trajectory(),
             scope=None,
             outcome=outcome,
@@ -162,16 +172,24 @@ def run_attempt(
     if ctx.fixture:
         after = snapshot_scope(ctx.run_spec.task_dir)
         scope = {"schema": "scope.v1", "before": before, "after": after}
-    result = harness.collect(handle)
-    trajectory = _sendable(harness.trajectory(handle), timed_out=end.timed_out)
-    outcome, error_code = _classify(end, trajectory.summary, result.exit_code)
+    try:
+        result = harness.collect(handle)
+        exit_code, usage = result.exit_code, replace(result.usage, harness_version=version)
+        trajectory = harness.trajectory(handle)
+    except Exception:  # not logged: its text may quote the stream
+        if not end.sandbox_off:
+            raise
+        # Without its sandbox, the harness can have replaced the files that these are read from.
+        exit_code, usage, trajectory = None, _no_usage(version), _no_trajectory()
+    trajectory = _sendable(trajectory, timed_out=end.timed_out)
+    outcome, error_code = _classify(end, trajectory.summary, exit_code)
     _finish(
         ctx,
         daemon,
         clock,
         graders,
         started_at=started_at,
-        usage=replace(result.usage, harness_version=version),
+        usage=usage,
         trajectory=trajectory,
         scope=scope,
         outcome=outcome,
@@ -240,10 +258,11 @@ class _Sandbox:
     def _first_line(self) -> bytes | None:
         """The first line of the stream, or None while it isn't whole.
 
-        Raises ``ValueError`` if it's too long, and ``OSError`` if the stream can't be read.
+        Raises ``ValueError`` if it's too long, and ``OSError`` if the stream isn't a regular
+        file or can't be read.
         """
         try:
-            with self._stream.open("rb") as stream:
+            with open_run_file(self._stream) as stream:
                 line = stream.readline(_MAX_LINE + 1)
         except FileNotFoundError:
             return None
@@ -539,8 +558,13 @@ def _add_file(task_dir: Path | None, evidence_dir: Path, name: str, data: bytes)
             raise
 
 
+def _no_usage(harness_version: str) -> Usage:
+    """The usage of a run that reported none."""
+    return Usage(None, None, None, None, None, None, harness_version=harness_version)
+
+
 def _no_trajectory() -> Trajectory:
-    """The trajectory of a harness that was never started."""
+    """The trajectory of a harness that was never started, or whose stream can't be read."""
     # The store has no source for "none", and Claude Code's is the only adapter.
     return Trajectory((), summary=summarize([], [], source="claude_stream", complete=0))
 

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from evalwright.adapters.base import UNAVAILABLE, Trajectory, Usage
+from evalwright.adapters.base import UNAVAILABLE, Trajectory, Usage, open_run_file
 from evalwright.adapters.redact import redact_args
 from evalwright.adapters.trajectory_counters import Call, add_retries, summarize
 from evalwright.core.errors import ErrorCode
@@ -135,9 +135,13 @@ def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
 
 
 def _read_file(path: Path) -> list[_Line]:
-    """The lines of a file. A missing one has none: the first hook to fire creates its file."""
+    """The lines of a file. A missing one has none: the first hook to fire creates its file.
+
+    Raises ``OSError`` if it isn't a regular file or can't be read.
+    """
     try:
-        data = path.read_bytes()
+        with open_run_file(path) as file:
+            data = file.read()
     except FileNotFoundError:
         data = b""
     return _read(data)

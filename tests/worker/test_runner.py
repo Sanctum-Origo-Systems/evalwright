@@ -19,7 +19,15 @@ from pathlib import Path
 
 import pytest
 
-from evalwright.adapters.base import RunSpec, RunStatus, SelfTestReport, Trajectory, Usage
+from evalwright.adapters.base import (
+    RunResult,
+    RunSpec,
+    RunStatus,
+    SelfTestReport,
+    Trajectory,
+    Usage,
+)
+from evalwright.adapters.claude_stream import read_usage, to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.sandbox_gate import SandboxGate
 from evalwright.cli.client import ClientError, DaemonNotRunningError
@@ -1795,6 +1803,90 @@ def test_a_stream_that_cannot_be_read_counts_as_no_sandbox(attempt):
 
     attempt.on_wait = on_wait
     assert_sandbox_off(attempt, 3)
+
+
+def replace_stream(stream: Path, kind: str) -> None:
+    """Put something that isn't a readable regular file in place of the stream."""
+    stream.unlink()
+    if kind == "folder":
+        stream.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(stream)
+    elif kind == "link":
+        other = stream.with_name("other.jsonl")
+        other.write_text(f"{SANDBOX_IS_ON}\n")
+        stream.symlink_to(other)
+    else:
+        stream.symlink_to("/dev/zero")
+
+
+@pytest.mark.parametrize("kind", ["folder", "fifo", "link", "endless"])
+def test_a_replaced_stream_still_ends_with_one_sandbox_off_finish(attempt, monkeypatch, kind):
+    """The harness reads its stream in collect and trajectory, as the real adapter does."""
+    stream = needs_sandbox(attempt)
+    stops_with_its_group(attempt)
+    hooks = attempt.task_dir / "run/hooks.jsonl"
+    monkeypatch.setattr(
+        attempt.harness, "collect", lambda h: RunResult(None, read_usage(stream, "1.0"), stream)
+    )
+    monkeypatch.setattr(attempt.harness, "trajectory", lambda h: to_trajectory(stream, hooks))
+    attempt.on_wait = lambda elapsed: elapsed == 3 and replace_stream(stream, kind)
+    finish = assert_sandbox_off(attempt, 3)
+    assert finish["trajectory"]["complete"] == 0
+
+
+@pytest.mark.parametrize("method", ["collect", "trajectory"])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_run_without_a_sandbox_that_cannot_be_read_has_an_empty_usage(
+    attempt, capfd, caplog, method, timed_out
+):
+    caplog.set_level(0)
+    needs_sandbox(attempt, *([] if timed_out else [SANDBOX_IS_OFF]))
+    if timed_out:
+        never_ends(attempt, 20)
+    read = getattr(attempt.harness, method)
+    setattr(attempt.harness, method, raise_once(read, ValueError(MARKER)))
+    finish = assert_sandbox_off(attempt, 20 if timed_out else 0)
+    usage = finish["usage"]
+    assert usage.pop("harness_version") == "1.2.3"
+    assert set(usage.values()) == {None}
+    assert finish["trajectory"]["complete"] == 0
+    assert finish["trajectory"]["caps_hit"] == ("wall_clock" if timed_out else None)
+    assert MARKER not in json.dumps(finish)
+    assert MARKER not in "".join([*capfd.readouterr(), caplog.text])
+    assert all(MARKER.encode() not in (data or b"") for data in tree(attempt.home).values())
+
+
+def confirmed(attempt: Attempt) -> None:
+    needs_sandbox(attempt, SANDBOX_IS_ON)
+
+
+def confirmed_and_cancelled(attempt: Attempt) -> None:
+    confirmed(attempt)
+    cancelled_later(attempt)
+
+
+def confirmed_and_timed_out(attempt: Attempt) -> None:
+    confirmed(attempt)
+    never_ends(attempt, 20)
+
+
+@pytest.mark.parametrize("method", ["collect", "trajectory"])
+@pytest.mark.parametrize(
+    ("make", "error"),
+    [
+        (normal, OSError),
+        (confirmed, OSError),
+        (confirmed_and_cancelled, OSError),
+        (confirmed_and_timed_out, OSError),
+        (sandbox_off, KeyboardInterrupt),
+    ],
+)
+def test_any_other_error_while_the_run_is_read_is_raised(attempt, make, error, method):
+    make(attempt)
+    raised = error("fictitious")
+    setattr(attempt.harness, method, raise_once(getattr(attempt.harness, method), raised))
+    assert_raised(attempt, raised)
 
 
 @pytest.mark.parametrize("line_end", ["", "\n"])
