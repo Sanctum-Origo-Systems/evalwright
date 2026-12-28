@@ -4,6 +4,7 @@ import ast
 import compileall
 import json
 import shutil
+import sys
 from importlib.resources import files
 from importlib.util import module_from_spec, resolve_name, spec_from_file_location
 from pathlib import Path
@@ -114,7 +115,9 @@ def test_an_installed_package_fetches_its_own_fixture(tmp_path):
     _assert_fetches_the_fixture(driver, tmp_path / "work")
 
 
-def test_bytecode_from_the_installer_is_ignored_and_not_fetched(tmp_path):
+def test_bytecode_from_the_installer_is_ignored_and_not_fetched(tmp_path, monkeypatch):
+    # PYTHONPYCACHEPREFIX, which the mutation check sets, would put it elsewhere.
+    monkeypatch.setattr(sys, "pycache_prefix", None)
     package = _copy_package(tmp_path / "lib" / "site-packages")
     assert compileall.compile_dir(package / "fixtures", quiet=1)
     assert list((package / "fixtures").rglob("*.pyc"))
@@ -145,7 +148,9 @@ def test_the_fixtures_of_a_project_that_holds_the_package_are_not_served(tmp_pat
     _assert_fetches_the_fixture(driver, tmp_path / "work")
 
 
-def test_bytecode_in_the_suite_of_a_checkout_is_refused(tmp_path):
+def test_bytecode_in_the_suite_of_a_checkout_is_refused(tmp_path, monkeypatch):
+    # PYTHONPYCACHEPREFIX, which the mutation check sets, would put it elsewhere.
+    monkeypatch.setattr(sys, "pycache_prefix", None)
     suite = shutil.copytree(SUITE, tmp_path / "evals" / "fixtures")
     assert compileall.compile_dir(suite, quiet=1)
     check = _registered_driver(_copy_package(tmp_path / "src")).probe(FIXTURE_URL)
