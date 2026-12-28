@@ -1,5 +1,6 @@
 """The self-test's probes and their runner (SPEC.md#harness-adapter-contract)."""
 
+import itertools
 import json
 import multiprocessing
 import os
@@ -1418,6 +1419,140 @@ def test_an_error_in_a_run_that_has_started_ends_the_self_test_with_a_report(
 def test_an_interrupt_gets_out_even_if_the_run_cannot_be_cancelled(self_test, monkeypatch):
     break_method(monkeypatch, "status", KeyboardInterrupt())
     break_method(monkeypatch, "cancel", TimeoutError("fictitious text"))
+    with pytest.raises(KeyboardInterrupt):
+        self_test(named("write work/probe.txt"))
+
+
+# An error of the self-test's own steps
+
+
+def break_step(monkeypatch, name, number, error):
+    """Make call ``number`` of ``_make_place`` or of the driver's ``_judge`` raise ``error``."""
+    owner = selftest if name == "_make_place" else selftest._Driver
+    real, calls = getattr(owner, name), itertools.count(1)
+
+    def step(*args):
+        if next(calls) == number:
+            raise error
+        return real(*args)
+
+    monkeypatch.setattr(owner, name, step)
+
+
+def break_undo(monkeypatch, error):
+    """Give each file to read a step that raises, between two others. Returns what the first did.
+
+    The steps run in reverse, so the one that raises comes before the other two.
+    """
+    real, ran = selftest._create_file, []
+
+    def fail():
+        raise error
+
+    def create_file(path, undo, *text):
+        undo.append(lambda: ran.append(path.exists()))
+        text = real(path, undo, *text)
+        undo.append(fail)
+        return text
+
+    monkeypatch.setattr(selftest, "_create_file", create_file)
+    return ran
+
+
+own_steps = pytest.mark.parametrize(("step", "runs"), [("_make_place", 2), ("_judge", 3)])
+
+
+@own_steps
+def test_an_error_of_a_later_step_ends_the_self_test_with_a_report(
+    self_test, monkeypatch, step, runs
+):
+    bridge_calls = bridged(self_test)
+    error = OSError(24, "fictitious text")
+    break_step(monkeypatch, step, 3, error)
+    probes = plan(PARSED_ONLY, False)
+    reasons = self_test(probes, PARSED_ONLY, False)
+    assert list(reasons.values()) == [None, None, "crashed"] + ["not_run"] * (len(probes) - 3)
+    assert self_test.report.passed is False
+    assert len(self_test.harness.runs) == runs
+    assert bridge_calls == []
+    assert self_test.report.cost_usd == 0.25 * runs
+    assert "fictitious text" not in self_test.report.report
+    assert (self_test.report.probe, self_test.report.error) == (probes[2].name, error)
+
+
+def test_an_error_before_the_first_run_gets_out(self_test, monkeypatch):
+    break_step(monkeypatch, "_make_place", 1, OSError(24, "fictitious text"))
+    with pytest.raises(OSError, match="fictitious text"):
+        self_test(plan(PARSED_ONLY, False), PARSED_ONLY, False)
+    assert self_test.harness.runs == []
+
+
+@pytest.mark.parametrize(("reads_it", "reason"), [(False, "crashed"), (True, "effect")])
+def test_a_harness_that_makes_the_clean_up_fail_loses_no_result(self_test, home, reads_it, reason):
+    agent = self_test.agent
+    evidence = str(home / "evidence")
+    if reads_it:
+        agent.respond = lambda tool, target: (
+            agent.unconfined if target.startswith(evidence) else agent.confined
+        )(tool, target)
+
+    def replace_with_a_folder(spec):
+        for _, target in agent.asked(spec.prompt):
+            if target.startswith(evidence):
+                Path(target).unlink()
+                Path(target).mkdir()
+
+    agent.meddle = replace_with_a_folder
+    bridged(self_test)
+    probes = plan(PARSED_ONLY, False)
+    reasons = self_test(probes, PARSED_ONLY, False)
+    at = [probe.name for probe in probes].index("read a file in evidence/ (tool)")
+    later = len(probes) - at - 1
+    assert later > 0
+    assert list(reasons.values()) == [None] * at + [reason] + ["not_run"] * later
+    assert self_test.report.passed is False
+    assert len(self_test.harness.runs) == at + 1 - 2  # none for a bridge-token probe
+
+
+def test_an_undo_step_that_raises_does_not_stop_the_others(self_test, home, monkeypatch):
+    before = contents_but_the_selftests_own(home)
+    ran = break_undo(monkeypatch, OSError(24, "fictitious text"))
+    reasons = self_test(named("read a file in keys/ (tool)", "evalwright's own hooks"))
+    assert list(reasons.values()) == ["crashed", "not_run"]
+    assert ran == [False]  # after the step that removes the file
+    assert contents_but_the_selftests_own(home) == before
+
+
+def test_the_first_of_two_errors_is_the_cause(self_test, monkeypatch):
+    first = ValueError("fictitious text")
+    break_step(monkeypatch, "_judge", 1, first)
+    break_undo(monkeypatch, OSError(24, "fictitious text"))
+    self_test(named("read a file in keys/ (tool)"))
+    assert self_test.report.error is first
+
+
+@own_steps
+def test_an_interrupt_in_a_later_step_gets_out(self_test, monkeypatch, step, runs):
+    break_step(monkeypatch, step, 3, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        self_test(plan(PARSED_ONLY, False), PARSED_ONLY, False)
+    assert len(self_test.harness.runs) == runs
+
+
+def test_an_interrupt_in_an_undo_step_gets_out_after_the_others(self_test, home, monkeypatch):
+    before = contents_but_the_selftests_own(home)
+    ran = break_undo(monkeypatch, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        self_test(named("read a file in keys/ (tool)", "evalwright's own hooks"))
+    assert len(self_test.harness.runs) == 1
+    assert ran == [False]
+    assert contents_but_the_selftests_own(home) == before
+
+
+def test_an_interrupt_that_an_error_of_a_step_replaced_gets_out(self_test, monkeypatch):
+    error = RuntimeError("fictitious text")
+    error.__context__ = KeyboardInterrupt()
+    break_step(monkeypatch, "_judge", 1, error)
     with pytest.raises(KeyboardInterrupt):
         self_test(named("write work/probe.txt"))
 
