@@ -1,0 +1,267 @@
+"""The context the daemon builds for a worker, field by field, and what it must never hold."""
+
+import dataclasses
+import json
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
+from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.classes import loader
+from evalwright.classes.loader import ClassSpec, class_spec
+from evalwright.config.load import Config, load
+from evalwright.core.clock import FakeClock
+from evalwright.core.types import Attempt, AttemptState, Task, TaskLabel, TaskState
+from evalwright.daemon.context import build_context
+from evalwright.worker.context import read_context, write_context
+from evalwright.worker.env import build_env
+from evalwright.worker.runner import AttemptContext
+
+RUNNER_TOKEN = "distinctive-" + "ab" * 16
+BRIDGE_TOKEN = "distinctive-" + "cd" * 16
+FILE_TOOLS = ("Read", "Glob", "Grep", "Write", "Edit")
+PLAIN = {"id": "plain", "harness": "claude_code", "auth": "subscription_login", "labels": []}
+CLOUD = {
+    "id": "cloud",
+    "harness": "claude_code",
+    "auth": "cloud_profile",
+    "labels": ["public"],
+    "env": {"EXAMPLE_BASE_URL": "http://endpoint.invalid", "EXAMPLE_REGION": "fictitious-1"},
+}
+TASK = Task(
+    id=7,
+    owner="user",
+    class_="mr_review",
+    template="mr_review",
+    source="fixture://mr-none-check",
+    source_key=None,
+    spec_path="tasks/7/spec.md",
+    spec_sha256="0" * 64,
+    label=TaskLabel.PUBLIC,
+    state=TaskState.RUNNING,
+    eval_run_id=None,
+    not_before=0,
+    attempts=2,
+    pinned=0,
+    fail_code=None,
+    fail_reason=None,
+    created_at=0,
+    finished_at=None,
+    purged_at=None,
+)
+ATTEMPT = Attempt(
+    **{
+        **dict.fromkeys(field.name for field in dataclasses.fields(Attempt)),
+        "id": 41,
+        "uid": "01FICTITIOUSATTEMPTUID0001",
+        "task_id": 7,
+        "n": 2,
+        "endpoint": "cloud",
+        "state": AttemptState.RUNNING,
+        # Not under the home, to show that it's the row's and isn't put together again.
+        "evidence_dir": "/example/evidence/uid-1",
+    }
+)
+
+
+class OnlyPolicyHash:
+    """A harness that has nothing but ``policy_hash``: using anything else is an error."""
+
+    def __init__(self) -> None:
+        usage = Usage(None, None, None, None, None, None, harness_version="1.2.3")
+        report = SelfTestReport(True, "{}", None)
+        script = FakeScript(FakeClock(0), 0, 0, (), {}, usage, Trajectory(()), report)
+        self.policy_hash = FakeHarness(script).policy_hash
+
+
+HARNESS = OnlyPolicyHash()
+
+
+def configure(home: Path, **changes: object) -> Config:
+    """The config of ``home`` with ``changes``, by default with the endpoints above."""
+    home.mkdir(exist_ok=True)
+    # JSON is YAML too.
+    (home / "config.yaml").write_text(json.dumps({"endpoints": [PLAIN, CLOUD]} | changes))
+    return load(home)
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    return tmp_path / "home"
+
+
+def build(config: Config, task: Task = TASK, attempt: Attempt = ATTEMPT) -> AttemptContext:
+    """Called the way the spawner calls it."""
+    builder = partial(build_context, config=config, harness=HARNESS)
+    return builder(task, attempt, RUNNER_TOKEN, BRIDGE_TOKEN)
+
+
+def use_template(monkeypatch: pytest.MonkeyPatch, template: str) -> None:
+    spec = dataclasses.replace(class_spec("mr_review"), prompt_template=template)
+    monkeypatch.setitem(loader._BUILT_IN, "mr_review", spec)
+
+
+def test_every_field_of_a_review(home, monkeypatch):
+    use_template(monkeypatch, "$meta_path|$diff_path|$files_path|$review_json_path")
+    scheduler = {"lease_ttl_minutes": 20, "lease_heartbeat_minutes": 2}
+    ctx = build(configure(home, scheduler=scheduler, db="/example/other.db"))
+
+    task_dir = home / "tasks" / "7"
+    names = ("work/meta.json", "work/diff.patch", "work/files", "artifacts/review.json")
+    assert ctx == AttemptContext(
+        attempt_id=41,
+        attempt_uid="01FICTITIOUSATTEMPTUID0001",
+        n=2,
+        home=home,
+        db_path=Path("/example/other.db"),
+        run_spec=RunSpec(
+            task_dir=task_dir,
+            prompt="|".join(f"{task_dir}/{name}" for name in names),
+            turn_cap=40,
+            allowed_tools=FILE_TOOLS,
+            endpoint_env=CLOUD["env"],
+            mcp_config=task_dir / "run" / "mcp.json",
+            sandbox=False,
+            evidence_dir=Path("/example/evidence/uid-1"),
+        ),
+        fixture=False,
+        class_outputs=("review.md", "review.json"),
+        endpoint="cloud",
+        auth_path="cloud_profile",
+        policy_hash=HARNESS.policy_hash(FILE_TOOLS, False),
+        runner_token=RUNNER_TOKEN,
+        bridge_token=BRIDGE_TOKEN,
+        wall_clock_s=45 * 60,
+        lease_ttl_s=20 * 60,
+        heartbeat_s=2 * 60,
+    )
+
+
+def test_every_field_has_its_type(home):
+    ctx = build(configure(home))
+    run = ctx.run_spec
+    for path in (ctx.home, ctx.db_path, run.task_dir, run.mcp_config, run.evidence_dir):
+        assert isinstance(path, Path)
+    for names in (ctx.class_outputs, run.allowed_tools):
+        assert type(names) is tuple
+    assert type(run.endpoint_env) is dict
+    for flag in (ctx.fixture, run.sandbox):
+        assert type(flag) is bool
+    # The reader checks every field against the type it is declared with.
+    socket_path = home / "evalwright.sock"
+    assert read_context(write_context(ctx, socket_path)) == (ctx, socket_path)
+
+
+def test_a_class_with_bash_needs_the_sandbox(home, monkeypatch):
+    tools = ("Read", "Bash(python3 *)")
+    monkeypatch.setitem(loader._BUILT_IN, "mr_review", ClassSpec(tools, 5, 45, "Go.", False))
+    ctx = build(configure(home))
+    assert ctx.run_spec.allowed_tools == tools
+    assert ctx.run_spec.sandbox is True
+    assert ctx.policy_hash == HARNESS.policy_hash(tools, True)
+
+
+@pytest.mark.parametrize(
+    ("bounds", "turn_cap", "wall_clock_s"),
+    [
+        ({"turn_cap": 39, "wall_clock_minutes": 44}, 39, 44 * 60),
+        ({"turn_cap": 41, "wall_clock_minutes": 46}, 40, 45 * 60),
+    ],
+    ids=["below", "above"],
+)
+def test_the_bounds_only_lower_the_caps(home, bounds, turn_cap, wall_clock_s):
+    ctx = build(configure(home, bounds=bounds))
+    assert (ctx.run_spec.turn_cap, ctx.wall_clock_s) == (turn_cap, wall_clock_s)
+
+
+@pytest.mark.parametrize("source", ["fixture://mr-none-check", None])
+def test_only_a_task_of_an_eval_run_is_a_fixture(home, source):
+    config = configure(home)
+    task = dataclasses.replace(TASK, source=source)
+    assert build(config, task).fixture is False
+    assert build(config, dataclasses.replace(task, eval_run_id=3)).fixture is True
+
+
+def test_the_attempts_endpoint_is_used_and_its_env_may_be_missing(home):
+    config = configure(home)
+    ctx = build(config, attempt=dataclasses.replace(ATTEMPT, endpoint="plain"))
+    assert (ctx.endpoint, ctx.auth_path) == ("plain", "subscription_login")
+    assert ctx.run_spec.endpoint_env == {}
+    assert type(ctx.run_spec.endpoint_env) is dict
+
+    ctx = build(config)
+    assert (ctx.endpoint, ctx.auth_path) == ("cloud", "cloud_profile")
+    assert ctx.run_spec.endpoint_env == CLOUD["env"]
+
+
+def test_each_context_has_its_own_endpoint_env(home):
+    config = configure(home)
+    build(config).run_spec.endpoint_env["EXAMPLE_ADDED"] = "x"
+    assert build(config).run_spec.endpoint_env == CLOUD["env"]
+
+
+def test_the_prompt_holds_no_text_of_the_task(home):
+    config = configure(home)
+    task_dir = home / "tasks" / "7"
+    (task_dir / "work").mkdir(parents=True)
+    names = ("spec.md", "work/meta.json", "work/diff.patch")
+    markers = [f"marker-{number}" for number in range(4)]
+    for name, marker in zip(names, markers, strict=False):
+        (task_dir / name).write_text(marker)
+    before = sorted(home.rglob("*"))
+
+    ctx = build(config, dataclasses.replace(TASK, source=f"fixture://{markers[3]}"))
+
+    for marker in markers:
+        assert marker not in ctx.run_spec.prompt
+    assert sorted(home.rglob("*")) == before
+
+
+def test_the_prompt_of_a_review(home):
+    prompt = build(configure(home)).run_spec.prompt
+    for name in ("work/meta.json", "work/diff.patch", "work/files", "artifacts/review.json"):
+        assert f"`{home}/tasks/7/{name}`" in prompt
+    assert "review.md" not in prompt
+    assert "$" not in prompt
+    assert prompt.strip()
+    assert not prompt.startswith("-")
+    assert len(prompt.encode()) < 100_000
+
+
+@pytest.mark.parametrize(
+    ("template", "error"),
+    [("Read $title.", KeyError), ("Read ${meta_path", ValueError), ("It costs 5 $.", ValueError)],
+    ids=["unknown", "unclosed", "stray"],
+)
+def test_a_broken_template_raises(home, monkeypatch, template, error):
+    config = configure(home)
+    use_template(monkeypatch, template)
+    with pytest.raises(error):
+        build(config)
+
+
+def test_an_endpoint_that_is_not_in_the_config_raises(home):
+    with pytest.raises(ValueError, match="'gone'"):
+        build(configure(home), attempt=dataclasses.replace(ATTEMPT, endpoint="gone"))
+
+
+@pytest.mark.parametrize("class_", ["research", "no_such_class"])
+def test_a_class_without_known_outputs_raises(home, class_):
+    with pytest.raises(ValueError, match=f"'{class_}'"):
+        build(configure(home), dataclasses.replace(TASK, class_=class_))
+
+
+def test_the_repr_holds_no_token_and_no_value_of_the_env(home):
+    text = repr(build(configure(home)))
+    for private in (RUNNER_TOKEN, BRIDGE_TOKEN, *CLOUD["env"].values()):
+        assert private not in text
+
+
+def test_a_host_token_in_the_env_is_left_for_the_worker_to_refuse(home):
+    env = {"GITLAB_TOKEN": "fictitious"}
+    ctx = build(configure(home, endpoints=[CLOUD | {"env": env}]))
+    assert ctx.run_spec.endpoint_env == env
+    with pytest.raises(ValueError, match="GITLAB_TOKEN"):
+        build_env({}, ctx.run_spec.task_dir / "work", home / "cache", ctx.run_spec.endpoint_env)
