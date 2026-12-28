@@ -12,20 +12,32 @@ import subprocess
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
-from evalwright.adapters.base import RunHandle, RunResult, RunSpec, RunStatus, Trajectory
+from evalwright.adapters import selftest
+from evalwright.adapters.base import (
+    RunHandle,
+    RunResult,
+    RunSpec,
+    RunStatus,
+    SelfTestReport,
+    Trajectory,
+)
 from evalwright.adapters.claude_settings import is_parsed_only, render_settings
 from evalwright.adapters.claude_stream import read_usage, to_trajectory
+from evalwright.cli.client import call, load_config
 from evalwright.cli.launch import process_start_time
 from evalwright.core.clock import Clock
+from evalwright.daemon.bridge_probe import probe_bridge_token
 from evalwright.worker.env import build_env
 
 _POLL_S = 0.02
 _LAUNCH_WAIT_S = 30  # for the launcher to record the process group
 _KILL_WAIT_S = 10  # for a group to be gone after SIGKILL
 _VERSION_WAIT_S = 30
+_DAEMON_WAIT_S = 5  # for each call that the self-test makes to the daemon
 
 # Stand-ins for what differs from run to run, so the policy hash doesn't depend on it.
 _ANY_TASK = Path("/TASK_DIR")
@@ -197,6 +209,24 @@ class ClaudeCode:
         """
         run, _ = self._runs[h]
         run.cancel(grace_s)
+
+    def self_test(self, home: Path, tools: tuple[str, ...], sandbox: bool) -> SelfTestReport:
+        """Check that the confinement policy for these tools holds, with real runs.
+
+        Raises ``ConfigError``, with nothing started, if the config of ``home`` is wrong, and
+        ``SelfTestError`` if another self-test is running.
+        """
+        return selftest.run(
+            self,
+            home,
+            selftest.plan(tools, sandbox),
+            self._clock,
+            tools=tools,
+            sandbox=sandbox,
+            call=partial(call, config=load_config(home), timeout=_DAEMON_WAIT_S),
+            wait=self._sleep,
+            bridge=partial(probe_bridge_token, self._clock),
+        )
 
     def policy_hash(self, tools: tuple[str, ...], sandbox: bool) -> str:
         """What the module's ``policy_hash`` returns."""
