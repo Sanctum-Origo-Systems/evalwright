@@ -212,6 +212,80 @@ def test_missing_permissions_stop_nothing(tmp_path, mode):
     assert os.listdir(tmp_path) == []
 
 
+@pytest.mark.parametrize("path", ["a", "b/c"])
+def test_a_folder_that_becomes_a_symlink_before_its_chmod_stops_nothing(
+    tmp_path, monkeypatch, path
+):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o750)
+    (outside / "file").write_bytes(b"data")
+    entry = tmp_path / NAME
+    for name in ("a", "b/c", "d/e"):
+        (entry / name).mkdir(parents=True)
+        (entry / name).parent.joinpath("file").write_bytes(b"data")
+    (entry / path).chmod(0o500)
+    swapped = (entry / path).stat().st_ino
+    real = os.chmod
+
+    def chmod(name, mode, *, dir_fd, follow_symlinks):
+        if os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino == swapped:
+            os.rmdir(name, dir_fd=dir_fd)
+            os.symlink(outside, name, dir_fd=dir_fd)
+        real(name, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == ["outside"]
+    assert (outside / "file").read_bytes() == b"data"
+    assert outside.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.parametrize("path", ["a", "b/c"])
+def test_a_folder_that_becomes_a_hard_link_leaves_the_mode_of_the_file(tmp_path, monkeypatch, path):
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"data")
+    outside.chmod(0o640)
+    entry = tmp_path / NAME
+    for name in ("a", "b/c"):
+        (entry / name).mkdir(parents=True)
+    (entry / "file").write_bytes(b"data")
+    swapped = (entry / path).stat().st_ino
+    real = os.stat
+
+    def stat(name, **options):
+        status = real(name, **options)
+        if status.st_ino == swapped and "dir_fd" in options:
+            os.rmdir(name, dir_fd=options["dir_fd"])
+            os.link(outside, name, dst_dir_fd=options["dir_fd"])
+        return status
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", stat)
+        remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == ["outside"]
+    assert outside.stat().st_mode & 0o777 == 0o640
+
+
+def test_a_folder_whose_owner_has_all_rights_keeps_its_mode(tmp_path, monkeypatch):
+    """No chmod by name, so none that could hit what has just taken the folder's place."""
+    entry = tmp_path / NAME
+    modes = {"all": 0o755, "no-read": 0o300, "no-write": 0o500, "no-search": 0o600}
+    for name, mode in modes.items():
+        (entry / name).mkdir(parents=True)
+        (entry / name).chmod(mode)
+    real, changed = os.chmod, []
+
+    def chmod(name, mode, **options):
+        changed.append(name)
+        real(name, mode, **options)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+    assert sorted(changed) == ["no-read", "no-search", "no-write"]
+
+
 def test_names_like_those_of_moved_folders_may_be_taken(tmp_path):
     entry = tmp_path / NAME
     (entry / ".moved-1/inner/.moved-1").mkdir(parents=True)
@@ -335,13 +409,17 @@ def test_an_error_that_a_later_pass_gets_past_is_not_raised(tmp_path, monkeypatc
 def test_a_folder_of_another_user_goes_if_it_can(tmp_path, monkeypatch, function):
     """Its mode can't be changed, and it can't be moved, but it's empty."""
     (tmp_path / NAME / "a/empty").mkdir(parents=True)
+    (tmp_path / NAME / "a/empty").chmod(0o500)  # with all rights, no chmod would be tried
+    refused = []
 
     def refuse(*args, **options):
+        refused.append(args[0])
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
     monkeypatch.setattr(os, function, refuse)
     remove_entry(tmp_path, NAME)
     assert os.listdir(tmp_path) == []
+    assert "empty" in refused
 
 
 @pytest.mark.parametrize("function", ["unlink", "rmdir"])

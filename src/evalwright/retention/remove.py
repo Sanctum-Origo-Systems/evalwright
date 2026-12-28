@@ -9,6 +9,7 @@ This module knows nothing about tasks. Names are as ``os.listdir`` gives them, s
 UTF-8 works too.
 """
 
+import errno
 import os
 import stat
 from collections.abc import Iterable, Iterator
@@ -155,9 +156,15 @@ class _Removal:
         self._progress = True
 
     def _own(self, parent: int, name: str) -> None:
-        """Give a folder mode 0700. If that fails, its own mode may still be enough."""
+        """Give a folder mode 0700 if its owner lacks a right. If that fails, its own may do."""
         with self._noting_errors():
-            os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
+            mode = _lstat(parent, name).st_mode
+            if not stat.S_ISDIR(mode) or mode & 0o700 == 0o700:
+                return  # by its name, chmod could hit what has just taken the folder's place
+            try:
+                os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
+            except ValueError:  # how Python on Linux says that it's a symlink by now
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP)) from None
 
     @contextmanager
     def _open_own(self, parent: int, name: str) -> Iterator[int]:
