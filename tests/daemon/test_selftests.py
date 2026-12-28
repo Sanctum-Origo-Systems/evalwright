@@ -1,0 +1,119 @@
+"""The stored self-test results (SPEC.md#harness-adapter-contract)."""
+
+import hashlib
+import stat
+from contextlib import closing
+
+import pytest
+
+from evalwright.adapters.base import SelfTestReport
+from evalwright.core.clock import FakeClock
+from evalwright.daemon.selftests import SelfTestKey, latest_passed, record, record_sandbox_off
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore
+
+KEY = SelfTestKey("claude-max", "1.2.3", "ab" * 32, "subscription_login")
+PASSING = SelfTestReport(True, '{"probes": [{"name": "é", "held": true}]}', 0.5)
+PASSING_BYTES = '{"probes":[{"held":true,"name":"é"}]}'.encode()
+FAILING = SelfTestReport(False, '{"probes": [{"name": "é", "held": false}]}', 0.5)
+
+
+@pytest.fixture
+def clock():
+    return FakeClock(1000)
+
+
+@pytest.fixture
+def store(tmp_path, clock):
+    with closing(db.connect(tmp_path / "evalwright.db")) as conn:
+        db.migrate(conn)
+        yield SqliteStore(conn, clock)
+
+
+def rows(store):
+    return store.conn.execute(
+        "SELECT endpoint, harness_version, policy_hash, auth_path, passed, report_sha256, "
+        "cost_usd, at FROM selftests ORDER BY id"
+    ).fetchall()
+
+
+def test_record_adds_one_row_and_saves_the_canonical_report(store, tmp_path):
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    [path] = (tmp_path / "selftest").iterdir()  # nothing temporary is left
+    assert path.read_bytes() == PASSING_BYTES
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    sha256 = hashlib.sha256(PASSING_BYTES).hexdigest()
+    assert path.name == f"{sha256}.json"
+    assert rows(store) == [(*KEY, 1, sha256, 0.25, 1000)]
+
+
+def test_a_failing_report_is_a_row_that_did_not_pass(store, tmp_path):
+    record(store, *KEY, FAILING, 0.25, home=tmp_path)
+    [row] = rows(store)
+    assert row[4] == 0
+
+
+def test_an_unreported_cost_is_null(store, tmp_path):
+    record(store, *KEY, PASSING, None, home=tmp_path)
+    [row] = rows(store)
+    assert row[6] is None
+
+
+def test_the_same_report_twice_is_two_rows_and_one_file(store, tmp_path):
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert len(rows(store)) == 2
+    assert len(list((tmp_path / "selftest").iterdir())) == 1
+
+
+def test_a_report_that_cannot_be_saved_adds_no_row(store, tmp_path):
+    (tmp_path / "selftest").write_text("Not a folder.\n")
+    with pytest.raises(OSError):
+        record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert rows(store) == []
+
+
+def test_record_sandbox_off_adds_a_free_failing_row(store):
+    record_sandbox_off(store, KEY, 7)
+    sha256 = hashlib.sha256(b'{"attempt":7,"reason":"SANDBOX_OFF"}').hexdigest()
+    assert rows(store) == [(*KEY, 0, sha256, 0.0, 1000)]
+
+
+def test_only_the_newest_row_counts(store, clock, tmp_path):
+    assert latest_passed(store, KEY) is False
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert latest_passed(store, KEY) is True
+    clock.advance(60)
+    record_sandbox_off(store, KEY, 7)
+    assert latest_passed(store, KEY) is False
+    clock.advance(60)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert latest_passed(store, KEY) is True
+
+
+@pytest.mark.parametrize("seconds", [0, -60], ids=["same-second", "clock-set-back"])
+def test_the_newest_row_is_the_one_inserted_last(store, clock, tmp_path, seconds):
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    clock.advance(seconds)
+    record_sandbox_off(store, KEY, 7)
+    assert latest_passed(store, KEY) is False
+    clock.advance(seconds)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert latest_passed(store, KEY) is True
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"endpoint": "other"},
+        {"harness_version": "1.2.4"},
+        {"policy_hash": "cd" * 32},
+        {"auth_path": "cloud_profile"},
+    ],
+    ids=lambda other: next(iter(other)),
+)
+def test_a_row_counts_only_for_exactly_its_key(store, tmp_path, other):
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)
+    assert latest_passed(store, KEY._replace(**other)) is False
+    record_sandbox_off(store, KEY._replace(**other), 7)
+    assert latest_passed(store, KEY) is True

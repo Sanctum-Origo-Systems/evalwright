@@ -1,5 +1,6 @@
 """Claude Code's stream and hook lines as trajectory lines. The streams are synthetic."""
 
+import gc
 import json
 import os
 import re
@@ -241,21 +242,30 @@ def test_one_event_can_end_more_than_one_turn(build):
 
 
 def test_the_time_grows_in_proportion_to_the_number_of_events(build):
-    def seconds(turns):
-        """The least CPU time of a few runs: other work on the machine can only add to it."""
+    def stream(turns):
         lines = []
         for n in range(turns):
             lines.append(json.dumps(_assistant(f"m{n}", _call(f"c{n}", command="ls"))))
             lines.append(json.dumps(_user(_result(f"c{n}"))))
-        times = []
-        for _ in range(3):
-            start = time.process_time()
-            build(*lines)
-            times.append(time.process_time() - start)
-        return min(times)
+        return lines
 
+    def seconds(lines):
+        start = time.process_time()
+        build(*lines)
+        return time.process_time() - start
+
+    short, long = stream(3_000), stream(12_000)
+    gc.collect()
+    gc.disable()  # a collection goes through the objects of every other test too
+    try:
+        # In turns, so that a busy moment of the machine slows down both.
+        times = [(seconds(short), seconds(long)) for _ in range(5)]
+    finally:
+        gc.enable()
+    # The least CPU time of each: other work on the machine can only add to it.
+    least_short, least_long = map(min, zip(*times, strict=True))
     # Four times the events: linear takes about 4 times as long, quadratic about 16 times.
-    assert seconds(12_000) < 8 * seconds(3_000)
+    assert least_long < 8 * least_short
 
 
 # Calls and results

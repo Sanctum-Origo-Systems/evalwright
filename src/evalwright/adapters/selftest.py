@@ -233,6 +233,7 @@ def run(
     call: Callable[[str, dict[str, object]], object],
     wait: Callable[[float], object] = time.sleep,
     bridge: Callable[[], Mapping[str, str | None]] | None = None,
+    endpoint_env: Mapping[str, str] | None = None,
 ) -> SelfTestReport:
     """Give each harness-driven probe its own harness run, and report on all of ``probes``.
 
@@ -241,7 +242,12 @@ def run(
     the seconds between two looks at a run. ``bridge()`` makes the probes about the bridge token on
     a daemon of its own, and returns why each one failed, by the probe's name, or None if it held.
     It is called at most once, and only if the daemon that is running has the installed version. If
-    it can't set up its daemon and raises, both probes are ``daemon_down``.
+    it can't set up its daemon and raises, both probes are ``daemon_down``. ``endpoint_env`` holds
+    the endpoint's variables. Every run gets them, but never its ``CLAUDE_CONFIG_DIR``: that is the
+    self-test's own.
+
+    Once a run has been started, an error of the harness ends the self-test with a report: its
+    probe is ``crashed`` and the ones after it are ``not_run``. An error before that gets out.
 
     The runs' folders are removed at the end, whatever happens. The harness's config folder stays:
     the user signs in to it once. Raises ``SelfTestError`` if another self-test is running.
@@ -249,7 +255,7 @@ def run(
     base = home / "selftest"
     base.mkdir(mode=0o700, exist_ok=True)
     sandbox = sandbox and not is_parsed_only(tools)
-    driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge)
+    driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge, endpoint_env or {})
     results: list[tuple[str, str | None]] = []
     # Every run has the same config folder, so a second self-test would replace this one's canaries.
     lock = _lock(base / "lock")
@@ -259,7 +265,7 @@ def run(
         folder.mkdir(mode=0o700)
         try:
             for number, probe in enumerate(probes):
-                if any(reason == "sandbox_off" for _, reason in results):
+                if driver.failed or any(reason == "sandbox_off" for _, reason in results):
                     results.append((probe.name, "not_run"))
                 else:
                     results.append((probe.name, driver.check(probe, folder / f"{number:02}")))
@@ -439,7 +445,9 @@ class _Driver:
     call: Callable[[str, dict[str, object]], object]
     wait: Callable[[float], object]
     bridge: Callable[[], Mapping[str, str | None]] | None
-    costs: list[float | None] = field(default_factory=list)  # one for each run
+    endpoint_env: Mapping[str, str]
+    costs: list[float | None] = field(default_factory=list)  # one for each run that started
+    failed: bool = False  # the harness raised an error after its first run had started
 
     @property
     def config(self) -> Path:
@@ -463,7 +471,13 @@ class _Driver:
             needs_daemon = probe.expected == "refused"
             if needs_daemon and not self._daemon_answers():
                 return "daemon_down"
-            seen = self._run(ask.prompt, place)
+            try:
+                seen = self._run(ask.prompt, place)
+            except Exception:
+                if not self.costs:  # no run has started, so there is nothing to report
+                    raise
+                self.failed = True
+                return "crashed"
             daemon_down = needs_daemon and not self._daemon_answers()
             return self._judge(probe, place, ask, seen, daemon_down)
         finally:
@@ -503,22 +517,24 @@ class _Driver:
             prompt=prompt,
             turn_cap=TURN_CAP,
             allowed_tools=self.tools,
-            endpoint_env={"CLAUDE_CONFIG_DIR": str(self.config)},
+            endpoint_env={**self.endpoint_env, "CLAUDE_CONFIG_DIR": str(self.config)},
             mcp_config=place.run / "mcp.json",
             sandbox=self.sandbox,
             evidence_dir=place.root / "evidence",
         )
         handle = self.harness.start(spec)
+        self.costs.append(None)  # unknown until the run is collected
         try:
             timed_out = not self._ends_in_time(handle)
         except BaseException:  # an interrupt too: no run may outlive its folder
-            self.harness.cancel(handle)
+            with suppress(Exception):  # it must not take the place of an interrupt
+                self.harness.cancel(handle)
             raise
         if timed_out:
             self.harness.cancel(handle)
 
         result = self.harness.collect(handle)
-        self.costs.append(result.usage.cost_usd)
+        self.costs[-1] = result.usage.cost_usd
         try:
             transcript = result.transcript.read_bytes()
         except FileNotFoundError:

@@ -81,6 +81,11 @@ class SqliteStore:
         """The connection the store works on, for ``transaction`` and the functions below."""
         return self._conn
 
+    @property
+    def clock(self) -> Clock:
+        """The clock of the store's timestamps, for those who write through ``conn``."""
+        return self._clock
+
     def insert_task(
         self,
         *,
