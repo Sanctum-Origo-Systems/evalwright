@@ -131,8 +131,10 @@ def verify_stored(
 
     Otherwise the gate becomes ``tampered`` and its task goes from ``done`` back to
     ``waiting_gate``, with one ``gate_tampered`` audit row. A purged task, or one that isn't
-    ``done``, stays as it is. A gate that is already ``tampered`` is False and nothing is written,
-    whatever is stored: only a new decision moves it on.
+    ``done``, stays as it is. A gate whose task doesn't exist is tampered too, whatever else
+    matches, and the audit row has the task ID that the gate names. A gate that is already
+    ``tampered`` is False and nothing is written, whatever is stored: only a new decision moves it
+    on.
 
     Raises, writing nothing, ``NOT_FOUND`` for an unknown gate, ``INVALID_STATE`` for an ``open``
     or ``closed`` one, which has no decision that counts, and ``OSError`` as ``files_match`` does.
@@ -152,11 +154,17 @@ def verify_stored(
             raise EvalwrightError(ErrorCode.INVALID_STATE, message)
         if status == "tampered":
             return False
-        task = store.get_task(task_id)
-        purged = task.purged_at is not None
+        # Only these columns: another one may have been changed to a text that isn't UTF-8, which
+        # sqlite3 can't return.
+        task = store.conn.execute(
+            "SELECT state, purged_at FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        state, purged_at = task or (None, None)
+        purged = purged_at is not None
         signed = _stored_fields(store.conn, public_key, approval_id)
         if (
-            signed is not None
+            task is not None
+            and signed is not None
             and _is_id(signed["gate_id"])  # True and 1.0 equal 1 too
             and _is_id(signed["task_id"])
             and (signed["gate_id"], signed["task_id"]) == (gate_id, task_id)
@@ -171,7 +179,7 @@ def verify_stored(
             "action": "gate_tampered",
             "meta": {"gate_id": gate_id, "approval_id": approval_id},
         }
-        if task.state is TaskState.DONE and not purged:
+        if state == TaskState.DONE and not purged:
             apply_transition(
                 store.conn, expected=TaskState.DONE, new=TaskState.WAITING_GATE, **event
             )

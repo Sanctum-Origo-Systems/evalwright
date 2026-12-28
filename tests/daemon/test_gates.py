@@ -1050,6 +1050,42 @@ def test_a_gate_moved_to_a_task_that_is_not_done_leaves_that_task(conn, store, c
     assert_tampered(store, clock, signer, (gate[0], other[1]), reopens=False)
 
 
+@pytest.mark.parametrize("edit", ["another task ID", "task deleted"])
+def test_a_gate_without_its_task_is_tampered(conn, store, clock, signer, edit):
+    """With the task's row deleted, the signed IDs and the files still match."""
+    gate_id, task_id = decided_gate(store, clock, signer)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    if edit == "another task ID":
+        tamper(conn, "gates", gate_id, task_id=UNKNOWN_ID)
+        task_id = UNKNOWN_ID
+    else:
+        with transaction(conn):
+            assert conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount == 1
+    conn.execute("PRAGMA foreign_keys = ON")
+    assert_tampered(store, clock, signer, (gate_id, task_id), reopens=False)
+
+
+def test_a_task_column_that_is_not_utf_8_does_not_matter(conn, store, clock, signer):
+    """Python can't read such a text, so this puts it back before it looks at the task."""
+    gate = decided_gate(store, clock, signer)
+    template = store.get_task(gate[1]).template
+    with transaction(conn):
+        conn.execute("UPDATE tasks SET template = CAST(x'ff' AS TEXT) WHERE id = ?", (gate[1],))
+    with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
+        store.get_task(gate[1])
+    before = snapshot(conn, "gates", "audit")
+
+    assert verify(store, clock, signer, gate) is True
+    assert snapshot(conn, "gates", "audit") == before
+
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    assert verify(store, clock, signer, gate) is False
+    assert gate_row(conn, gate)["status"] == "tampered"
+    assert [event["action"] for event in rows(conn, "audit")] == ["gate_decided", "gate_tampered"]
+    tamper(conn, "tasks", gate[1], template=template)
+    assert store.get_task(gate[1]).state is TaskState.WAITING_GATE
+
+
 def swap_approval(conn: sqlite3.Connection, signer: Signer, payload: bytes) -> None:
     """Put another signed payload in the only approval, with the columns to match.
 
@@ -1070,6 +1106,12 @@ def test_a_signed_action_of_another_kind_is_not_a_stored_decision(conn, store, c
     for name in ("gate_id", "decision", "note_sha256", "artifacts"):
         del fields[name]
     swap_approval(conn, signer, signing.canonical(fields | {"from": "private"}))
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_a_decision_signed_for_another_gate_of_the_task_reopens_it(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    swap_approval(conn, signer, signer.payload((gate[0] + 1, gate[1])))
     assert_tampered(store, clock, signer, gate)
 
 
