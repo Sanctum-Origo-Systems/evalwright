@@ -6,9 +6,12 @@ two programs, their environment and their end. It knows nothing about merge requ
 
 import contextlib
 import io
+import itertools
+import math
 import os
 import signal
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -16,7 +19,7 @@ from typing import BinaryIO, Literal
 
 from evalwright.core.clock import Clock
 
-Kind = Literal["exit", "missing", "timeout", "folder", "output", "closed"]
+Kind = Literal["exit", "missing", "timeout", "folder", "memory", "output", "closed"]
 
 _PASSED_ON = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SSH_AUTH_SOCK")
 
@@ -50,6 +53,11 @@ _GIT_CONFIG = (
     *("-c", "submodule.recurse=false"),
 )
 
+_PROC = "/proc"
+_PS = "/bin/ps"
+_PS_EVERY_S = 0.5  # it lists every process of the system
+_PS_TIMEOUT_S = 5
+
 
 class CommandError(Exception):
     """A command that failed or was ended. It never says which one, or what it printed.
@@ -70,18 +78,32 @@ class Budget:
     """One time limit that several commands share, and a limit on what they put in ``folder``.
 
     The time starts now. Without a ``folder``, ``max_bytes`` means nothing.
+
+    ``max_memory`` is in bytes, for each command with all its children. ``Commands`` looks at it
+    every ``poll_s``, and on macOS at most twice a second. So a command can pass it for a moment,
+    and one that ends before the next look isn't noticed.
     """
 
     def __init__(
-        self, clock: Clock, seconds: int, *, folder: Path | None = None, max_bytes: int = 0
+        self,
+        clock: Clock,
+        seconds: int,
+        *,
+        folder: Path | None = None,
+        max_bytes: int = 0,
+        max_memory: int = 3 << 30,
     ) -> None:
         self._clock = clock
         self._ends_at = clock.monotonic_ms() + seconds * 1000
         self._folder = folder
         self._max_bytes = max_bytes
+        self.max_memory = max_memory
 
     def exceeded(self) -> Kind | None:
-        """The limit that is passed: ``timeout``, ``folder`` or none."""
+        """The limit that is passed: ``timeout``, ``folder`` or none.
+
+        Not ``memory``: that is a limit on one command, and this knows none.
+        """
         if self._clock.monotonic_ms() >= self._ends_at:
             return "timeout"
         return "folder" if self.folder_is_full() else None
@@ -208,7 +230,7 @@ class Commands:
             popen = _start(argv, self._env, cwd, stdin, stdout)
             if popen is None:
                 raise CommandError("missing")
-            process = _Process(popen, budget, self._poll_s)
+            process = _Process(popen, budget, self._poll_s, self._env)
             self._running.add(process)
         try:
             process.watch()
@@ -252,11 +274,17 @@ class _Process:
     nothing else can get its ID.
     """
 
-    def __init__(self, popen: subprocess.Popen, budget: Budget, poll_s: float) -> None:
+    def __init__(
+        self, popen: subprocess.Popen, budget: Budget, poll_s: float, env: dict[str, str]
+    ) -> None:
         self.stdout = popen.stdout
         self._popen = popen
         self._budget = budget
         self._poll_s = poll_s
+        self._env = env
+        # At which looks at the limits the memory is read too.
+        every = math.ceil(_PS_EVERY_S / poll_s) if sys.platform == "darwin" else 1
+        self._reads_memory = itertools.cycle([True] + [False] * (every - 1))
         self._lock = threading.Lock()  # guards the two below
         self._killed_for: Kind | None = None
         self._reaped = False
@@ -305,9 +333,20 @@ class _Process:
                 self.kill()
                 return
             exceeded = self._budget.exceeded()
+            if exceeded is None and next(self._reads_memory) and self._takes_too_much():
+                exceeded = "memory"
             if exceeded is not None:
                 self.kill(exceeded)
                 return
+
+    def _takes_too_much(self) -> bool:
+        """Whether the group takes more than ``max_memory``, or nobody can tell."""
+        try:
+            return _group_memory(self._popen.pid, self._env) > self._budget.max_memory
+        except Exception:
+            # Whatever it is, a MemoryError too: raised here, it would end the watcher, and then
+            # nothing would limit the command. A command that has ended by now is no failure.
+            return not self._has_exited()
 
     def _has_exited(self) -> bool:
         with self._lock:
@@ -359,3 +398,47 @@ def _is_larger(folder: Path, max_bytes: int) -> bool:
                     if entry.is_dir(follow_symlinks=False):
                         folders.append(entry.path)
     return False
+
+
+def _group_memory(pgid: int, env: dict[str, str]) -> int:
+    """The bytes of memory (RSS) that the processes of a group take together.
+
+    Raises if they can't be read, or if there is no such group.
+    """
+    sizes = list(_sizes_from_ps(pgid, env) if sys.platform == "darwin" else _sizes_from_proc(pgid))
+    if not sizes:  # the leader is listed until it's reaped, even when it has ended
+        raise LookupError("the process group isn't listed")
+    return sum(sizes)
+
+
+def _sizes_from_proc(pgid: int) -> Iterator[int]:
+    page = os.sysconf("SC_PAGE_SIZE")
+    for pid in filter(str.isdecimal, os.listdir(_PROC)):
+        # What ends during the look takes no memory.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            try:
+                stat = Path(_PROC, pid, "stat").read_bytes()
+            except PermissionError:  # ``hidepid=1`` does this for the processes of other users
+                if os.getpgid(int(pid)) == pgid:
+                    raise
+                continue
+            # Field 5 is the group. Field 2, the name in parentheses, may itself hold ``)``.
+            if int(stat.rpartition(b")")[2].split()[2]) == pgid:
+                yield int(Path(_PROC, pid, "statm").read_bytes().split()[1]) * page
+
+
+def _sizes_from_ps(pgid: int, env: dict[str, str]) -> Iterator[int]:
+    done = subprocess.run(
+        [_PS, "-axo", "pgid=,rss="],
+        cwd="/",
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=_PS_TIMEOUT_S,
+        check=True,
+    )
+    for line in done.stdout.splitlines():
+        group, kibibytes = line.split()
+        if int(group) == pgid:
+            yield int(kibibytes) * 1024
