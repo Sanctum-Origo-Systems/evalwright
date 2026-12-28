@@ -1331,13 +1331,13 @@ A day is 24 hours.
   ([Signed actions](#signed-actions)): afterwards nobody could notice that a file had been changed.
   A decision that fails reopens the task ([Task lifecycle](#task-lifecycle)) and nothing of it is
   deleted. A task whose decision is `UNVERIFIED`, or that is `done` without one, stays as it is and
-  keeps its files. Each sweep logs what it keeps and why. For an `UNVERIFIED` one, the right key or
-  a new signed decision lets the next sweep purge it.
+  isn't purged: only its workspace goes. Each sweep logs what it keeps and why. For an `UNVERIFIED`
+  one, the right key or a new signed decision lets the next sweep purge it.
 - **When it is checked.** The files are hashed before the transaction, without the write lock. The
-  transaction only compares the gate, its approval, and each file's inode, size and times with what
-  they were before the check. If one differs, the task waits for the next sweep. A change after the
-  commit is too late. The workspace needs no check, because no signature covers it, and neither does
-  a purge that has begun.
+  transaction only compares the gate, its approval, and each file's inode, size, mtime and ctime
+  with what they were before the check (not the atime, which the check itself changes). If one
+  differs, the task waits for the next sweep. A change after the commit is too late. The workspace
+  needs no check, because no signature covers it, and neither does a purge that has begun.
 - **Cache:** while no lease exists, a `cache/` over `cache_cap_gb` loses its oldest entries until it
   isn't. 1 GB is 2^30 bytes.
 - **Nothing else goes.** `total_cap_gb` deletes nothing: over it, the daemon's log says so. An entry
@@ -1355,8 +1355,11 @@ A day is 24 hours.
 - **Clock.** A clock that was set far ahead would make everything due at once. So when something is
   due, no sweep deletes anything for 20 hours after a step of over 14 days between one audit row and
   the next, or between the newest one and now. In the second case the sweep first writes a `refused`
-  row with the reason `clock_step`, which records the step. The log and `evalwright clean` say until
-  when nothing is deleted, and to check the clock. A computer that was off that long waits too.
+  row with the reason `clock_step`, which records the step. A row dated later than now holds nothing:
+  the clock was set back since. If the newest row is over a day ahead, the sweep adds the same row at
+  the time of now, also with nothing due, or a second step ahead wouldn't show. The log and
+  `evalwright clean` say until when nothing is deleted, and to check the clock. A computer that was
+  off that long, or had nothing to do, waits too.
 
 ## Config
 
