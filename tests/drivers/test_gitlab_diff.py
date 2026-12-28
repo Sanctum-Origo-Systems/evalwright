@@ -25,6 +25,7 @@ EMPTY = (
 )
 TOO_MANY_FILES = ("diff_too_large", "over 1,000 changed files: is the target branch right?")
 TOO_MANY_BYTES = ("diff_too_large", "over 5 MiB of changes: is the target branch right?")
+TOO_LARGE_FILES = ("diff_too_large", "over 64 MiB of changed files: is the target branch right?")
 UNSAFE = ("snapshot_unsafe", "a file name can't be used here")
 
 type Files = dict[str | bytes, bytes | tuple[str, bytes]]  # content, or mode and content
@@ -296,6 +297,98 @@ def test_a_path_that_is_not_utf8_is_refused(read, commands, old, new):
     with _refuses(UNSAFE):
         read(old, new)
     assert len(commands.started) == 1
+
+
+# What is refused before git compares
+
+
+def test_a_tree_with_too_many_files_is_refused_before_git_compares(read, commands):
+    """git keeps every changed file in memory before it prints the first."""
+    names = [f"{n:05}" for n in range(51_001)]
+    old = dict.fromkeys(names, b"x\n")
+    with _refuses(TOO_MANY_FILES):
+        read(old, old | {"00000": b"y\n"})
+    with _refuses(TOO_MANY_FILES):
+        read({}, old)
+    assert commands.started == []
+
+
+def test_too_many_bytes_of_changed_files_are_refused_before_git_compares(read, commands):
+    big = b"\0" * (32 * 1024 * 1024)
+    same = {"same.bin": b"\1" * (65 * 1024 * 1024)}  # what doesn't change doesn't count
+    assert read(same | {"a.bin": big}, same | {"a.bin": big[1:] + b"x"}).changed == ("a.bin",)
+    commands.started.clear()
+    with _refuses(TOO_LARGE_FILES):
+        read({"a.bin": big}, {"a.bin": big + b"x"})
+    assert commands.started == []
+
+
+def test_the_limit_on_entries_holds_for_each_commit(read, commands, monkeypatch):
+    monkeypatch.setattr(gitlab_diff, "_MAX_ENTRIES", 2)
+    two, three = dict.fromkeys("ab", b"x\n"), dict.fromkeys(["a", "b", MARKER], b"x\n")
+    assert read({"c": b"y\n", "d": b"z\n"}, two).changed == ("a", "b")
+    commands.started.clear()
+    for old, new in ((three, two), (two, three)):
+        with _refuses(TOO_MANY_FILES) as raised:
+            read(old, new)
+        _assert_no_marker(raised.value)
+    assert commands.started == []
+
+
+def test_the_limit_on_bytes_holds_for_both_sides_together(read, commands, monkeypatch):
+    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 10)
+    same = {"same": b"x" * 11}
+    old = same | {MARKER: b"1234\n"}
+    assert read(old, same | {MARKER: b"5678\n"}).changed == (MARKER,)
+    commands.started.clear()
+    for new in (same | {MARKER: b"56789\n"}, same | {MARKER: b"5678\n", "b": b"\n"}):
+        with _refuses(TOO_LARGE_FILES) as raised:
+            read(old, new)
+        _assert_no_marker(raised.value)
+    assert commands.started == []
+
+
+@pytest.mark.parametrize(
+    "new", [{"a": (EXECUTABLE, b"1234\n")}, {"b": b"1234\n"}], ids=["mode", "path"]
+)
+def test_a_file_with_another_mode_or_path_counts_as_changed(read, monkeypatch, new):
+    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 9)
+    with _refuses(TOO_LARGE_FILES):
+        read({"a": b"1234\n"}, new)
+
+
+def test_a_name_that_a_tree_has_twice_counts_twice(read, monkeypatch):
+    """git takes the second one for a new file, and nothing checks the names here."""
+    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 4)
+    with _refuses(TOO_LARGE_FILES):
+        read({"a": b"1234\n"}, {"a": b"1234\n", b"a": b"1234\n"})
+
+
+def test_a_submodule_counts_as_no_bytes(read, monkeypatch):
+    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 0)
+    assert read({}, {"library": (SUBMODULE, b"ab" * 20)}).changed == ("library",)
+
+
+@pytest.mark.parametrize(
+    ("limit", "names"),
+    [("_MAX_LISTING", [MARKER]), ("_MAX_TREE_LISTING", [MARKER, MARKER + "2"])],
+    ids=["one entry", "all entries"],
+)
+def test_long_names_are_refused_before_git_compares(read, commands, monkeypatch, limit, names):
+    """A few packed bytes can hold a name of many megabytes, for thousands of files."""
+    # <mode> <type> <ID> <size, padded to 7>\t<path>
+    records = [f"{FILE} blob {'0' * 40} {2:>7}\t{name}" for name in names]
+    length = len(records[0]) if limit == "_MAX_LISTING" else len("\0".join(records)) + 1
+    files = dict.fromkeys(names, b"x\n")
+    monkeypatch.setattr(gitlab_diff, "_CHUNK", 1)
+    monkeypatch.setattr(gitlab_diff, limit, length)
+    assert read({}, files).changed == tuple(names)
+    commands.started.clear()
+    monkeypatch.setattr(gitlab_diff, limit, length - 1)
+    with _refuses(TOO_MANY_FILES) as raised:
+        read({}, files)
+    _assert_no_marker(raised.value)
+    assert commands.started == []
 
 
 # What git and the patch must agree on
