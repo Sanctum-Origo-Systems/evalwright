@@ -10,7 +10,19 @@ from dataclasses import fields, replace
 
 import pytest
 
-from evalwright.core.types import Attempt, Decision, Gate, Identity, Label, Lease, Task, TaskLabel
+from evalwright.core.types import (
+    Attempt,
+    Decision,
+    Gate,
+    GateStatus,
+    Identity,
+    Label,
+    LabelReason,
+    Lease,
+    Task,
+    TaskLabel,
+    TaskState,
+)
 from evalwright.reset import plan as plan_module
 from evalwright.reset.plan import (
     FolderSnapshot,
@@ -456,3 +468,52 @@ def test_the_planner_imports_nothing_of_the_package_but_core():
         elif isinstance(node, ast.Import):
             imported |= {alias.name for alias in node.names}
     assert imported == {"json", "collections.abc", "dataclasses", "evalwright.core.types"}
+
+
+def test_every_table_of_the_store_is_deleted_from_or_kept_on_purpose(db):
+    found = db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    kept_on_purpose = {"schema_version", "selftests", "audit"}
+    assert {name for (name,) in found} == {*TABLE_ORDER, *kept_on_purpose}
+
+
+def test_every_table_comes_before_the_ones_it_refers_to(db):
+    for place, table in enumerate(TABLE_ORDER):
+        for foreign_key in db.execute(f"PRAGMA foreign_key_list({table})").fetchall():
+            target = foreign_key[2]
+            assert target == "selftests" or place < TABLE_ORDER.index(target), (table, target)
+
+
+@pytest.mark.parametrize(
+    ("table", "changes"),
+    [
+        *[("tasks", {"state": state}) for state in TaskState],
+        ("tasks", {"pinned": 1}),
+        ("tasks", {"finished_at": 1, "purged_at": 2}),
+        *[("gates", {"status": status}) for status in GateStatus],
+        *[("labels", {"reason": reason}) for reason in LabelReason],
+        ("identities", {"revoked_at": 1}),
+    ],
+    ids=str,
+)
+def test_only_the_eval_run_of_a_task_decides_whether_it_stays(table, changes):
+    rows = store_rows()
+    for row in rows[table]:
+        row.update(changes)
+    # force, because a pinned task is refused without it (#148).
+    assert planned_keys(rows, ResetFlags(force=True)) == EVERYTHING
+    assert planned_keys(rows, ResetFlags(force=True, keep_fixtures=True)) == NOT_FIXTURES
+
+
+def test_force_and_yes_really_select_nothing_else():
+    assert planned_keys(store_rows(), ResetFlags(force=True, yes_really=True)) == EVERYTHING
+    flags = ResetFlags(force=True, yes_really=True, keep_fixtures=True)
+    assert planned_keys(store_rows(), flags) == NOT_FIXTURES
+
+
+@pytest.mark.parametrize("kind", ["gate_decision", "label_change", "label_at_add"])
+def test_the_kind_of_an_approval_of_a_task_does_not_matter(kind):
+    rows = store_rows()
+    for row in rows["approvals"]:
+        if row["kind"] != "baseline_update":
+            row["kind"] = kind
+    assert planned_keys(rows, KEEP) == NOT_FIXTURES
