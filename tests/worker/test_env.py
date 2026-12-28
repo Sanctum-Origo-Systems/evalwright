@@ -8,7 +8,15 @@ from evalwright.worker.env import build_env
 
 WORK = Path("/example/tasks/t1/work")
 CACHE = Path("/example/cache")
-COMPUTED = {"TMPDIR": "/example/tasks/t1/work/tmp", "XDG_CACHE_HOME": "/example/cache"}
+ALWAYS_SET = {
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+}
+COMPUTED = {
+    "TMPDIR": "/example/tasks/t1/work/tmp",
+    "XDG_CACHE_HOME": "/example/cache",
+    **ALWAYS_SET,
+}
 BASE = {"PATH": "/example/bin", "HOME": "/example/home", "LANG": "C.UTF-8"}
 ENDPOINT = {"EXAMPLE_BASE_URL": "http://endpoint.invalid"}
 REFUSED_UPPER = [
@@ -38,6 +46,7 @@ REFUSED_UPPER = [
     "LANG",
     "TMPDIR",
     "XDG_CACHE_HOME",
+    *ALWAYS_SET,
 ]
 REFUSED = REFUSED_UPPER + [name.lower() for name in REFUSED_UPPER]
 
@@ -51,6 +60,8 @@ def test_only_the_allowlist_and_the_endpoint_variables_are_passed():
         "LANG": "C.UTF-8",
         "TMPDIR": "/example/tasks/t1/work/tmp",
         "XDG_CACHE_HOME": "/example/cache",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "EXAMPLE_BASE_URL": "http://endpoint.invalid",
     }
 
@@ -73,6 +84,19 @@ def test_a_refused_endpoint_variable_raises_with_its_name_and_not_its_value(name
     assert "fake-value" not in str(caught.value)
     assert parent == parent_before
     assert endpoint == endpoint_before
+
+
+def test_the_parent_cannot_change_what_is_always_set():
+    parent = BASE | dict.fromkeys(ALWAYS_SET, "0")
+    assert build_env(parent, WORK, CACHE, {}) == BASE | COMPUTED
+
+
+@pytest.mark.parametrize("name", [*ALWAYS_SET, *(name.lower() for name in ALWAYS_SET)])
+def test_an_endpoint_may_not_name_what_is_always_set_even_with_the_same_value(name):
+    with pytest.raises(ValueError) as caught:
+        build_env(BASE, WORK, CACHE, {name: "1"})
+    assert name in str(caught.value).split()
+    assert "1" not in str(caught.value)
 
 
 def test_other_endpoint_variables_pass_unchanged():
