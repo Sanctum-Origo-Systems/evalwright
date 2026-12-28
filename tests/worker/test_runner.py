@@ -11,10 +11,12 @@ import hashlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import threading
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,7 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.daemon.finish_params import parse_finish
 from evalwright.mcp.worker_server import server_from_env
+from evalwright.store import db
 from evalwright.worker import folders, runner
 from evalwright.worker.folders import RUNNER_FILES
 from evalwright.worker.runner import AttemptContext, run_attempt
@@ -174,6 +177,7 @@ class Attempt:
             attempt_uid="01FICTITIOUSATTEMPTUID0001",
             n=1,
             home=home,
+            db_path=home / "daemon.db",
             run_spec=RunSpec(
                 task_dir=self.task_dir,
                 prompt="Review the merge request.",
@@ -186,6 +190,8 @@ class Attempt:
             ),
             fixture=False,
             class_outputs=("review.md", "review.json"),
+            endpoint="claude-max",
+            auth_path="subscription_login",
             policy_hash="b" * 64,
             runner_token=RUNNER_TOKEN,
             bridge_token=BRIDGE_TOKEN,
@@ -1665,16 +1671,56 @@ def needs_sandbox(attempt: Attempt, *lines: str) -> Path:
     """Have the run need the sandbox and start with these lines. Returns the stream's file."""
     attempt.change(run_spec=dataclasses.replace(attempt.ctx.run_spec, sandbox=True))
     attempt.harness.play(lines=lines)
+    with closing(db.connect(attempt.ctx.db_path)) as conn:
+        db.migrate(conn)
     return attempt.task_dir / "run/harness.jsonl"
 
 
+def selftest_rows(attempt: Attempt) -> list[tuple]:
+    with closing(db.connect(attempt.ctx.db_path)) as conn:
+        return conn.execute(
+            "SELECT endpoint, harness_version, policy_hash, auth_path, passed, report_sha256, "
+            "cost_usd, at FROM selftests ORDER BY id"
+        ).fetchall()
+
+
 def assert_sandbox_off(attempt: Attempt, at: int) -> dict:
-    """Run an attempt that must be over at ``at`` seconds as its sandbox isn't confirmed."""
+    """Run an attempt that must be over at ``at`` seconds as its sandbox isn't confirmed.
+
+    It adds one failing self-test row for the run's key, and that is there before the finish.
+    """
+    at_finish = []
+
+    def on_call(method):
+        if method == "worker.finish":
+            at_finish.extend(selftest_rows(attempt))
+
+    attempt.client.on_call = on_call
     finish = attempt.run()
     assert_failed(attempt, finish, "error", "SANDBOX_OFF")
     assert [grace_s for _, grace_s in attempt.harness.cancels] == [10]
     assert attempt.client.times("worker.finish") == [at]
+    sha256 = hashlib.sha256(b'{"attempt":41,"reason":"SANDBOX_OFF"}').hexdigest()
+    key = ("claude-max", "1.2.3", "b" * 64, "subscription_login")
+    assert at_finish == [(*key, 0, sha256, 0.0, START + at)]
+    assert selftest_rows(attempt) == at_finish
     return finish
+
+
+def test_a_run_with_its_sandbox_adds_no_self_test_row(attempt):
+    needs_sandbox(attempt, SANDBOX_IS_ON)
+    assert attempt.run()["outcome"] == "ok"
+    assert selftest_rows(attempt) == []
+
+
+def test_a_run_without_a_sandbox_that_cannot_be_recorded_is_not_reported(attempt):
+    needs_sandbox(attempt, SANDBOX_IS_OFF)
+    with closing(db.connect(attempt.ctx.db_path)) as conn:
+        conn.execute("DROP TABLE selftests")
+    with pytest.raises(sqlite3.OperationalError):
+        attempt.run_only()
+    assert len(attempt.harness.cancels) == 1
+    assert attempt.client.params("worker.finish") == []
 
 
 def test_a_missing_first_event_stops_the_harness_long_before_the_next_heartbeat(attempt):

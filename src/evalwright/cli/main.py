@@ -18,7 +18,7 @@ from typing import NoReturn
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.adapters.base import Harness, SelfTestReport
 from evalwright.adapters.claude_code import ClaudeCode
-from evalwright.adapters.claude_settings import is_parsed_only
+from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.adapters.selftest import SelfTestError
 from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import tasks
@@ -103,8 +103,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     with closing(_open_database(config.db_path())) as conn:
         store = SqliteStore(conn, SystemClock())
         for tools, names in classes.items():
-            # Only commands that run no code may do without it, and no class has such a list yet.
-            sandbox = not is_parsed_only(tools)
+            sandbox = needs_sandbox(tools)
             version = _version(harness)  # before: the harness may update itself during the test
             policy_hash = harness.policy_hash(tools, sandbox)
             report = harness.self_test(args.home, tools, sandbox)

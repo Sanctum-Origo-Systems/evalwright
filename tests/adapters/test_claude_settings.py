@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from evalwright.adapters.claude_settings import is_parsed_only, render_settings
+from evalwright.adapters.claude_settings import is_parsed_only, needs_sandbox, render_settings
 
 GOLDEN = Path(__file__).parent / "golden/settings-parsed-only.json"
 TASK = Path("/srv/evalwright/tasks/t-0001")
@@ -174,5 +174,6 @@ def test_a_relative_path_is_refused(task, home):
         (("Bash",), False),
     ],
 )
-def test_parsed_only_means_no_bash_entry(tools, expected):
+def test_parsed_only_means_no_bash_entry_and_so_no_sandbox(tools, expected):
     assert is_parsed_only(tools) is expected
+    assert needs_sandbox(tools) is not expected
