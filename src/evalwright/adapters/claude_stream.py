@@ -134,16 +134,6 @@ def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
     )
 
 
-def to_jsonl(trajectory: Trajectory) -> bytes:
-    """The bytes of ``trajectory.jsonl``."""
-    text = "".join(
-        json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n"
-        for event in trajectory.events
-    )
-    # Only a lone surrogate can't be encoded. Its backslash form is also its JSON escape.
-    return text.encode("utf-8", "backslashreplace")
-
-
 def _read_file(path: Path) -> list[_Line]:
     """The lines of a file. A missing one has none: the first hook to fire creates its file."""
     try:

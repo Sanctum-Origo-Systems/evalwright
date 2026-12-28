@@ -19,9 +19,9 @@ from evalwright.adapters.base import (
     SelfTestReport,
     Trajectory,
     Usage,
+    to_jsonl,
 )
 from evalwright.adapters.claude_code import ClaudeCode, Recording
-from evalwright.adapters.claude_stream import to_jsonl
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.core.clock import FakeClock
 

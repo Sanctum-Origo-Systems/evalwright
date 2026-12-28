@@ -9,11 +9,11 @@ from pathlib import Path
 import pytest
 from fake_tokens import FAKE_TOKENS
 
-from evalwright.adapters.base import Trajectory
+from evalwright.adapters import claude_stream
+from evalwright.adapters.base import Trajectory, to_jsonl
 from evalwright.adapters.claude_stream import (
     StreamTrajectory,
     read_usage,
-    to_jsonl,
     to_trajectory,
 )
 from evalwright.core.errors import ErrorCode
@@ -109,6 +109,11 @@ def _types(trajectory):
 
 def _args(trajectory):
     return [event["args"] for event in _of(trajectory, "tool_call", "subagent")]
+
+
+def test_writing_a_trajectory_belongs_to_no_adapter():
+    assert to_jsonl.__module__ == "evalwright.adapters.base"
+    assert not hasattr(claude_stream, "to_jsonl")
 
 
 @pytest.mark.parametrize("name", ["normal", "multitool", "termination"])

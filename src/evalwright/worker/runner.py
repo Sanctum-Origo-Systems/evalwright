@@ -1,7 +1,8 @@
 """Runs one attempt in a harness and reports it to the daemon with one ``worker.finish``.
 
 The order is the one of SPEC.md#finalize. Nothing starts until the daemon has accepted a first
-heartbeat, and a run whose lease is lost is stopped and not reported.
+heartbeat, and a run whose lease is lost is stopped and not reported. ``run.json`` holds the
+outcome, which an unsafe class output can change, so it's written after those are staged.
 
 The runner token stays in this process: it goes only to the daemon, never to a file or to the
 harness.
@@ -13,11 +14,11 @@ import subprocess
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from enum import Enum, auto
 from pathlib import Path
 from typing import Protocol
 
-from evalwright.adapters.base import Harness, RunHandle, RunSpec, Trajectory, Usage
-from evalwright.adapters.claude_stream import to_jsonl
+from evalwright.adapters.base import Harness, RunHandle, RunSpec, Trajectory, Usage, to_jsonl
 from evalwright.adapters.trajectory_counters import summarize
 from evalwright.cli.client import ClientError
 from evalwright.cli.launch import process_start_time
@@ -38,6 +39,10 @@ from evalwright.worker.folders import (
 
 _POLL_S = 1
 _RETRY_S = 5  # the wait before a call to the daemon is made again
+_GRACE_S = 10  # between SIGTERM and SIGKILL at the wall-clock cap
+
+# The output check that an attempt fails when its class outputs can't be staged safely.
+_ARTIFACT_UNSAFE = "artifact_unsafe"
 
 # Once the daemon has accepted a heartbeat, both mean that the attempt is no longer this runner's.
 _LOST_CODES = frozenset({ErrorCode.LEASE_LOST, ErrorCode.BAD_TOKEN})
@@ -82,7 +87,7 @@ class AttemptContext:
     policy_hash: str
     runner_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
-    wall_clock_s: int  # for the cap on the run's time, which isn't built yet
+    wall_clock_s: int  # the cap on the run's time, counted from the start of the harness
     lease_ttl_s: int  # how long the lease lasts after a heartbeat
     heartbeat_s: int
 
@@ -102,19 +107,21 @@ def run_attempt(
 
     If the task has been cancelled by then, the harness isn't started and the outcome is
     ``cancelled``. If the task folder can't be made ready, the harness isn't started either and
-    the outcome is ``error``. Otherwise it's ``ok``: how the harness ended isn't judged here yet.
+    the outcome is ``error``. Otherwise ``_classify`` judges how the run ended. A run that isn't
+    over at the wall-clock cap is stopped first. An ``ok`` run becomes an ``error`` if its class
+    outputs can't be staged safely.
 
     If the lease is lost while the harness runs, the harness is stopped, and there is no evidence
     and no finish. An error or an interrupt while the harness runs stops the harness as well, and
-    is then raised. Any other error from the daemon, the harness or the staging is raised, and then
-    the lease runs out.
+    is then raised. Any other error from the daemon or the harness is raised, and so is one that
+    leaves no valid evidence to send. Then the lease runs out.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
     cancelled = _first_heartbeat(daemon, wait).get("cancelled") is True
     version = harness.version()
 
-    def finish_unstarted(outcome: TerminalReason) -> None:
+    def finish_unstarted(outcome: TerminalReason, error_code: str | None) -> None:
         # Nothing in the task folder is this attempt's, so none of it becomes evidence.
         _finish(
             ctx,
@@ -126,21 +133,24 @@ def run_attempt(
             trajectory=_no_trajectory(),
             scope=None,
             outcome=outcome,
+            error_code=error_code,
             started=False,
         )
 
     if cancelled:
-        finish_unstarted(TerminalReason.CANCELLED)
+        finish_unstarted(TerminalReason.CANCELLED, None)
         return
     try:
         before = _prepare(ctx)
     except (OSError, RecursionError):  # RecursionError: folders nested too deeply
-        finish_unstarted(TerminalReason.ERROR)
+        finish_unstarted(TerminalReason.ERROR, ErrorCode.TRAJECTORY_INCOMPLETE.name)
         return
 
+    cap_ms = clock.monotonic_ms() + 1000 * ctx.wall_clock_s
     handle = harness.start(ctx.run_spec)
     try:
-        if not _watch(ctx, harness, handle, daemon, clock, wait):
+        end = _watch(ctx, harness, handle, daemon, clock, wait, cap_ms)
+        if end is _End.LEASE_LOST:
             harness.cancel(handle)
             return
     except BaseException:  # an interrupt too: nobody else would stop the harness
@@ -150,19 +160,56 @@ def run_attempt(
     if ctx.fixture:
         after = snapshot_scope(ctx.run_spec.task_dir)
         scope = {"schema": "scope.v1", "before": before, "after": after}
-    usage = replace(harness.collect(handle).usage, harness_version=version)
+    result = harness.collect(handle)
+    trajectory = _sendable(harness.trajectory(handle), timed_out=end is _End.TIMED_OUT)
+    outcome, error_code = _classify(end, trajectory.summary, result.exit_code)
     _finish(
         ctx,
         daemon,
         clock,
         graders,
         started_at=started_at,
-        usage=usage,
-        trajectory=harness.trajectory(handle),
+        usage=replace(result.usage, harness_version=version),
+        trajectory=trajectory,
         scope=scope,
-        outcome=TerminalReason.OK,
+        outcome=outcome,
+        error_code=error_code,
         started=True,
     )
+
+
+class _End(Enum):
+    """Why the runner stopped watching a run."""
+
+    OVER = auto()  # it ended without being stopped
+    TIMED_OUT = auto()  # it was stopped at the wall-clock cap, and is over
+    LEASE_LOST = auto()  # it may still go on
+
+
+def _sendable(trajectory: Trajectory, *, timed_out: bool) -> Trajectory:
+    """The trajectory with the summary that ``worker.finish`` and the graders get."""
+    # The daemon refuses a finish without a schema or a source, which a summary may not have.
+    summary = {"schema": 1, "source": "claude_stream", "complete": 0, **trajectory.summary}
+    if timed_out:
+        summary["caps_hit"] = "wall_clock"
+    return Trajectory(trajectory.events, summary=summary)
+
+
+def _classify(
+    end: _End, summary: Mapping[str, object], exit_code: int | None
+) -> tuple[TerminalReason, str | None]:
+    """The outcome and ``error_code`` of a run that is over, before its evidence is staged.
+
+    A timed-out run stays ``timeout`` even if its trajectory is incomplete.
+    """
+    if end is _End.TIMED_OUT:
+        return TerminalReason.TIMEOUT, None
+    complete = summary["complete"]
+    if type(complete) is not int or complete != 1:  # as the daemon reads it: True isn't 1
+        return TerminalReason.ERROR, ErrorCode.TRAJECTORY_INCOMPLETE.name
+    if summary.get("caps_hit") is not None or exit_code != 0:  # None: it was killed
+        return TerminalReason.ERROR, None
+    return TerminalReason.OK, None
 
 
 class _Daemon:
@@ -254,19 +301,23 @@ def _watch(
     daemon: _Daemon,
     clock: Clock,
     wait: Callable[[float], object],
-) -> bool:
+    cap_ms: int,
+) -> _End:
     """Send heartbeats until the harness has exited and its process group is gone.
 
-    Returns False as soon as the lease is lost. The harness may still run then.
+    If that isn't so at ``cap_ms``, on the monotonic clock, the harness is cancelled once and
+    then waited for. Returns as soon as the lease is lost.
     """
     pgid_file = ctx.run_spec.task_dir / "run/harness.pgid"
     group: tuple[int, int] | None = None
     next_ms = clock.monotonic_ms()
+    timed_out = False
     while True:
-        # The status comes first: once the harness has exited, no file means no group either.
+        # Read before the status: a harness that still runs then was running at this time.
+        now_ms = clock.monotonic_ms()
+        # The status comes before the file: once the harness has exited, no file means no group.
         running = harness.status(handle).state == "running"
         group = group or _read_pgid_file(pgid_file)
-        now_ms = clock.monotonic_ms()
         if group is not None and now_ms >= next_ms and not daemon.lease_ran_out():
             pgid, leader_started_at = group
             try:
@@ -275,14 +326,18 @@ def _watch(
                 pass  # no reply: the run goes on until the lease has run out
             except EvalwrightError as error:
                 if error.code in _LOST_CODES:
-                    return False
+                    return _End.LEASE_LOST
                 raise
             next_ms = now_ms + 1000 * ctx.heartbeat_s
         if daemon.lease_ran_out():
-            return False
+            return _End.LEASE_LOST
         if not running and (group is None or _group_gone(*group)):
-            return True
-        wait(_POLL_S)
+            return _End.TIMED_OUT if timed_out else _End.OVER
+        if now_ms >= cap_ms and not timed_out:
+            timed_out = True
+            harness.cancel(handle, grace_s=_GRACE_S)
+        else:
+            wait(_POLL_S)
 
 
 def _group_gone(pgid: int, started_at: int) -> bool:
@@ -311,49 +366,58 @@ def _finish(
     trajectory: Trajectory,
     scope: Mapping[str, object] | None,
     outcome: TerminalReason,
+    error_code: str | None,
     started: bool,
 ) -> None:
     """Stage and grade the evidence, then send the attempt's one ``worker.finish``.
 
-    ``started`` is whether the harness was. Without a reply the same finish is sent again, which
-    is safe: the daemon records an ``idempotency_key`` once. If the lease is lost, it's dropped.
+    ``started`` is whether the harness was. An ``ok`` becomes an ``error`` if the class outputs
+    can't be staged safely; any other ``outcome`` and its ``error_code`` are kept. Raises
+    ``OSError``, and sends nothing, if the evidence folder isn't this attempt's or if the evidence
+    in it isn't valid.
+
+    Without a reply the same finish is sent again, which is safe: the daemon records an
+    ``idempotency_key`` once. If the lease is lost, it's dropped.
     """
     task_dir = ctx.run_spec.task_dir if started else None
     evidence_dir = ctx.run_spec.evidence_dir
+    ended_at = clock.now()
+    scores: list[object] = []
+    files = {
+        "scores.json": _to_json(scores),
+        "trajectory.jsonl": to_jsonl(trajectory),
+    }
+    if scope is not None:
+        files["scope.json"] = _to_json(scope)
+    try:
+        safe = not stage_evidence(task_dir, evidence_dir, files, ctx.class_outputs).unsafe
+    except OSError as error:
+        if isinstance(error, FileExistsError) and str(error.filename) == str(evidence_dir):
+            raise  # the folder isn't this attempt's, so nothing may be written there
+        safe = False  # the harness can cause one, and it may leave a cut-off class output
+    if outcome is TerminalReason.OK and not safe:
+        outcome, error_code = TerminalReason.ERROR, _ARTIFACT_UNSAFE
     run = {
         "attempt_uid": ctx.attempt_uid,
         "n": ctx.n,
         "harness_version": usage.harness_version,
         "policy_hash": ctx.policy_hash,
         "started_at": started_at,
-        "ended_at": clock.now(),
+        "ended_at": ended_at,
         "outcome": outcome,
     }
-    scores: list[object] = []
-    files = {
-        "run.json": _to_json(run),
-        "scores.json": _to_json(scores),
-        "trajectory.jsonl": to_jsonl(trajectory),
-    }
-    if scope is not None:
-        files["scope.json"] = _to_json(scope)
-    # An unsafe class output isn't copied, so no gate lists it. Failing the attempt for it, with
-    # ``artifact_unsafe``, isn't built yet.
-    stage_evidence(task_dir, evidence_dir, files, ctx.class_outputs)
+    _add_file(task_dir, evidence_dir, "run.json", _to_json(run))
 
     grades: list[Mapping[str, object]] = []
     if graders is not None:
         grades = list(graders(evidence_dir, trajectory.summary))
-        add_runner_file(task_dir, evidence_dir, "grades.json", _to_json(grades))
+        _add_file(task_dir, evidence_dir, "grades.json", _to_json(grades))
     evidence = seal_evidence(evidence_dir)
 
-    # SPEC.md#workerfinish: what goes with an error whose trajectory isn't complete, and the only
-    # error so far is a harness that wasn't started.
-    incomplete = outcome is TerminalReason.ERROR
     params: dict[str, object] = {
         "idempotency_key": str(uuid.uuid4()),
         "outcome": outcome,
-        "error_code": ErrorCode.TRAJECTORY_INCOMPLETE.name if incomplete else None,
+        "error_code": error_code,
         "usage": asdict(usage),
         "evidence": [asdict(entry) for entry in evidence],
         "trajectory": dict(trajectory.summary),
@@ -361,13 +425,29 @@ def _finish(
     }
     if ctx.fixture or graders is not None:
         params["grades"] = grades
-    if started and not ctx.fixture:
+    if outcome is TerminalReason.OK and not ctx.fixture:
         staged = {entry.path for entry in evidence}
         params["gate"] = {"artifacts": [name for name in ctx.class_outputs if name in staged]}
     try:
         daemon.until_reply(lambda: daemon.finish(params))
     except EvalwrightError as error:
         if error.code not in _LOST_CODES:
+            raise
+
+
+def _add_file(task_dir: Path | None, evidence_dir: Path, name: str, data: bytes) -> None:
+    """Add a runner file to the evidence. Raises ``OSError`` unless exactly ``data`` is there.
+
+    The copy in ``artifacts/`` is only for reading, and the harness can make it fail.
+    """
+    try:
+        add_runner_file(task_dir, evidence_dir, name, data)
+    except OSError as error:
+        try:
+            written = (evidence_dir / name).read_bytes()
+        except OSError:
+            raise error from None
+        if written != data:
             raise
 
 

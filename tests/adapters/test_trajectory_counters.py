@@ -6,7 +6,8 @@ import logging
 import pytest
 from fake_tokens import FAKE_TOKENS
 
-from evalwright.adapters.claude_stream import to_jsonl, to_trajectory
+from evalwright.adapters.base import to_jsonl
+from evalwright.adapters.claude_stream import to_trajectory
 from evalwright.adapters.trajectory_counters import summarize
 from evalwright.core.errors import ErrorCode
 
