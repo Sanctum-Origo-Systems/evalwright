@@ -1,4 +1,4 @@
-"""``evalwright add mr`` and ``evalwright status`` (FR-13), mostly against a real daemon.
+"""``evalwright add mr``, ``status``, ``show`` and ``cancel`` (FR-13), mostly on a real daemon.
 
 Every home is ``short_tmp`` or a folder in it. A fake daemon stands in where the answer must be
 one that the real daemon doesn't give.
@@ -19,16 +19,22 @@ from evalwright.cli import tasks as tasks_module
 from evalwright.cli.main import main
 from evalwright.config.load import socket_path_ok
 from evalwright.core.clock import FakeClock
+from evalwright.daemon.identities import issue_tokens
 from evalwright.store.repo import transaction
 
 OTHER_URL = "https://example.com/x/y/pull/1"
 ADD = ["add", "mr", FIXTURE_URL]
 STATUS = ["status"]
+SHOW = ["show", "40"]
+CANCEL = ["cancel", "40"]
 MARKER = "marker-7d20"
 DAY = 86_400
 MAX_COLUMNS = 100
 
-both_commands = pytest.mark.parametrize("command", [ADD, STATUS], ids=["add-mr", "status"])
+every_command = pytest.mark.parametrize(
+    "command", [ADD, STATUS, SHOW, CANCEL], ids=["add-mr", "status", "show", "cancel"]
+)
+by_id = pytest.mark.parametrize("command", [SHOW, CANCEL], ids=["show", "cancel"])
 flag_position = pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
 
 
@@ -110,6 +116,71 @@ def _insert_task(daemon, task_id, *, state, label, class_="mr_review", attempts=
                 "VALUES (?, ?, ?, 'fake', 'fake', '1.0.0', 'error', 7, 'evidence-dir')",
                 (f"uid-{task_id}-{n}", task_id, n),
             )
+
+
+def _shown_task(**fields):
+    """A task as ``task.show`` gives it, with some fields changed."""
+    absent = ("finished_at", "purged_at", "fail_code", "fail_reason", "status_line", "gate_status")
+    return (
+        _task(attempts=[], files=[], template="mr", source=FIXTURE_URL, pinned=False, not_before=0)
+        | dict.fromkeys(absent)
+        | fields
+    )
+
+
+def _write(daemon, sql, *values):
+    with transaction(daemon.conn):
+        return daemon.conn.execute(sql, values).lastrowid
+
+
+def _start_attempt(daemon, task_id):
+    """Give an inserted task a live attempt. Returns the attempt's ID and its bridge token."""
+    attempt_id = _write(
+        daemon,
+        "INSERT INTO attempts (uid, task_id, n, endpoint, harness, harness_version, state, "
+        "started_at, evidence_dir) "
+        "VALUES (?, ?, 1, 'fake', 'fake', '1.0.0', 'running', 7, 'evidence-dir')",
+        f"uid-{task_id}",
+        task_id,
+    )
+    return attempt_id, issue_tokens(daemon.store, task_id, attempt_id, daemon.clock)[1]
+
+
+def _report_status(daemon, attempt_id, bridge, text):
+    response = daemon.call("worker.report_status", bridge, attempt_id=attempt_id, text=text)
+    assert response["result"] == {"ok": True}
+
+
+def _insert_ended_task(daemon, task_id, *, state, gate):
+    """A task whose attempt ended well, with a gate of the status ``gate``."""
+    _insert_task(daemon, task_id, state=state, label="public")
+    attempt_id, _ = _start_attempt(daemon, task_id)
+    _write(
+        daemon,
+        "UPDATE attempts SET state = 'ok', terminal_reason = 'ok', ended_at = 8 WHERE id = ?",
+        attempt_id,
+    )
+    _write(
+        daemon,
+        "INSERT INTO gates (task_id, attempt_id, status, opened_at) VALUES (?, ?, ?, 8)",
+        *(task_id, attempt_id, gate),
+    )
+
+
+def _insert_artifact(daemon, task_id, path, size):
+    _write(
+        daemon,
+        "INSERT INTO artifacts (task_id, path, bytes, sha256) VALUES (?, ?, ?, ?)",
+        *(task_id, path, size, "ab" * 32),
+    )
+
+
+def _insert_evidence(daemon, attempt_id, path, size):
+    _write(
+        daemon,
+        "INSERT INTO evidence_files (attempt_id, path, bytes, sha256) VALUES (?, ?, ?, ?)",
+        *(attempt_id, path, size, "ab" * 32),
+    )
 
 
 # add mr
@@ -220,6 +291,12 @@ def test_any_other_refusal_of_a_new_task_is_exit_1(short_tmp, run, code):
         ["status", "--home", ""],
         ["--home", "", "status"],
         ["status", "--nope"],
+        ["show"],
+        ["show", "poem"],
+        ["show", "1", "2"],
+        ["cancel"],
+        ["cancel", "two\nlines"],
+        ["cancel", "1.5"],
     ],
     ids=ascii,
 )
@@ -328,10 +405,295 @@ def test_an_api_error_without_an_exit_code_of_its_own_is_exit_1(short_tmp, run, 
     assert "it was refused" in err
 
 
+# show
+
+
+def test_show_prints_the_task_and_its_attempts(short_tmp, daemon, run):
+    run(*ADD, "--home", short_tmp)
+    [(task_id,)] = daemon.conn.execute("SELECT id FROM tasks").fetchall()
+    _write(daemon, "UPDATE tasks SET state = 'running' WHERE id = ?", task_id)
+    attempt_id, _ = _start_attempt(daemon, task_id)
+    _insert_evidence(daemon, attempt_id, "run.json", 500)
+    _write(
+        daemon,
+        "UPDATE attempts SET state = 'error', terminal_reason = 'error', "
+        "error_code = 'gate_request', model = 'model-name', ended_at = 67, duration_ms = 60000, "
+        "num_turns = 0, "
+        "input_tokens = 105, output_tokens = 106, cost_usd = 0.25",
+    )
+
+    code, out, err = run("show", task_id, "--home", short_tmp, now=NOW + 3 * 3600)
+
+    assert (code, err) == (0, "")
+    assert out.splitlines() == [
+        f"task {task_id}",
+        "  class: mr_review",
+        "  template: mr",
+        f"  source: {FIXTURE_URL}",
+        "  label: public",
+        "  state: running",
+        "  pinned: no",
+        "  created_at: 3h ago",
+        "  attempts: 1",
+        "attempt 1",
+        "  state: error",
+        "  error_code: gate_request",
+        "  terminal_reason: error",
+        "  endpoint: fake",
+        "  harness: fake",
+        "  harness_version: 1.0.0",
+        "  model: model-name",
+        "  started_at: 3h ago",
+        "  ended_at: 3h ago",
+        "  duration_ms: 60000",
+        "  num_turns: 0",
+        "  input_tokens: 105",
+        "  output_tokens: 106",
+        "  cost_usd: 0.25",
+        "  file (500 bytes): run.json",
+    ]
+
+
+def test_show_prints_every_attempt_in_order(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="failed", label="private", attempts=3)
+    _insert_task(daemon, 41, state="failed", label="private", attempts=1)
+    _, out, _ = run(*SHOW, "--home", short_tmp)
+    lines = out.splitlines()
+    assert "  attempts: 3" in lines
+    headings = [line for line in lines if not line.startswith(" ")]
+    assert headings == ["task 40", "attempt 1", "attempt 2", "attempt 3"]
+
+
+def test_show_prints_the_latest_status_line_until_the_attempt_ends(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="running", label="public")
+    attempt_id, bridge = _start_attempt(daemon, 40)
+    assert "status_line" not in run(*SHOW, "--home", short_tmp)[1]
+    _report_status(daemon, attempt_id, bridge, "status-one")
+    _report_status(daemon, attempt_id, bridge, "status-two")
+
+    code, out, err = run(*SHOW, "--home", short_tmp)
+
+    assert (code, err) == (0, "")
+    assert "  status_line: status-two" in out.splitlines()
+    assert "status-one" not in out
+    _write(daemon, "UPDATE attempts SET state = 'error', terminal_reason = 'error'")
+    assert "status" not in run(*SHOW, "--home", short_tmp)[1]
+
+
+def test_show_prints_the_gate_status(short_tmp, daemon, run):
+    _insert_ended_task(daemon, 40, state="waiting_gate", gate="open")
+    code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert "  gate_status: open" in out.splitlines()
+
+
+def test_show_prints_why_a_task_failed(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="failed", label="public")
+    reason = "diff_empty: check that the change isn't merged"
+    _write(
+        daemon,
+        "UPDATE tasks SET fail_code = 'PREFLIGHT_FAILED', fail_reason = ?, pinned = 1",
+        reason,
+    )
+    code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert "  fail_code: PREFLIGHT_FAILED" in out.splitlines()
+    assert f"  fail_reason: {reason}" in out.splitlines()
+    assert "  pinned: yes" in out.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("state", "seconds", "shown"),
+    [("queued", 300, True), ("queued", 0, False), ("cancelled", 300, False)],
+    ids=["waits", "due", "cancelled"],
+)
+def test_show_says_when_a_queued_task_may_start(short_tmp, daemon, run, state, seconds, shown):
+    _insert_task(daemon, 40, state=state, label="public")
+    _write(daemon, "UPDATE tasks SET not_before = ?", NOW + seconds)
+    _, out, _ = run(*SHOW, "--home", short_tmp)
+    assert ("  not_before: in 5m" in out.splitlines()) == shown
+    assert ("not_before" in out) == shown
+
+
+def test_show_prints_a_file_with_a_hostile_name_on_one_line(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="running", label="public")
+    attempt_id, _ = _start_attempt(daemon, 40)
+    _insert_artifact(daemon, 40, "artifacts/a\nb\x1b[2J.md", 12)
+    _insert_evidence(daemon, attempt_id, "c\r\nd\x1b[31m.json", 34)
+
+    code, out, err = run(*SHOW, "--home", short_tmp)
+
+    assert (code, err) == (0, "")
+    lines = out.split("\n")
+    assert r"  file (12 bytes): artifacts/a\nb\x1b[2J.md" in lines
+    assert r"  file (34 bytes): c\r\nd\x1b[31m.json" in lines
+    assert all(line.isprintable() for line in lines)
+
+
+@pytest.mark.parametrize(
+    "unit", ["x", "word ", "\x1b", "語"], ids=["one-word", "words", "escapes", "wide"]
+)
+def test_every_line_of_show_fits(short_tmp, daemon, run, unit):
+    def long(name, length=400):
+        return name + (unit * length)[: length - len(name)]
+
+    _insert_task(daemon, 40, state="running", label="public", class_=long("class"))
+    _write(
+        daemon,
+        "UPDATE tasks SET source = ?, fail_code = 'code', fail_reason = ?",
+        *(long("source"), long("reason")),
+    )
+    attempt_id, bridge = _start_attempt(daemon, 40)
+    _write(daemon, "UPDATE attempts SET model = ?, endpoint = ?", long("model"), long("endpoint"))
+    _insert_artifact(daemon, 40, long("artifact"), 12)
+    _insert_evidence(daemon, attempt_id, long("evidence"), 34)
+    _report_status(daemon, attempt_id, bridge, long("status", 200))
+
+    code, out, err = run(*SHOW, "--home", short_tmp)
+
+    assert (code, err) == (0, "")
+    lines = out.splitlines()
+    assert max(map(len, lines)) <= MAX_COLUMNS
+    assert max(len(line) + line.count("語") for line in lines) <= MAX_COLUMNS
+    # Only spaces are lost, at the start and the end of a line.
+    joined = "".join(out.split())
+    names = ["class", "source", "reason", "model", "endpoint", "artifact", "evidence"]
+    for name in names:
+        value = long(name).replace("\x1b", r"\x1b")
+        assert "".join(value.split()) in joined
+    if unit != "\x1b":  # the daemon drops it from a status
+        assert "".join(long("status", 200).split()) in joined
+
+
+def test_show_breaks_a_long_line_at_a_space(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="failed", label="public")
+    _write(daemon, "UPDATE tasks SET fail_reason = ?", "nine char " * 20 + "end")
+    _, out, _ = run(*SHOW, "--home", short_tmp)
+    lines = out.splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith("  fail_reason: "))
+    assert lines[start : start + 3] == [
+        "  fail_reason: " + "nine char " * 8 + "nine",
+        "      char " + "nine char " * 8 + "nine char",
+        "      nine char nine char end",
+    ]
+    assert len(lines[start + 1]) == MAX_COLUMNS  # a line may be exactly that long
+
+
+def test_show_never_prints_the_content_of_a_file(short_tmp, daemon, run):
+    params = {"class": "mr_review", "template": "mr", "source": FIXTURE_URL}
+    task_id = daemon.call("task.add", **params, text=f"spec-{MARKER}")["result"]["task_id"]
+    folder = daemon.task_dir(task_id)
+    (folder / "artifacts").mkdir()
+    sizes = {}
+    for name in ("review.md", "review.json"):
+        content = f"{name}-{MARKER}"
+        (folder / "artifacts" / name).write_text(content)
+        sizes[f"artifacts/{name}"] = len(content)
+        _insert_artifact(daemon, task_id, f"artifacts/{name}", len(content))
+    assert MARKER in (folder / "spec.md").read_text()
+
+    code, out, err = run("show", task_id, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert MARKER not in out
+    for path, size in sizes.items():
+        assert f"  file ({size} bytes): {path}" in out.splitlines()
+
+    code, out, err = run("show", task_id, "--json", "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert MARKER not in out
+    assert {file["path"]: file["bytes"] for file in json.loads(out)["files"]} == sizes
+
+
+# cancel
+
+
+@pytest.mark.parametrize("state", ["queued", "waiting_gate", "running"])
+def test_cancel_cancels_a_task_that_has_not_ended(short_tmp, daemon, run, state):
+    if state == "waiting_gate":
+        _insert_ended_task(daemon, 40, state=state, gate="open")
+    else:
+        _insert_task(daemon, 40, state=state, label="public")
+    if state == "running":
+        _start_attempt(daemon, 40)
+    _insert_task(daemon, 41, state="queued", label="public")
+
+    assert run(*CANCEL, "--home", short_tmp) == (0, "task 40 cancelled\n", "")
+
+    code, out, err = run(*SHOW, "--json", "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["state"] == "cancelled"
+    assert daemon.store.get_task(41).state == "queued"
+
+
+def test_cancel_of_a_done_task_is_exit_7(short_tmp, daemon, run):
+    _insert_ended_task(daemon, 40, state="done", gate="decided")
+    code, out, err = run(*CANCEL, "--home", short_tmp)
+    assert code == 7
+    _assert_one_line(out, err)
+    assert "task 40: " in err
+    assert "done" in err
+    assert "evalwright show 40" in err
+    assert json.loads(run(*SHOW, "--json", "--home", short_tmp)[1])["state"] == "done"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"", b"not json\n", _response(result={})],
+    ids=["closed", "not-json", "wrong-shape"],
+)
+def test_without_an_answer_the_task_may_have_been_cancelled(short_tmp, run, answer):
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*CANCEL, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert "may have been cancelled" in err
+    assert "evalwright show 40" in err
+
+
+def test_after_ctrl_c_the_task_may_have_been_cancelled(short_tmp, monkeypatch, run):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tasks_module, "call", interrupted)
+    code, out, err = run(*CANCEL, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert "may have been cancelled" in err
+    assert "start over" not in err
+
+
+# show and cancel
+
+
+@by_id
+@pytest.mark.parametrize("task_id", [99, 0, -1, 2**70])
+def test_a_missing_task_is_exit_6(short_tmp, daemon, run, command, task_id):
+    _insert_task(daemon, 40, state="queued", label="public")
+    code, out, err = run(command[0], task_id, "--home", short_tmp)
+    assert code == 6
+    _assert_one_line(out, err)
+    assert f"task {task_id}: there is no such task" in err
+    assert "evalwright status" in err
+
+
+@by_id
+def test_a_hint_of_the_daemon_comes_before_the_commands_own(short_tmp, run, command):
+    error = {"code": 1007, "message": "", "data": {"hint": "ask a teapot"}}
+    with fake_daemon(short_tmp / "evalwright.sock", saying(_response(error=error))):
+        code, out, err = run(*command, "--home", short_tmp)
+    assert (code, out, err) == (7, "", "evalwright: task 40: INVALID_STATE: ask a teapot\n")
+
+
+@by_id
+def test_any_other_refusal_is_exit_1(short_tmp, run, command):
+    with fake_daemon(short_tmp / "evalwright.sock", _error(1013, "it was refused")):
+        assert run(*command, "--home", short_tmp) == (1, "", "evalwright: it was refused\n")
+
+
 # Answers that the real daemon doesn't give
 
 
-@both_commands
+@every_command
 def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, command):
     assert tasks_module.CALL_SECONDS == 30
     monkeypatch.setattr(tasks_module, "CALL_SECONDS", 0.2)
@@ -341,6 +703,7 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
     _assert_one_line(out, err)
     assert "did not answer in time" in err
     assert ("may have been added" in err) == (command == ADD)
+    assert ("may have been cancelled" in err) == (command == CANCEL)
 
 
 @pytest.mark.parametrize(
@@ -352,8 +715,27 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
         (STATUS, {"tasks": [1]}),
         (STATUS, {"tasks": [_task(created_at="today")]}),
         (STATUS, {"tasks": [_task(state=["queued"])]}),
+        (SHOW, {}),
+        (SHOW, _shown_task(attempts=1)),
+        (SHOW, _shown_task(attempts=[{}])),
+        (SHOW, _shown_task(files=None)),
+        (SHOW, _shown_task(created_at="today")),
+        (CANCEL, {}),
     ],
-    ids=["add-mr", "no-tasks", "null", "not-a-task", "created-at", "state"],
+    ids=[
+        "add-mr",
+        "no-tasks",
+        "null",
+        "not-a-task",
+        "created-at",
+        "state",
+        "show",
+        "show-attempts",
+        "show-attempt",
+        "show-files",
+        "show-created-at",
+        "cancel",
+    ],
 )
 def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, run, command, result):
     with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
@@ -391,7 +773,32 @@ def test_add_mr_escapes_what_the_daemon_sends(short_tmp, run):
     assert (code, out, err) == (0, f"task 41 added, label {ESCAPED}\n", "")
 
 
-@both_commands
+def test_show_escapes_what_the_daemon_sends(short_tmp, run):
+    names = ("class", "template", "source", "label", "state", "gate_status")
+    names += ("fail_code", "fail_reason", "status_line")
+    result = _shown_task(**dict.fromkeys(names, HOSTILE))
+    with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
+        code, out, err = run(*SHOW, "--home", short_tmp)
+        assert (code, err) == (0, "")
+        lines = out.removesuffix("\n").split("\n")
+        assert [line for line in lines if ESCAPED in line] == [
+            f"  {name}: {ESCAPED}" for name in names
+        ]
+        assert all(line.isprintable() for line in lines)
+
+        code, out, err = run(*SHOW, "--json", "--home", short_tmp)
+    assert (code, json.loads(out), err) == (0, result, "")
+    assert out.removesuffix("\n").isprintable()
+
+
+def test_cancel_escapes_what_the_daemon_sends(short_tmp, run):
+    answer = _response(result={"task_id": 40, "state": HOSTILE})
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*CANCEL, "--home", short_tmp)
+    assert (code, out, err) == (0, f"task 40 {ESCAPED}\n", "")
+
+
+@every_command
 def test_the_stack_trace_escapes_what_the_daemon_sends(short_tmp, run, command):
     with fake_daemon(short_tmp / "evalwright.sock", _error(-32602, "no\x1b[2J \ud800")):
         code, out, err = run(*command, "--debug", "--home", short_tmp)
@@ -405,7 +812,7 @@ def test_the_stack_trace_escapes_what_the_daemon_sends(short_tmp, run, command):
 # Output that can't be written
 
 
-@both_commands
+@every_command
 @pytest.mark.parametrize("flags", [[], ["--json"]], ids=["plain", "json"])
 def test_output_that_cannot_be_written_is_exit_1(short_tmp, daemon, command, flags):
     _insert_task(daemon, 40, state="queued", label="public")
@@ -418,6 +825,7 @@ def test_output_that_cannot_be_written_is_exit_1(short_tmp, daemon, command, fla
     assert "Exception ignored" not in done.stderr
     assert os.strerror(errno.EBADF) in done.stderr
     assert ("task 41 was added" in done.stderr) == (command == ADD)
+    assert ("task 40 was cancelled" in done.stderr) == (command == CANCEL)
     [(newest,)] = daemon.conn.execute("SELECT max(id) FROM tasks").fetchall()
     assert newest == (41 if command == ADD else 40)
 
@@ -435,10 +843,11 @@ def test_a_reader_that_is_gone_is_not_a_failure(short_tmp, count):
     assert (done.returncode, done.stderr) == (0, "")
 
 
-@both_commands
+@every_command
 def test_a_stdout_closed_before_the_start_is_not_a_failure(
     short_tmp, daemon, monkeypatch, run, command
 ):
+    _insert_task(daemon, 40, state="queued", label="public")
     monkeypatch.setattr(sys, "stdout", None)  # as Python sets it then
     assert run(*command, "--home", short_tmp) == (0, "", "")
 
@@ -456,6 +865,18 @@ def test_json_is_the_result_of_the_call(short_tmp, daemon, run, after):
     code, out, err = run(*_with_flags(STATUS, after, "--json"), "--home", short_tmp)
     assert (code, err) == (0, "")
     assert json.loads(out) == daemon.call("task.list")["result"]
+
+    _insert_task(daemon, 40, state="running", label="public")
+    attempt_id, bridge = _start_attempt(daemon, 40)
+    _report_status(daemon, attempt_id, bridge, "reading")
+    _insert_artifact(daemon, 40, "artifacts/a\nb\x1b[2J.md", 12)
+    code, out, err = run(*_with_flags(SHOW, after, "--json"), "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert json.loads(out) == daemon.call("task.show", task_id=40)["result"]
+
+    code, out, err = run(*_with_flags(CANCEL, after, "--json"), "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {"task_id": 40, "state": "cancelled"}
 
 
 @flag_position
@@ -499,7 +920,7 @@ def test_the_socket_setting_is_honored(short_tmp, run):
 # No daemon
 
 
-@both_commands
+@every_command
 @pytest.mark.parametrize("stale", [False, True], ids=["no-socket", "stale-socket"])
 def test_without_a_daemon_it_is_exit_3(short_tmp, run, command, stale):
     path = short_tmp / "evalwright.sock"
@@ -513,7 +934,7 @@ def test_without_a_daemon_it_is_exit_3(short_tmp, run, command, stale):
     assert "evalwright daemon --foreground" in err
 
 
-@both_commands
+@every_command
 @flag_position
 def test_debug_adds_the_stack_trace(short_tmp, run, command, after):
     code, out, err = run(*_with_flags(command, after, "--debug"), "--home", short_tmp)
@@ -522,7 +943,7 @@ def test_debug_adds_the_stack_trace(short_tmp, run, command, after):
     assert err.splitlines()[-1].startswith("evalwright: no daemon is running")
 
 
-@both_commands
+@every_command
 def test_a_too_long_socket_path_is_exit_1(short_tmp, run, command):
     home = short_tmp / ("h" * 120)
     path = home / "evalwright.sock"

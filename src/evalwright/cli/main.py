@@ -339,8 +339,8 @@ def main(
     """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
-    real one. ``clock`` is what ``status`` measures ages with, by default the machine's.
-    ``harness`` is what ``doctor`` tests, by default the one that the config names.
+    real one. ``clock`` is what ``status`` and ``show`` measure ages with, by default the
+    machine's. ``harness`` is what ``doctor`` tests, by default the one that the config names.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
