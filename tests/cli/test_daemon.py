@@ -19,12 +19,19 @@ import evalwright
 from evalwright.cli import main as main_module
 from evalwright.cli.client import call
 from evalwright.cli.main import build_parser, main
+from evalwright.daemon import rpc
 from evalwright.daemon.server import Daemon
 
 WAIT_SECONDS = 30
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
 PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 1}
 FOREGROUND = ["daemon", "--foreground"]
+
+
+@pytest.fixture(autouse=True)
+def _own_registry(monkeypatch):
+    """What a daemon in this process registers is gone after the test."""
+    monkeypatch.setattr(rpc, "_methods", dict(rpc._methods))
 
 
 @pytest.fixture

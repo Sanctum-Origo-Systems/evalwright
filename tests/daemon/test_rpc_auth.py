@@ -337,8 +337,6 @@ def test_a_refused_heartbeat_leaves_the_lease_unchanged(
 @pytest.mark.parametrize("which", ["runner", "bridge"])
 @pytest.mark.parametrize("method", ["daemon.ping", "task.list"])
 def test_a_token_never_gets_the_users_methods(client, conn, tokens, method, which):
-    if method == "task.list":  # it has no handler of its own yet
-        rpc.register(method, lambda params, identity: [], {IdentityKind.USER})
     token = getattr(tokens[ATTEMPT], which)
     response = client.call(method, token, attempt_id=ATTEMPT)
     assert _code(response) == FORBIDDEN_SCOPE

@@ -9,7 +9,7 @@ import hashlib
 import hmac
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
@@ -18,6 +18,7 @@ from evalwright.store.base import Store
 from evalwright.store.repo import add_worker_identity_rows
 
 TOKEN_BYTES = 32
+_TOKEN_CHARS = 43  # the length of a token: TOKEN_BYTES in base64, without the padding
 
 _OWNER = "user"  # the one owner there is
 
@@ -104,6 +105,16 @@ def resolve(store: Store, token: object) -> Identity:
     if identity is None or not hmac.compare_digest(identity.token_hash, token_hash):
         raise EvalwrightError(ErrorCode.BAD_TOKEN, "unknown token")
     return identity
+
+
+def find_tokens(text: str, token_hashes: Collection[str]) -> set[str]:
+    """The tokens in ``text`` whose hash is in ``token_hashes``, wherever in it they start.
+
+    It makes about one hash per character, so it is only for a short text.
+    """
+    starts = range(len(text) - _TOKEN_CHARS + 1)
+    candidates = {text[start : start + _TOKEN_CHARS] for start in starts}
+    return {candidate for candidate in candidates if _hash(candidate) in token_hashes}
 
 
 def revoke_attempt(store: Store, attempt_id: int, clock: Clock) -> None:
