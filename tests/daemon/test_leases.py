@@ -170,6 +170,22 @@ def test_a_lease_can_be_extended_until_the_second_before_it_expires(conn, clock,
     assert _times(conn) == (NOW + TTL - 1, NOW + 2 * TTL - 1)
 
 
+def test_a_heartbeat_says_whether_the_task_is_cancelled(conn, clock, store, leases, lease):
+    _move(store, lease, TaskState.QUEUED, TaskState.PREFLIGHT, TaskState.RUNNING)
+    assert leases.heartbeat(ATTEMPT) is False
+    _move(store, lease, TaskState.RUNNING, TaskState.CANCELLED)
+    for _ in range(2):
+        clock.advance(600)
+        assert leases.heartbeat(ATTEMPT) is True
+        assert _times(conn) == (clock.now(), clock.now() + TTL)
+
+
+def test_a_heartbeat_ignores_the_cancel_of_another_task(conn, store, leases, lease):
+    other = _add_task(conn, store)
+    _move(store, other, TaskState.QUEUED, TaskState.CANCELLED)
+    assert leases.heartbeat(ATTEMPT) is False
+
+
 def _delete_lease(conn, clock):
     conn.execute("DELETE FROM leases")
 
@@ -187,7 +203,12 @@ def _start_stop(conn, clock):
         pytest.param(_start_stop, id="stopping"),
     ],
 )
-def test_a_heartbeat_without_a_live_lease_is_lease_lost(conn, clock, leases, lease, lose):
+@pytest.mark.parametrize("cancelled", [False, True], ids=["live", "cancelled"])
+def test_a_heartbeat_without_a_live_lease_is_lease_lost(
+    conn, clock, store, leases, lease, lose, cancelled
+):
+    if cancelled:
+        _move(store, lease, TaskState.QUEUED, TaskState.CANCELLED)
     lose(conn, clock)
     conn.commit()
     before = _contents(conn)

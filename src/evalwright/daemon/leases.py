@@ -173,8 +173,11 @@ class Leases:
         attempt_id: int,
         harness_pgid: int | None = None,
         harness_started_at: int | None = None,
-    ) -> None:
-        """Extend the attempt's lease from now, in a transaction of its own.
+    ) -> bool:
+        """Extend the attempt's lease from now, and return whether its task is ``cancelled``.
+
+        Both happen in one transaction of its own. The attempt of a cancelled task still holds its
+        lease, and needs it to finish.
 
         The first call that names the harness process group stores it with its leader's start
         time. Later ones don't change either. Raises ``ValueError`` for one without the other.
@@ -203,6 +206,12 @@ class Leases:
             if not updated:
                 message = f"attempt {attempt_id} no longer holds its lease"
                 raise EvalwrightError(ErrorCode.LEASE_LOST, message)
+            [state] = self._conn.execute(
+                "SELECT tasks.state FROM leases JOIN tasks ON tasks.id = leases.task_id "
+                "WHERE leases.attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        return state == TaskState.CANCELLED
 
     def expire(self, now: int, spawner: Spawner) -> None:
         """End every attempt whose lease has expired, and take each stop as far as it can go.
