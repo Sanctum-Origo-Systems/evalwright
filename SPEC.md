@@ -365,14 +365,14 @@ they never open a user gate.
 - A gate decision is `accepted`, `edited` (accepted after the user changed the draft by hand,
   `evalwright approve <id> --edited`) or `rejected` (`evalwright reject <id>`). All three are
   signed and end in `done`; the decision row says which.
-- **Tampered gates.** `gate.list`, `task.show` and dispatch re-verify stored decisions. One that
-  names the configured key and fails marks its gate `tampered` and moves the task back from `done`
-  to `waiting_gate` in one transaction (audited), clearing `finished_at`; status shows `TAMPERED`.
-  Only a new signed decision moves it on: it is verified like any other and accepted on the
-  `tampered` gate. This is the one way out of a terminal state. A reopened task is active again, so
-  retention skips it. A task already purged (`purged_at` set) has nothing left to decide on: its
-  gate is marked `tampered` and it stays `done`, shown as `TAMPERED`, and a new decision on it is
-  refused.
+- **Tampered gates.** `gate.list`, `task.show`, dispatch and a sweep before a purge
+  ([Retention](#retention)) re-verify stored decisions. One that names the configured key and fails
+  marks its gate `tampered` and moves the task back from `done` to `waiting_gate` in one transaction
+  (audited), clearing `finished_at`; status shows `TAMPERED`. Only a new signed decision moves it
+  on: it is verified like any other and accepted on the `tampered` gate. This is the one way out of
+  a terminal state. A reopened task is active again, so retention skips it. A task already purged
+  (`purged_at` set) has nothing left to decide on: its gate is marked `tampered` and it stays
+  `done`, shown as `TAMPERED`, and a new decision on it is refused.
 - **Unverified decisions.** A stored decision whose `approvals.key_id` isn't that of the configured
   public key, or any decision while no valid key is configured, can't be checked. The daemon stores
   nothing, so the gate stays `decided` and the task `done`. `gate.list`, `task.show` and `evalwright
@@ -1059,9 +1059,9 @@ needs a new decision. Only a purged task's files may be missing: one that's stil
 match. So a purge sets `purged_at` before it deletes the first file.
 
 A refusal stores nothing, so no approval row and no nonce are kept for it. Stored signed rows are
-re-verified on read (`gate.list`, `task.show`, dispatch). A gate decision also fails if a later
-`approvals` row names the same gate, or if the gate's newest `gate_decided` audit row names another
-approval. One that fails reopens its gate ([Task
+re-verified on read (`gate.list`, `task.show`, dispatch, and a sweep before a purge). A gate
+decision also fails if a later `approvals` row names the same gate, or if the gate's newest
+`gate_decided` audit row names another approval. One that fails reopens its gate ([Task
 lifecycle](#task-lifecycle)). A `done` task without an intact decision is always reported, as
 `TAMPERED` or as `UNVERIFIED` (below), also if its row says that it's a fixture task. A
 `label_change` or `label_at_add` that fails is void: the task's label goes back to the highest label
@@ -1306,10 +1306,60 @@ revision's tree, written by the driver ([Source drivers](#source-drivers)), outs
 Nothing under `work/` is a git repository: after `fetch`, the preflight step (`daemon/preflight.py`)
 fails the task with `PREFLIGHT_FAILED` (`data.check = "no_git_in_work"`) if any `.git` file or
 folder is under `work/`, or any folder that git takes for a repository ([Source
-drivers](#source-drivers) has the exact rule). Retention by label after `finished_at`: `private` 7
-days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after a failure or
-cancel. Evidence goes with its task. Pinned and active tasks are never deleted. Active means not
-terminal, or holding a lease row (a stuck lease keeps its task's folders whatever the task's state).
+drivers](#source-drivers) has the exact rule). What is deleted, and when, is in
+[Retention](#retention). A task is active when it isn't terminal or holds a lease row (a stuck lease
+keeps its task's folders whatever the task's state).
+
+## Retention
+
+FR-7. What evalwright deletes by itself. Only the daemon does it, in a sweep: after its first tick,
+once a day at `retention.sweep_time` (local time; a computer that slept catches up at the next
+tick), and for `evalwright clean`. `evalwright clean --dry-run` lists what a sweep would delete now.
+A day is 24 hours.
+
+- **Never touched:** pinned tasks and active ones ([Home folder](#home-folder)). So a task that
+  waits at its gate or for a retry, or that was reopened as `TAMPERED`, keeps everything.
+- **Workspace:** `work/`, `run/` with the harness's raw stream, which quotes the source, and a
+  `source.git/` that a fetch left behind. For a `done` task they go at the next sweep, for a
+  `failed`, `cancelled` or `graded` one `work_on_failure_days` after `finished_at`. `spec.md` and
+  `artifacts/`, whose files a stored decision covers, stay until the purge.
+- **Purge:** `tasks/<id>/` as a whole and the evidence folder of each of its attempts, once
+  `artifacts_days` for the task's current label have passed since `finished_at`: `private` 7,
+  `work_confidential` 30, `public` 30. The rows stay, with `purged_at` set, so a decision that held
+  still holds ([Signed actions](#signed-actions)).
+- **Decisions.** A `done` task is purged only while its decision is intact, checked as on read
+  ([Signed actions](#signed-actions)): afterwards nobody could notice that a file had been changed.
+  A decision that fails reopens the task ([Task lifecycle](#task-lifecycle)) and nothing of it is
+  deleted. A task whose decision is `UNVERIFIED`, or that is `done` without one, stays as it is and
+  isn't purged: only its workspace goes. Each sweep logs what it keeps and why. For an `UNVERIFIED`
+  one, the right key or a new signed decision lets the next sweep purge it.
+- **When it is checked.** The files are hashed before the transaction, without the write lock. The
+  transaction only compares the gate, its approval, and each file's inode, size, mtime and ctime
+  with what they were before the check (not the atime, which the check itself changes). If one
+  differs, the task waits for the next sweep. A change after the commit is too late. The workspace
+  needs no check, because no signature covers it, and neither does a purge that has begun.
+- **Cache:** while no lease exists, a `cache/` over `cache_cap_gb` loses its oldest entries until it
+  isn't. 1 GB is 2^30 bytes.
+- **Nothing else goes.** `total_cap_gb` deletes nothing: over it, the daemon's log says so. An entry
+  of `tasks/` or `evidence/` that no row names stays, and so do `evals/`, `selftest/` and
+  `reset-exports/`.
+- **Order.** One transaction reads the task and its lease again and does nothing if the rule no
+  longer holds. Otherwise it writes the `deleted` audit row, `{kind, bytes}` with the kind
+  `workspace`, `purge` or `cache`, and sets `purged_at` for a purge. The files go only after its
+  commit, so a pin that comes later is too late. If the daemon dies in between, the next sweep
+  deletes the rest: a task with `purged_at` whose folders are still there is due at once, and gets
+  no second row.
+- **Safe deletion.** Everything goes through open folder descriptors under the home, at any depth. A
+  link is removed as itself and never followed. What can't be deleted stops nothing else: the log
+  says so without a name from the task, and the next sweep tries again.
+- **Clock.** A clock that was set far ahead would make everything due at once. So when something is
+  due, no sweep deletes anything for 20 hours after a step of over 14 days between one audit row and
+  the next, or between the newest one and now. In the second case the sweep first writes a `refused`
+  row with the reason `clock_step`, which records the step. A row dated later than now holds nothing:
+  the clock was set back since. If the newest row is over a day ahead, the sweep adds the same row at
+  the time of now, also with nothing due, or a second step ahead wouldn't show. The log and
+  `evalwright clean` say until when nothing is deleted, and to check the clock. A computer that was
+  off that long, or had nothing to do, waits too.
 
 ## Config
 
