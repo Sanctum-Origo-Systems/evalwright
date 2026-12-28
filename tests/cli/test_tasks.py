@@ -4,6 +4,7 @@ Every home is ``short_tmp`` or a folder in it. A fake daemon stands in where the
 one that the real daemon doesn't give.
 """
 
+import errno
 import json
 import os
 import socket
@@ -86,7 +87,8 @@ def _task(**fields):
 def _run_process(*argv, stdout):
     """Run a command as a process of its own, for what happens at Python's exit."""
     return subprocess.run(
-        [sys.executable, "-m", "evalwright.cli.main", *map(str, argv)],
+        # -I ignores PYTHONUNBUFFERED, which would hide output left in the buffer.
+        [sys.executable, "-I", "-m", "evalwright.cli.main", *map(str, argv)],
         stdout=stdout,
         stderr=subprocess.PIPE,
         text=True,
@@ -403,17 +405,18 @@ def test_the_stack_trace_escapes_what_the_daemon_sends(short_tmp, run, command):
 # Output that can't be written
 
 
-@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="only Linux has /dev/full")
 @both_commands
 @pytest.mark.parametrize("flags", [[], ["--json"]], ids=["plain", "json"])
-def test_a_full_disk_is_exit_1(short_tmp, daemon, command, flags):
+def test_output_that_cannot_be_written_is_exit_1(short_tmp, daemon, command, flags):
     _insert_task(daemon, 40, state="queued", label="public")
-    with open("/dev/full", "w") as full:
-        done = _run_process(*command, *flags, "--home", short_tmp, stdout=full)
+    path = short_tmp / "stdout"
+    path.touch()
+    with path.open() as read_only:  # so that writing to it fails, on Linux and on macOS
+        done = _run_process(*command, *flags, "--home", short_tmp, stdout=read_only)
     assert done.returncode == 1
     _assert_one_line("", done.stderr)
     assert "Exception ignored" not in done.stderr
-    assert "No space left on device" in done.stderr
+    assert os.strerror(errno.EBADF) in done.stderr
     assert ("task 41 was added" in done.stderr) == (command == ADD)
     [(newest,)] = daemon.conn.execute("SELECT max(id) FROM tasks").fetchall()
     assert newest == (41 if command == ADD else 40)
