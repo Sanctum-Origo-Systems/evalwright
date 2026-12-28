@@ -3,7 +3,10 @@
 import hashlib
 import io
 import json
+import re
+import shlex
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -20,10 +23,13 @@ from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.selftest import SelfTestError, plan
 from evalwright.classes import loader
 from evalwright.classes.loader import class_spec
+from evalwright.cli import client
 from evalwright.cli import main as main_module
+from evalwright.cli.client import ClientError, NoUsableAnswerError
 from evalwright.cli.main import main
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock, SystemClock
+from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import open_scheduler
@@ -91,15 +97,63 @@ def harness(home):
     return Harness(home)
 
 
+class Claude:
+    """What ``claude auth status`` does: print the marker and exit, or raise when it's started."""
+
+    def __init__(self):
+        self.result = 0
+        self.calls = []
+
+
+@pytest.fixture(autouse=True)
+def claude(monkeypatch):
+    """A fake ``claude``. It's a real process, so what it prints is lost only if it's sent away."""
+    claude, real_run = Claude(), subprocess.run
+
+    def run(argv, **options):
+        if argv[0] != "claude":
+            return real_run(argv, **options)
+        assert argv == ["claude", "auth", "status"]
+        claude.calls.append(options)
+        if isinstance(claude.result, Exception):
+            raise claude.result
+        script = (
+            f"import sys; print('{MARKER}'); print('{MARKER}', file=sys.stderr); "
+            f"sys.exit({claude.result})"
+        )
+        return real_run([sys.executable, "-c", script], **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return claude
+
+
+@pytest.fixture(autouse=True)
+def pings(monkeypatch):
+    """A daemon that answers. Returns the calls to it."""
+    pings = []
+
+    def call(method, params, *, config, timeout):
+        pings.append((method, config.home))
+        return {"ok": True, "version": __version__}
+
+    monkeypatch.setattr(main_module, "call", call)
+    return pings
+
+
 @pytest.fixture
-def doctor(home, harness, capsys):
-    """Run the command. Returns its exit code and its lines on stdout and on stderr."""
+def doctor(home, harness, capfd):
+    """Run the command. Returns its exit code and its lines on stdout and on stderr.
+
+    The line about the runs, which comes first on stdout, is in ``doctor.announced`` instead.
+    """
 
     def run(*flags, harness=harness, **options):
         argv = ["doctor", "--live", "--home", str(home), *flags]
         code = main(argv, harness=harness, **options)
-        out, err = capsys.readouterr()
-        return code, out.splitlines(), err.splitlines()
+        out, err = capfd.readouterr()
+        lines = out.splitlines()
+        run.announced = lines.pop(0) if out.startswith("endpoint ") else None
+        return code, lines, err.splitlines()
 
     return run
 
@@ -352,7 +406,7 @@ def lock(harness, store, monkeypatch):
 
 @pytest.mark.parametrize("passed", [True, False])
 def test_the_result_is_stored_once_the_lock_is_released(
-    doctor, harness, store, lock, capsys, passed
+    doctor, harness, store, lock, capfd, passed
 ):
     if not passed:
         allow_evidence(harness.agent)
@@ -360,14 +414,16 @@ def test_the_result_is_stored_once_the_lock_is_released(
     shown = []
 
     def wait(seconds):
-        shown.append(capsys.readouterr())
+        shown.append(capfd.readouterr())
         clock.advance(seconds)
         if clock.now() == 1020:
             lock.execute("ROLLBACK")
 
     assert doctor(clock=clock, wait=wait) == (0 if passed else 1, [], [])
     assert len(shown) == 20
-    assert len(shown[0].out.splitlines()) == len(plan(PARSED_ONLY, False))
+    [announced, *probes] = shown[0].out.splitlines()
+    assert announced.startswith("endpoint claude-max: ")
+    assert len(probes) == len(plan(PARSED_ONLY, False))
     assert "".join(err for _, err in shown) == f"{LOCKED}\n"
     assert [row[4] for row in rows(store)] == [passed]
     assert store.conn.execute("SELECT at FROM selftests").fetchall() == [(1020,)]
@@ -435,7 +491,7 @@ def test_a_failure_stored_while_the_probes_are_printed_stops_a_pass(
 
     class Stdout(io.StringIO):
         def write(self, text):
-            if not rows(store):
+            if harness.tested and not rows(store):  # not for the line before the self-test
                 main_module.selftests.record_sandbox_off(store, key, 7)
             return super().write(text)
 
@@ -443,7 +499,7 @@ def test_a_failure_stored_while_the_probes_are_printed_stops_a_pass(
     monkeypatch.setattr(sys, "stdout", stdout)
     code, _, err = doctor()
     assert (code, err) == (1, [NOT_STORED[True]])
-    assert stdout.getvalue().splitlines() == held("mr_review, research", PARSED_ONLY)
+    assert stdout.getvalue().splitlines()[1:] == held("mr_review, research", PARSED_ONLY)
     assert [row[4] for row in rows(store)] == [0]
     assert latest_passed(store, key) is False
 
@@ -640,9 +696,9 @@ def test_a_config_with_nothing_to_test_is_one_line(doctor, home, config, problem
     assert not (home / "evalwright.db").exists()
 
 
-def test_by_default_it_tests_claude_code_with_the_endpoints_variables(
-    doctor, harness, home, monkeypatch
-):
+@pytest.fixture
+def made(harness, monkeypatch):
+    """The command makes ``harness`` where it would make a ``ClaudeCode``. Returns with what."""
     made = []
 
     class Adapter:
@@ -650,9 +706,14 @@ def test_by_default_it_tests_claude_code_with_the_endpoints_variables(
 
         def __new__(cls, *args, **options):
             made.append((args[0], options))
+            harness.env = options["endpoint_env"]
             return harness
 
     monkeypatch.setattr(main_module, "ClaudeCode", Adapter)
+    return made
+
+
+def test_by_default_it_tests_claude_code_with_the_endpoints_variables(doctor, home, made):
     config = TWO_ENDPOINTS.replace("[public] }", "[public], env: { REGION: region-1 } }", 1)
     (home / "config.yaml").write_text(config)
     code, _, _ = doctor(harness=None)
@@ -660,10 +721,168 @@ def test_by_default_it_tests_claude_code_with_the_endpoints_variables(
     assert made == [(home, {"endpoint_env": {"REGION": "region-1"}})]
 
 
-def test_live_is_required():
+def configure_two(home, second_env):
+    """The first endpoint is ``cloud_profile`` and the second is ``subscription_login``."""
+    common = {"harness": "claude_code", "labels": ["public"]}
+    entries = [
+        {"id": "first", "auth": "cloud_profile", "env": {"PROVIDER_SWITCH": "heron"}, **common},
+        {"id": "second", "auth": "subscription_login", "env": second_env, **common},
+    ]
+    (home / "config.yaml").write_text(json.dumps({"endpoints": entries}))
+
+
+@pytest.mark.parametrize(
+    ("flags", "row", "switch"),
+    [
+        ((), ("first", "cloud_profile"), "heron"),
+        (("--endpoint", "first"), ("first", "cloud_profile"), "heron"),
+        (("--endpoint", "second"), ("second", "subscription_login"), "fox"),
+    ],
+    ids=["no-flag", "first", "second"],
+)
+def test_the_endpoint_that_the_flag_names_is_tested(
+    home, doctor, harness, store, made, claude, flags, row, switch
+):
+    env = {"PROVIDER_SWITCH": "fox", "CLAUDE_CONFIG_DIR": "/tmp/fictitious"}
+    configure_two(home, env)
+    code, *lines = doctor(*flags, harness=None)
+    assert (code, lines[1]) == (0, [])
+    own = {"PROVIDER_SWITCH": switch, "CLAUDE_CONFIG_DIR": str(home / "selftest/config")}
+    assert harness.runs
+    assert all(spec.endpoint_env == own for spec in harness.runs)
+    assert [(stored[0], stored[3]) for stored in rows(store)] == [row]
+    assert doctor.announced.startswith(f"endpoint {row[0]}: ")
+    # The provider's own credentials decide for a cloud_profile, so there claude isn't asked.
+    assert len(claude.calls) == (row[1] == "subscription_login")
+    assert all(call["env"]["PROVIDER_SWITCH"] == "fox" for call in claude.calls)
+
+    shown = "\n".join([str(lines), doctor.announced, *store.conn.iterdump()])
+    files = [path for path in home.rglob("*") if path.is_file() and path.name != "config.yaml"]
+    assert any(path.suffix == ".json" and path.parent.name == "selftest" for path in files)
+    for text in (switch, MARKER):  # the fake claude prints the marker
+        assert text not in shown
+        assert [path for path in files if text.encode() in path.read_bytes()] == []
+
+
+def no_answer(error):
+    def call(method, params, **options):
+        raise error
+
+    return call
+
+
+REFUSED_NAME = {"PROVIDER_SWITCH": "fox", "GH_TOKEN": "fox"}
+STOPS = {
+    # name: flags, the second endpoint's env, what claude does, what the daemon does, exit code
+    "unknown-id": (("--endpoint", "third"), {}, 0, None, 2),
+    "refused-name": (("--endpoint", "second"), REFUSED_NAME, 0, None, 1),
+    "no-daemon": (("--endpoint", "second"), {}, 0, client.call, 3),
+    "silent-daemon": (
+        ("--endpoint", "second"),
+        {},
+        0,
+        no_answer(NoUsableAnswerError("no answer in time", "try again")),
+        3,
+    ),
+    "unknown-error-of-the-daemon": (
+        ("--endpoint", "second"),
+        {},
+        0,
+        no_answer(ClientError("refused", code=-32000, message="refused")),
+        1,
+    ),
+    "known-error-of-the-daemon": (
+        ("--endpoint", "second"),
+        {},
+        0,
+        no_answer(EvalwrightError(ErrorCode.SCHEMA_MISMATCH, "another version", None)),
+        1,
+    ),
+    "no-login": (("--endpoint", "second"), {}, 1, None, 1),
+    "other-exit-code": (("--endpoint", "second"), {}, 2, None, 1),
+    "no-claude": (("--endpoint", "second"), {}, FileNotFoundError(2, "No such file"), None, 1),
+    "no-result-in-time": (
+        ("--endpoint", "second"),
+        {},
+        subprocess.TimeoutExpired("claude", 30, MARKER.encode()),
+        None,
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize(("flags", "env", "result", "call", "expected"), STOPS.values(), ids=STOPS)
+def test_what_would_fail_every_probe_stops_it_before_the_first_run(
+    home, doctor, harness, store, made, claude, monkeypatch, flags, env, result, call, expected
+):
+    configure_two(home, env)
+    claude.result = result
+    if call is not None:
+        monkeypatch.setattr(main_module, "call", call)
+    code, out, err = doctor(*flags, harness=None)
+    assert (code, out, doctor.announced) == (expected, [], None)
+    [line] = err
+    assert ("GH_TOKEN" in line) is (env is REFUSED_NAME)
+    assert "fox" not in line
+    assert MARKER not in line
+    assert (harness.tested, harness.runs, rows(store)) == ([], [], [])
+
+    _, _, debug = doctor(*flags, "--debug", harness=None)
+    assert "fox" not in str(debug)
+    assert MARKER not in str(debug)
+
+
+@pytest.mark.parametrize("name", ["h", "a home"])
+def test_without_a_login_the_line_has_the_command_that_signs_in(short_tmp, doctor, claude, name):
+    home = short_tmp / name
+    home.mkdir(exist_ok=True)
+    claude.result = 1
+    code, out, [line] = doctor("--home", str(home))
+    assert (code, out) == (1, [])
+    folder = home / "selftest/config"
+    command = line[line.index("CLAUDE_CONFIG_DIR=") :]
+    assert shlex.split(command) == [f"CLAUDE_CONFIG_DIR={folder}", "claude", "auth", "login"]
+    [options] = claude.calls
+    assert options["env"]["CLAUDE_CONFIG_DIR"] == str(folder)
+
+
+def test_the_daemon_of_this_home_is_asked(home, doctor, pings):
+    assert doctor()[0] == 0
+    assert pings == [("daemon.ping", home)]
+
+
+def test_a_self_test_leaves_the_login_as_it_is(home, doctor):
+    login = home / "selftest/config/.credentials.json"
+    login.parent.mkdir()
+    login.write_bytes(b'{"fictitious": "login"}')
+    before = login.stat()
+    assert doctor()[0] == 0
+    assert login.read_bytes() == b'{"fictitious": "login"}'
+    after = login.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_the_line_before_the_first_run_has_the_number_of_runs(doctor, harness, two_classes, capfd):
+    shown = []
+
+    def before(spec):
+        if not harness.runs[1:]:
+            shown.extend(capfd.readouterr().out.splitlines())
+
+    harness.agent.before = before
+    assert doctor("--endpoint", "second")[0] == 0
+    [line] = shown  # nothing else is printed by then
+    assert line.startswith("endpoint second: ")
+    assert re.findall(r"\d+", line) == [str(len(harness.runs))]
+    assert len(harness.tested) == 2
+
+
+@pytest.mark.parametrize("flags", [(), ("--endpoint", "claude-max")])
+def test_live_is_required(capfd, flags):
     with pytest.raises(SystemExit) as exc:
-        main(["doctor"])
+        main(["doctor", *flags])
     assert exc.value.code == 2
+    assert len(capfd.readouterr().err.splitlines()) == 1
 
 
 def test_the_saved_report_has_the_reasons(doctor, harness, home):

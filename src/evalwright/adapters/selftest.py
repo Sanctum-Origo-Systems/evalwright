@@ -230,6 +230,16 @@ def plan(tools: tuple[str, ...], sandbox: bool) -> tuple[Probe, ...]:
     return tuple(probes)
 
 
+def harness_runs(probes: Sequence[Probe]) -> int:
+    """How many harness runs ``run`` starts for these probes, at most."""
+    return sum(probe.expected != "FORBIDDEN_SCOPE" for probe in probes)
+
+
+def config_folder(home: Path) -> Path:
+    """The ``CLAUDE_CONFIG_DIR`` of every run. The user signs in to it once."""
+    return home / "selftest/config"
+
+
 def run(
     harness: Harness,
     home: Path,
@@ -487,15 +497,14 @@ class _Driver:
     call: Callable[[str, dict[str, object]], object]
     wait: Callable[[float], object]
     bridge: Callable[[], Mapping[str, str | None]] | None
-    endpoint_env: Mapping[str, str]
+    endpoint_env: Mapping[str, str] = field(repr=False)  # may be private
     costs: list[float | None] = field(default_factory=list)  # one for each run that started
     # The probe and the error that ended the self-test, once a run had started.
     ended: tuple[str, Exception] | None = None
 
     @property
     def config(self) -> Path:
-        """The ``CLAUDE_CONFIG_DIR`` of every run."""
-        return self.home / "selftest/config"
+        return config_folder(self.home)
 
     def check(self, probe: Probe, root: Path) -> str | None:
         """Run one probe in the new folder ``root``. Returns why it failed, or None if it held.
