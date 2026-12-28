@@ -1,7 +1,11 @@
 """The registry of source drivers, and what the ``drivers`` package may import."""
 
 import ast
-from importlib.util import resolve_name
+import compileall
+import json
+import shutil
+from importlib.resources import files
+from importlib.util import module_from_spec, resolve_name, spec_from_file_location
 from pathlib import Path
 
 import pytest
@@ -17,10 +21,46 @@ OTHER_URL = "https://git.example.test/demo/greeter/pull/2"
 PACKAGE = "evalwright.drivers"
 DAEMON = "evalwright.daemon"
 MODULES = sorted(Path(registry.__file__).parent.glob("*.py"))
+SUITE = Path(__file__).resolve().parents[2] / "evals" / "fixtures"
+NAME = "mr-none-check"
+FIXTURE_URL = f"fixture://{NAME}"
+ANSWER_KEY = "expected.json"
 
 
 def _driver() -> FakeDriver:
     return FakeDriver({URL: FakeSource("t", "b", "main", "topic", (), "", {}, "public")})
+
+
+def _contents(folder: Path) -> dict[str, bytes]:
+    """Every file under ``folder``, by relative path."""
+    paths = [path for path in folder.rglob("*") if not path.is_dir()]
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in paths}
+
+
+def _copy_package(parent: Path) -> Path:
+    """Copy the ``drivers`` package to ``parent/evalwright/drivers``, and return that folder."""
+    return shutil.copytree(
+        Path(registry.__file__).parent,
+        parent / "evalwright" / "drivers",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+
+
+def _registered_driver(package: Path) -> FixtureDriver:
+    """The one driver in ``DRIVERS`` of the ``registry.py`` in ``package``."""
+    spec = spec_from_file_location("copied_registry", package / "registry.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    [driver] = module.DRIVERS
+    return driver
+
+
+def _assert_fetches_the_fixture(driver: FixtureDriver, work: Path) -> None:
+    driver.fetch(FIXTURE_URL, work)
+    expected = _contents(SUITE / NAME)
+    del expected[ANSWER_KEY]
+    expected["meta.json"] = expected.pop("pr.json")
+    assert _contents(work) == expected
 
 
 def test_find_returns_the_first_driver_that_handles_the_url():
@@ -40,6 +80,80 @@ def test_the_only_registered_driver_serves_the_committed_fixtures():
 
 def test_the_default_config_has_the_registered_drivers(tmp_path):
     assert drivers(load(tmp_path)) is DRIVERS
+
+
+# The fixture in the package
+
+
+def test_the_packaged_fixture_is_the_suites_without_the_answer_key(tmp_path):
+    expected = _contents(SUITE / NAME)
+    del expected[ANSWER_KEY]
+    # Like the build, the copy leaves out any __pycache__ in the source tree.
+    assert _contents(_copy_package(tmp_path) / "fixtures" / NAME) == expected
+
+
+def test_the_packaged_manifest_is_the_suites_entries_without_the_answer_key():
+    manifest = json.loads((SUITE / "manifest.json").read_bytes())
+    listed = {
+        path: sha256
+        for path, sha256 in manifest["files"].items()
+        if path.startswith(f"{NAME}/") and path != f"{NAME}/{ANSWER_KEY}"
+    }
+    packaged = json.loads((files(PACKAGE) / "fixtures" / "manifest.json").read_bytes())
+    assert packaged == {"schema": "manifest.v1", "files": listed}
+
+
+def test_the_fixture_is_among_the_packages_resources():
+    root = files(PACKAGE) / "fixtures"
+    assert {entry.name for entry in root.iterdir()} == {"manifest.json", NAME}
+    assert {entry.name for entry in (root / NAME).iterdir()} == {"pr.json", "diff.patch", "files"}
+
+
+def test_an_installed_package_fetches_its_own_fixture(tmp_path):
+    driver = _registered_driver(_copy_package(tmp_path / "lib" / "site-packages"))
+    _assert_fetches_the_fixture(driver, tmp_path / "work")
+
+
+def test_bytecode_from_the_installer_is_ignored_and_not_fetched(tmp_path):
+    package = _copy_package(tmp_path / "lib" / "site-packages")
+    assert compileall.compile_dir(package / "fixtures", quiet=1)
+    assert list((package / "fixtures").rglob("*.pyc"))
+    _assert_fetches_the_fixture(_registered_driver(package), tmp_path / "work")
+
+
+@pytest.mark.parametrize("name", ["files/extra.pyc", "files/__pycache__/extra.txt"])
+def test_an_installed_fixture_with_any_other_extra_file_is_refused(tmp_path, name):
+    package = _copy_package(tmp_path / "lib" / "site-packages")
+    extra = package / "fixtures" / NAME / name
+    extra.parent.mkdir(exist_ok=True)
+    extra.write_bytes(b"x")
+    check = _registered_driver(package).probe(FIXTURE_URL)
+    assert (check.ok, check.hint) == (False, f"{NAME}/{name} isn't listed in manifest.json")
+
+
+def test_a_checkout_serves_its_suite_and_not_the_packaged_fixture(tmp_path):
+    shutil.copytree(SUITE, tmp_path / "evals" / "fixtures")
+    package = _copy_package(tmp_path / "src")
+    shutil.rmtree(package / "fixtures")
+    _assert_fetches_the_fixture(_registered_driver(package), tmp_path / "work")
+
+
+def test_the_fixtures_of_a_project_that_holds_the_package_are_not_served(tmp_path):
+    foreign = shutil.copytree(SUITE, tmp_path / "evals" / "fixtures")
+    (foreign / "manifest.json").write_text("{}")
+    driver = _registered_driver(_copy_package(tmp_path / "vendor"))
+    _assert_fetches_the_fixture(driver, tmp_path / "work")
+
+
+def test_bytecode_in_the_suite_of_a_checkout_is_refused(tmp_path):
+    suite = shutil.copytree(SUITE, tmp_path / "evals" / "fixtures")
+    assert compileall.compile_dir(suite, quiet=1)
+    check = _registered_driver(_copy_package(tmp_path / "src")).probe(FIXTURE_URL)
+    assert check.ok is False
+    assert "isn't listed in manifest.json" in check.hint
+
+
+# What the package may import
 
 
 def _daemon_imports(source: str) -> list[str]:

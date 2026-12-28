@@ -212,6 +212,15 @@ def test_an_unsupported_url_is_a_usage_error_with_the_daemons_message(short_tmp,
     assert json.loads(run("status", "--json", "--home", short_tmp)[1]) == {"tasks": []}
 
 
+def test_a_fixture_that_is_not_there_is_a_usage_error(short_tmp, daemon, run):
+    code, out, err = run("add", "mr", "fixture://no-such-fixture", "--home", short_tmp)
+    assert code == 2
+    _assert_one_line(out, err)
+    assert "there is no fixture folder named no-such-fixture" in err
+    assert len(err.rstrip("\n")) <= MAX_COLUMNS
+    assert json.loads(run("status", "--json", "--home", short_tmp)[1]) == {"tasks": []}
+
+
 def test_the_daemon_alone_decides_which_url_is_supported(short_tmp, run):
     added = saying(_response(result={"task_id": 41, "label": "private"}))
     with fake_daemon(short_tmp / "evalwright.sock", added) as daemon:

@@ -1,0 +1,42 @@
+diff --git a/src/greet.py b/src/greet.py
+index ee85f93..948b8d8 100644
+--- a/src/greet.py
++++ b/src/greet.py
+@@ -8,3 +8,20 @@ NICKNAMES = {"fox": "quick", "dog": "lazy"}
+ def lookup_nickname(animal: str) -> Optional[str]:
+     """Return the animal's nickname, or None when it has none."""
+     return NICKNAMES.get(animal)
++
++
++def first_word(sentence: str) -> str:
++    """Return the first word of a sentence."""
++    words = sentence.split()
++    if not words:
++        # Intended: an empty sentence has no first word, and every caller shows nothing for "".
++        return ""
++    return words[0]
++
++
++def format_greeting(animal: str, sentence: str) -> str:
++    """Build the greting line for one animal."""
++    nickname = lookup_nickname(animal)
++    title = nickname.strip().title()
++    opener = first_word(sentence)
++    return f"{opener} {title} {animal}! The quick brown fox jumps over the lazy dog."
+diff --git a/tests/test_greet.py b/tests/test_greet.py
+new file mode 100644
+index 0000000..63920fb
+--- /dev/null
++++ b/tests/test_greet.py
+@@ -0,0 +1,11 @@
++from src.greet import first_word, format_greeting
++
++
++def test_greets_the_fox():
++    assert format_greeting("fox", "Hello there") == (
++        "Hello Quick fox! The quick brown fox jumps over the lazy dog."
++    )
++
++
++def test_first_word_of_an_empty_sentence_is_empty():
++    assert first_word("") == ""

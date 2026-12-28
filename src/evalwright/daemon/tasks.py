@@ -17,6 +17,7 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import GateStatus, LabelReason, TaskLabel, TaskState
 from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.drivers.base import SourceDriver, Visibility
+from evalwright.drivers.fixture import FixtureDriver
 from evalwright.drivers.registry import DRIVERS, find
 from evalwright.store.repo import append_audit, apply_transition, insert_task_row, transaction
 
@@ -43,15 +44,19 @@ def add_task(
     row is left. The folder may be, for example after a failed commit or when the daemon was
     stopped. The next task gets the same ID and replaces it.
 
-    Raises ``InvalidParamsError``, before writing anything, for params it can't use. Raises
-    ``INVALID_STATE`` if anything but such a leftover is where the new task's folder goes, which
-    is then left as it is.
+    Raises ``InvalidParamsError``, before writing anything, for params it can't use and for a
+    fixture that can't be served. Raises ``INVALID_STATE`` if anything but such a leftover is where
+    the new task's folder goes, which is then left as it is.
     """
     if params.keys() - _PARAMS:
         # The message doesn't name the key, which may be any text.
         raise InvalidParamsError("a param is not one of class, template, source, text and auth")
     source, driver = _source(params, drivers)
     spec = _spec(params.get("text"))
+    if isinstance(driver, FixtureDriver):  # it reads only local files; others may use the network
+        check = driver.probe(source)
+        if not check.ok:
+            raise InvalidParamsError(f"the fixture can't be served: {check.hint}")
     # Asked before the transaction, because a driver may take a while to answer.
     is_public = _visibility(driver, source) == "public"
     label = TaskLabel.PUBLIC if is_public else TaskLabel.PRIVATE
