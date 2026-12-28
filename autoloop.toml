@@ -70,8 +70,9 @@ isolation = "worktree"
 # After the revert check passes, plant one bug at a time in the changed Python lines and
 # rerun the tests.
 mode = "changed-lines"
-# On 20 cores. On one, the suite comes close to the timeout below when the machine is busy, and a run over
-# the timeout counts as a caught bug.
+# On 20 cores the suite takes 11 s, on one 74 s (2026-12-28): 7 times as long, so this is faster than
+# `workers`, which must not be combined with -n. A run over the timeout counts neither as caught nor as
+# missed, and too many of them fail the build: keep the timeout at 3 times the suite or more.
 test_cmd = "uv run --locked pytest -q -x -n 20"
 max_mutants = 60
 timeout = 60
