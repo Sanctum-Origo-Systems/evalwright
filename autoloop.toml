@@ -70,9 +70,9 @@ isolation = "worktree"
 # After the revert check passes, plant one bug at a time in the changed Python lines and
 # rerun the tests.
 mode = "changed-lines"
-# On 8 cores. On one, the suite comes close to the timeout below when the machine is busy, and a run over
+# On 20 cores. On one, the suite comes close to the timeout below when the machine is busy, and a run over
 # the timeout counts as a caught bug.
-test_cmd = "uv run --locked pytest -q -x -n 8"
+test_cmd = "uv run --locked pytest -q -x -n 20"
 max_mutants = 60
 timeout = 60
 threshold = 80
