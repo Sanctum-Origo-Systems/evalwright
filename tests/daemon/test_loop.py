@@ -370,6 +370,24 @@ def test_without_a_passing_self_test_nothing_is_fetched(make_home):
     assert home.spawner.spawns == []
 
 
+def test_a_check_that_fails_as_the_daemon_stops_does_not_fail_its_task(make_home):
+    home = make_home()
+    task_id = home.add_task()
+
+    def version():
+        # A closed terminal or Ctrl-C ends `claude --version` just before the daemon stops the loop.
+        timer = threading.Timer(0.1, loop.stop)
+        timer.daemon = True
+        timer.start()
+        raise RuntimeError(MARKER)
+
+    home.harness.version = version
+    parts = (home.config, home.clock, home.harness, home.spawner)
+    loop = SchedulerLoop(partial(open_scheduler, *parts, drivers=(home.driver,)), 100)
+    loop.run()
+    assert home.store.get_task(task_id).state == "preflight"
+
+
 def test_a_source_with_a_git_folder_is_refused_after_the_fetch(make_home):
     home = make_home()
     source = FakeSource("t", "b", "main", "x", (), "", {".git/config": ""}, "public")

@@ -37,12 +37,21 @@ MARKER = "marker-88c1"
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
 PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 1}
 FOREGROUND = ["daemon", "--foreground"]
+SIGNUMS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # those that stop it
 
 
 @pytest.fixture(autouse=True)
 def _own_registry(monkeypatch):
     """What a daemon in this process registers is gone after the test."""
     monkeypatch.setattr(rpc, "_methods", dict(rpc._methods))
+
+
+@pytest.fixture(autouse=True)
+def _sighup_not_ignored():
+    """SIGHUP isn't ignored, even if the tests run under nohup. A child gets the default action."""
+    before = signal.signal(signal.SIGHUP, lambda *_: None)
+    yield
+    signal.signal(signal.SIGHUP, before)
 
 
 @pytest.fixture
@@ -145,13 +154,33 @@ def test_a_ready_daemon_answers_ping_on_a_private_socket(short_tmp, spawn_ready)
     assert stat.S_IMODE((short_tmp / "evalwright.sock").stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("signum", SIGNUMS)
 def test_a_signal_stops_it_cleanly(short_tmp, spawn_ready, signum):
     process = spawn_ready(short_tmp)
     process.send_signal(signum)
     out, err = process.communicate(timeout=WAIT_SECONDS)
     assert process.returncode == 0
     assert (out, err) == ("", "")  # the ready line was the only one
+    assert not os.path.lexists(short_tmp / "evalwright.sock")
+
+
+def test_a_sighup_stops_it_cleanly_when_nobody_reads_its_output(short_tmp, spawn_ready):
+    process = spawn_ready(short_tmp)
+    process.stdout.close()
+    process.stderr.close()
+    process.send_signal(signal.SIGHUP)
+    assert process.wait(WAIT_SECONDS) == 0
+    assert not os.path.lexists(short_tmp / "evalwright.sock")
+
+
+def test_a_daemon_started_with_sighup_ignored_ends_only_on_sigterm(short_tmp, spawn_ready):
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # the daemon inherits it, as from nohup
+    process = spawn_ready(short_tmp)
+    process.send_signal(signal.SIGHUP)
+    assert call("daemon.ping", {}, home=short_tmp) == PING_RESULT
+    process.send_signal(signal.SIGTERM)
+    assert process.communicate(timeout=WAIT_SECONDS) == ("", "")
+    assert process.returncode == 0
     assert not os.path.lexists(short_tmp / "evalwright.sock")
 
 
@@ -235,16 +264,16 @@ def test_a_missing_home_is_one_line_that_names_init(short_tmp, capsys):
 
 
 def test_the_signal_handlers_are_put_back():
-    before = [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)]
+    before = [signal.getsignal(signum) for signum in SIGNUMS]
     stops = []
     with main_module._on_stop_signals(lambda: stops.append(1)):
-        signal.raise_signal(signal.SIGINT)
-        signal.raise_signal(signal.SIGTERM)
-    assert stops == [1, 1]
-    assert [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)] == before
+        for signum in SIGNUMS:
+            signal.raise_signal(signum)
+    assert stops == [1, 1, 1]
+    assert [signal.getsignal(signum) for signum in SIGNUMS] == before
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("signum", SIGNUMS)
 def test_a_signal_whose_handler_has_not_run_ends_the_wait(run_steps, monkeypatch, capsys, signum):
     # Python may only run the handler after the wait. Here the handler never does anything.
     monkeypatch.setattr(Daemon, "shutdown", lambda self: None)
@@ -312,8 +341,7 @@ def test_another_signal_leaves_it_serving(short_tmp, run_steps, capsys):
 
 
 def test_the_command_puts_the_handlers_and_the_wakeup_fd_back(run_steps):
-    signums = (signal.SIGINT, signal.SIGTERM)
-    handlers = [signal.getsignal(signum) for signum in signums]
+    handlers = [signal.getsignal(signum) for signum in SIGNUMS]
     receiver, sender = socket.socketpair()
     with receiver, sender:
         sender.setblocking(False)
@@ -323,7 +351,7 @@ def test_the_command_puts_the_handlers_and_the_wakeup_fd_back(run_steps):
         finally:
             after = signal.set_wakeup_fd(original)
         assert after == sender.fileno()
-    assert [signal.getsignal(signum) for signum in signums] == handlers
+    assert [signal.getsignal(signum) for signum in SIGNUMS] == handlers
 
 
 # The scheduler

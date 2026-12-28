@@ -9,6 +9,8 @@ import dataclasses
 import io
 import json
 import os
+import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -42,7 +44,7 @@ ANSWERED_S = 4.0  # for the one call that is answered: a busy machine may need o
 FOREVER = 1_000_000
 UNLISTED = ("SSH_AUTH_SOCK", "GH_TOKEN", "EVALWRIGHT_TEST_ONLY")
 BIN = Path(sys.executable).parent
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def response(**result_or_error) -> bytes:
@@ -57,7 +59,7 @@ OK_LINE = response(result={"ok": True})
 
 @contextlib.contextmanager
 def process_state_kept() -> Iterator[None]:
-    """Put back what the entry point replaces for good: the environment and two handlers."""
+    """Put back what the entry point replaces for good: the environment and three handlers."""
     env = dict(os.environ)
     handlers = {signum: signal.getsignal(signum) for signum in STOP_SIGNALS}
     try:
@@ -72,6 +74,8 @@ def process_state_kept() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def _process_state_kept() -> Iterator[None]:
     with process_state_kept():
+        # Not ignored, even if the tests run under nohup. A child process gets the default action.
+        signal.signal(signal.SIGHUP, lambda *_: None)
         yield
 
 
@@ -290,7 +294,7 @@ def test_by_default_it_runs_claude_code_and_calls_the_socket_from_stdin(
     assert type(clock) is SystemClock
     assert harness._clock is clock
     assert wait is time.sleep
-    assert handlers == [entry._stop, entry._stop]
+    assert handlers == [entry._stop] * 3
     [request] = [json.loads(line) for line in daemon.requests]
     assert request["method"] == "worker.heartbeat"
     assert request["params"] == {"attempt_id": 41}
@@ -393,14 +397,16 @@ def test_nothing_is_touched_when_the_first_heartbeat_never_gets_an_answer(
 
 # Signals
 
-# A harness with a child of its own. It writes to the fifo in its arguments once both are there.
+# A harness with a child of its own. It writes to the fifo in its arguments once both are there. If
+# the fifo is gone, the test is over, and it fails at once.
 HARNESS = """
-import signal, subprocess, sys
+import os, signal, subprocess, sys
 if sys.argv[2] == "ignore":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready = os.open(sys.argv[1], os.O_WRONLY)
 subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
-with open(sys.argv[1], "w") as ready:
-    ready.write("x")
+os.write(ready, b"x")
+os.close(ready)
 while True:
     signal.pause()
 """
@@ -436,14 +442,33 @@ def group_exists(pgid: int) -> bool:
     return True
 
 
+def recorded_pgid(ctx: AttemptContext) -> int:
+    return int((ctx.run_spec.task_dir / "run/harness.pgid").read_text().split()[0])
+
+
+def end_harness(ctx: AttemptContext, fifo: Path) -> None:
+    """Kill what a failed test has left of its harness. The runner must have ended."""
+    fifo.unlink()  # first: a harness whose group isn't on disk yet then ends by itself
+    with contextlib.suppress(FileNotFoundError):
+        pgid = recorded_pgid(ctx)
+        if group_exists(pgid):
+            os.killpg(pgid, signal.SIGKILL)
+
+
 @pytest.mark.parametrize(
     ("first", "second"),
     [
         (signal.SIGTERM, None),
         (signal.SIGINT, None),
+        (signal.SIGHUP, None),
         (signal.SIGTERM, signal.SIGTERM),
         (signal.SIGTERM, signal.SIGINT),
+        (signal.SIGTERM, signal.SIGHUP),
         (signal.SIGINT, signal.SIGTERM),
+        (signal.SIGINT, signal.SIGHUP),
+        (signal.SIGHUP, signal.SIGHUP),
+        (signal.SIGHUP, signal.SIGTERM),
+        (signal.SIGHUP, signal.SIGINT),
     ],
 )
 def test_a_signal_stops_the_whole_harness_before_the_process_ends(
@@ -460,7 +485,7 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
     def wait(seconds):
         """The runner's first wait, while the harness runs."""
         assert fifo.read_text() == "x"
-        pgids.append(int((ctx.run_spec.task_dir / "run/harness.pgid").read_text().split()[0]))
+        pgids.append(recorded_pgid(ctx))
         assert group_exists(pgids[0])
         signal.raise_signal(first)
 
@@ -480,17 +505,15 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
             run_main(ctx, harness=harness, client=client, clock=clock, wait=wait)
         assert not group_exists(pgids[0])
     finally:
-        for pgid in pgids:
-            if group_exists(pgid):  # only if the test has failed
-                os.killpg(pgid, signal.SIGKILL)
-    if first == signal.SIGTERM:
-        assert ended.type is SystemExit
-        assert ended.value.code == 143
-    else:
+        end_harness(ctx, fifo)
+    if first == signal.SIGINT:
         assert ended.type is KeyboardInterrupt
+    else:
+        assert ended.type is SystemExit
+        assert ended.value.code == {signal.SIGTERM: 143, signal.SIGHUP: 129}[first]
     assert len(sent_later) == (second is not None)
     assert harness.cancelled == 1  # the second signal didn't interrupt it
-    assert [signal.getsignal(signum) for signum in STOP_SIGNALS] == [signal.SIG_IGN] * 2
+    assert [signal.getsignal(signum) for signum in STOP_SIGNALS] == [signal.SIG_IGN] * 3
     assert "worker.finish" not in [method for method, _ in client.calls]
 
 
@@ -498,13 +521,15 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
 
 
 @contextlib.contextmanager
-def worker(ctx: AttemptContext, socket_path: Path) -> Iterator[subprocess.Popen]:
-    """``python -m evalwright.worker`` with the context on stdin."""
+def worker(
+    ctx: AttemptContext, socket_path: Path, path: str = os.defpath, **output
+) -> Iterator[subprocess.Popen]:
+    """``python -m evalwright.worker`` with the context on stdin. ``path`` is its ``PATH``."""
     with subprocess.Popen(
         [sys.executable, "-m", "evalwright.worker"],
-        env={"PATH": os.defpath},
+        env={"PATH": path},
         stdin=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        **(output or {"stderr": subprocess.PIPE}),
     ) as process:
         try:
             process.stdin.write(write_context(ctx, socket_path))
@@ -531,7 +556,9 @@ def test_the_module_runs_the_attempt_from_stdin(ctx, short_tmp):
     assert tree(ctx.home) == before
 
 
-@pytest.mark.parametrize(("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, -2)])
+@pytest.mark.parametrize(
+    ("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, -2), (signal.SIGHUP, 129)]
+)
 def test_a_signal_ends_the_process_with_its_code(ctx, short_tmp, signum, code):
     with (
         fake_daemon(short_tmp / "s", silent) as daemon,
@@ -540,3 +567,72 @@ def test_a_signal_ends_the_process_with_its_code(ctx, short_tmp, signum, code):
         assert daemon.asked.wait(30)
         process.send_signal(signum)
         assert process.wait(30) == code
+
+
+class FakeProgram:
+    """A ``claude`` for a worker process: it's ``HARNESS``, in the first folder of ``path``."""
+
+    def __init__(self, ctx: AttemptContext, folder: Path) -> None:
+        self._ctx = ctx
+        self.fifo = folder / "ready"
+        os.mkfifo(self.fifo)
+        folder = folder / "bin"
+        folder.mkdir()
+        run = shlex.join([sys.executable, "-c", HARNESS, str(self.fifo), "obey"])
+        script = f'#!/bin/sh\nif [ "$1" = --version ]; then echo 1.2.3; exit; fi\nexec {run}\n'
+        (folder / "claude").write_text(script)
+        (folder / "claude").chmod(0o755)
+        self.path = f"{folder}:{BIN}:{os.defpath}"
+
+    def wait_until_ready(self) -> int:
+        """Return its process group once it and its child run."""
+        # Open for writing too, or it might be readable, and at its end, before the harness is up.
+        with open(os.open(self.fifo, os.O_RDWR), "rb", buffering=0) as ready:
+            readable, _, _ = select.select([ready], [], [], 30)
+            assert readable, "the harness did not start"
+        pgid = recorded_pgid(self._ctx)
+        assert group_exists(pgid)
+        return pgid
+
+
+@pytest.fixture
+def program(ctx, tmp_path) -> Iterator[FakeProgram]:
+    program = FakeProgram(ctx, tmp_path)
+    yield program
+    end_harness(ctx, program.fifo)
+
+
+def test_a_sighup_stops_the_harness_when_nobody_reads_the_output(ctx, short_tmp, program):
+    reading, writing = os.pipe()
+    os.close(reading)
+    with (
+        open(writing, "wb") as unread,
+        fake_daemon(short_tmp / "s", saying(OK_LINE)),
+        worker(ctx, short_tmp / "s", program.path, stdout=unread, stderr=unread) as process,
+    ):
+        pgid = program.wait_until_ready()
+        process.send_signal(signal.SIGHUP)
+        assert process.wait(30) == 129
+        assert not group_exists(pgid)
+
+
+def test_a_worker_started_with_sighup_ignored_ends_only_on_sigterm(ctx, short_tmp, program):
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # the worker inherits it, as from nohup
+    signalled = threading.Event()
+
+    def answer(daemon, conn):
+        signalled.wait(30)
+        conn.sendall(OK_LINE)
+
+    with (
+        fake_daemon(short_tmp / "s", answer) as daemon,
+        worker(ctx, short_tmp / "s", program.path) as process,
+    ):
+        assert daemon.asked.wait(30)
+        process.send_signal(signal.SIGHUP)
+        signalled.set()
+        pgid = program.wait_until_ready()  # so it has run on
+        process.send_signal(signal.SIGHUP)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(30) == 143
+        assert not group_exists(pgid)

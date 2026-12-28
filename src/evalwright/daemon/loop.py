@@ -71,6 +71,7 @@ class SchedulerLoop:
             try:
                 self._take_lock()
                 with self._open_scheduler() as scheduler:
+                    scheduler.stops_within = self._stopped.wait
                     while not self._stopped.is_set():
                         scheduler.tick()
                         if self._after_tick is not None:
