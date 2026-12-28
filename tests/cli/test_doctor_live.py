@@ -475,6 +475,26 @@ def test_a_harness_that_cannot_be_started_is_one_line_and_no_row(
     assert (harness.tested, harness.runs, rows(store)) == ([], [], [])
 
 
+@pytest.mark.parametrize("other", [False, True], ids=["none", "another"])
+def test_without_its_own_command_on_path_it_runs_nothing(
+    doctor, harness, store, monkeypatch, tmp_path, other
+):
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    path, problem = str(folder), "evalwright isn't on PATH"
+    if other:
+        script = folder / "evalwright"
+        script.write_text(f"#!/bin/sh\necho > '{folder}/was-run'\n")
+        script.chmod(0o755)
+        path = f"{folder}:{Path(sys.executable).parent}"
+        problem = f"evalwright on PATH is {script}, which isn't this installation"
+    monkeypatch.setenv("PATH", path)
+    hint = "add the folder of the evalwright command to PATH, then start again"
+    assert doctor() == (1, [], [f"evalwright: {problem}: {hint}"])
+    assert (harness.tested, harness.runs, rows(store)) == ([], [], [])
+    assert not (folder / "was-run").exists()
+
+
 @pytest.fixture
 def two_classes(monkeypatch, home):
     """Two classes with their own tools, and two endpoints."""
