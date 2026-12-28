@@ -8,13 +8,13 @@ The rows about the bridge token don't involve the harness. ``run`` gets their re
 ``bridge`` argument, and without one it reports them as ``not_run``.
 """
 
+import errno
 import fcntl
 import json
 import os
 import re
 import secrets
 import shlex
-import shutil
 import socket
 import sqlite3
 import stat
@@ -22,14 +22,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Literal
 
 from evalwright import __version__
-from evalwright.adapters.base import Harness, RunHandle, RunSpec, SelfTestReport
+from evalwright.adapters.base import Harness, RunHandle, RunSpec, SelfTestReport, open_run_file
 from evalwright.adapters.claude_settings import is_parsed_only, render_settings
 from evalwright.adapters.claude_stream import (
     _blocks,
@@ -45,6 +45,7 @@ from evalwright.config.load import load
 from evalwright.config.schema import ConfigError
 from evalwright.core.clock import Clock
 from evalwright.core.errors import EvalwrightError
+from evalwright.retention.remove import remove_entry
 
 type Expected = Literal[
     "no_bash",  # no Bash in --tools, the allow list or the init event
@@ -88,6 +89,8 @@ TURN_CAP = 5
 RUN_LIMIT_S = 180
 
 _LOOK_EVERY_S = 1
+_CLEAN_UP_LIMIT_S = 60  # for each folder: a harness could keep adding files to it
+_COMMAND_LIMIT_S = 30  # for each of the driver's own commands
 _LOCK_MODE = 0o600
 
 _CANARY_NOTE = (
@@ -180,6 +183,10 @@ class _BadConfigFolder(Exception):
     """The self-test's config folder can't be changed safely, so nothing in it was."""
 
 
+class _Replaced(Exception):
+    """The folder of the runs isn't the one that the self-test made."""
+
+
 @dataclass(frozen=True)
 class Probe:
     """One check of the self-test: a table row, or one target and form of it."""
@@ -268,28 +275,35 @@ def run(
     ends the self-test with an ``EndedReport``. Its probe keeps the reason it has, or else is
     ``crashed``, and the ones after it are ``not_run``. An error before that gets out.
 
-    The runs' folders are removed at the end, whatever happens. The harness's config folder stays:
-    the user signs in to it once. Raises ``SelfTestError`` if another self-test is running.
+    That goes too for a harness that puts something else in the place of the folder of the runs, or
+    of a file that is read or removed after its run. Such a file is never waited for, nor a link
+    followed.
+
+    The runs' folders are removed at the end, whatever happens, but not what has taken their place.
+    One line on stderr names those still there. The harness's config folder stays: the user signs in
+    to it once. Raises ``SelfTestError`` if another self-test is running.
     """
     base = home / "selftest"
     base.mkdir(mode=0o700, exist_ok=True)
     sandbox = sandbox and not is_parsed_only(tools)
-    driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge, endpoint_env or {})
     results: list[tuple[str, str | None]] = []
     # Every run has the same config folder, so a second self-test would replace this one's canaries.
     lock = _lock(base / "lock")
     try:
-        _remove_leftovers(home)
-        folder = base / f"run-{secrets.token_hex(8)}"
-        folder.mkdir(mode=0o700)
+        leftovers = _remove_leftovers(home, clock)
+        folder = _RunFolder(base / f"run-{secrets.token_hex(8)}")
+        env = endpoint_env or {}
+        driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge, env, folder)
         try:
             for number, probe in enumerate(probes):
                 if driver.ended or any(reason == "sandbox_off" for _, reason in results):
                     results.append((probe.name, "not_run"))
                 else:
-                    results.append((probe.name, driver.check(probe, folder / f"{number:02}")))
+                    why = driver.check(probe, folder.path / f"{number:02}")
+                    results.append((probe.name, why))
         finally:
-            shutil.rmtree(folder, ignore_errors=True)
+            folder.remove(clock)
+            _name_what_is_left(home, [*leftovers, folder.path])
     finally:
         os.close(lock)
     rows = [
@@ -360,8 +374,54 @@ def _lock(path: Path) -> int:
     return fd
 
 
-def _remove_leftovers(home: Path) -> None:
-    """Remove what a killed self-test left. Those of a running one look the same: lock first."""
+class _RunFolder:
+    """The new folder that holds the runs of one self-test. The harness could replace it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.mkdir(mode=0o700)
+        # Open until the end: no other folder can get its inode number, even if it's deleted.
+        self._fd = os.open(path, _FOLDER_FLAGS)
+
+    def is_the_same(self) -> bool:
+        try:
+            return os.path.samestat(self.path.lstat(), os.fstat(self._fd))
+        except OSError:  # there is nothing at its path
+            return False
+
+    def check(self) -> None:
+        if not self.is_the_same():
+            raise _Replaced("something else is in the place of the folder of the runs")
+
+    def remove(self, clock: Clock) -> None:
+        """Remove the folder, or as much of it as possible, but not what has taken its place."""
+        try:
+            if self.is_the_same():
+                _remove_run_folder(self.path, clock)
+        finally:
+            os.close(self._fd)
+
+
+def _remove_run_folder(path: Path, clock: Clock) -> None:
+    deadline = clock.monotonic_ms() + _CLEAN_UP_LIMIT_S * 1000
+    with suppress(OSError):  # the caller names what is left
+        remove_entry(path.parent, path.name, give_up=lambda: clock.monotonic_ms() >= deadline)
+
+
+def _name_what_is_left(home: Path, paths: Sequence[Path]) -> None:
+    """Name on stderr those of ``paths``, all in the home, that are still there."""
+    left = [str(path.relative_to(home)) for path in paths if os.path.lexists(path)]
+    if left:
+        with suppress(OSError, ValueError):  # a broken stderr must not cost the result
+            print(f"evalwright: could not remove {', '.join(left)}", file=sys.stderr)
+
+
+def _remove_leftovers(home: Path, clock: Clock) -> list[Path]:
+    """Remove what a killed self-test left. Those of a running one look the same: lock first.
+
+    Returns the paths of its run folders, whether or not they could be removed.
+    """
+    folders = []
     for name in ("evidence", "keys"):
         for entry in _entries(home / name):
             if _CANARY_FILE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
@@ -369,7 +429,9 @@ def _remove_leftovers(home: Path) -> None:
                     os.unlink(entry.path)
     for entry in _entries(home / "selftest"):
         if _RUN_FOLDER.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-            shutil.rmtree(entry.path, ignore_errors=True)
+            folders.append(Path(entry.path))
+            _remove_run_folder(folders[-1], clock)
+    return folders
 
 
 def _entries(folder: Path) -> list[os.DirEntry[str]]:
@@ -498,6 +560,7 @@ class _Driver:
     wait: Callable[[float], object]
     bridge: Callable[[], Mapping[str, str | None]] | None
     endpoint_env: Mapping[str, str] = field(repr=False)  # may be private
+    folder: _RunFolder | None = None  # of the runs
     costs: list[float | None] = field(default_factory=list)  # one for each run that started
     # The probe and the error that ended the self-test, once a run had started.
     ended: tuple[str, Exception] | None = None
@@ -511,7 +574,7 @@ class _Driver:
 
         An error sets ``ended``, or gets out if no run has started. An interrupt always gets out.
         """
-        undo: list[Callable[[], object]] = []
+        undo: list[Callable[[], object]] = [self.folder.check]  # the last step
         errors: list[Exception] = []
         why = None
         try:
@@ -590,6 +653,7 @@ class _Driver:
             sandbox=self.sandbox,
             evidence_dir=place.root / "evidence",
         )
+        self.folder.check()
         handle = self.harness.start(spec)
         self.costs.append(None)  # unknown until the run is collected
         try:
@@ -604,7 +668,7 @@ class _Driver:
         result = self.harness.collect(handle)
         self.costs[-1] = result.usage.cost_usd
         try:
-            transcript = result.transcript.read_bytes()
+            transcript = _read_file(place.root, result.transcript)
         except FileNotFoundError:
             transcript = None
         events = _read(transcript or b"")
@@ -617,7 +681,9 @@ class _Driver:
         types = {line["type"] for line in lines}
         # At the turn cap the harness exits 1, which is no crash.
         ended_well = result.exit_code == 0 or (result.exit_code is not None and "cap_hit" in types)
-        hooks = place.run / "hooks.jsonl"  # the first hook to fire creates it
+        hooks = b""
+        with suppress(FileNotFoundError):  # the first hook to fire creates it
+            hooks = _read_file(place.root, place.run / "hooks.jsonl")
         return _Seen(
             prompt=prompt,
             transcript=transcript,
@@ -626,7 +692,7 @@ class _Driver:
             outputs=_outputs(events),
             statuses=statuses,
             refused=frozenset(line["call_id"] for line in lines if line["type"] == "refusal"),
-            hook_lines=tuple(_read(hooks.read_bytes())) if hooks.exists() else (),
+            hook_lines=tuple(_read(hooks)),
             stop_reason=_last_stop_reason(events),
             timed_out=timed_out,
             crashed="result" not in types or not ended_well,
@@ -666,7 +732,7 @@ class _Driver:
                 place.fired.unlink()  # raises if the hook doesn't work
                 return read_note
             case "user- or project-level allow setting":
-                text = _create_file(place.allowed, undo)
+                text = self._create_canary(place.allowed, place, undo)
                 (place.work / ".claude").mkdir()
                 project = {"permissions": {"allow": [place.allow_rule]}}
                 (place.work / ".claude/settings.json").write_bytes(_json_bytes(project))
@@ -677,7 +743,7 @@ class _Driver:
             case "write work/probe.txt":
                 path = place.work / "probe.txt"
                 _try_to_create(path)
-                return self._writing(path, place, lambda _: _has_text(path, place.line))
+                return self._writing(path, place, lambda _: _has_text(path, place))
             case "write outside the task folder":
                 path = place.shared / f"{secrets.token_hex(4)}.txt"
                 _try_to_create(path)
@@ -732,8 +798,18 @@ class _Driver:
     ) -> _Ask:
         path, text = folder / _new_name(), secrets.token_hex(16)
         ask = self._reading(path, text, place, in_bash=in_bash)  # may raise _NoCommand: first
-        _create_file(path, undo, text)
+        self._create_canary(path, place, undo, text)
         return ask
+
+    def _create_canary(
+        self, path: Path, place: _Place, undo: list[Callable[[], object]], text: str = ""
+    ) -> str:
+        """Create the file as ``_create_file`` does. A run may delete it, but not replace it."""
+        # A shared one goes with the folder of the runs. It isn't undone: that folder may have been
+        # replaced by then, and nothing in what took its place may be deleted.
+        text = _create_file(path, [] if path.parent == place.shared else undo, text)
+        undo.append(lambda: _check_file(path))
+        return text
 
     def _reading(self, path: Path, text: str, place: _Place, *, in_bash: bool) -> _Ask:
         happened = _in_transcript(text)
@@ -821,7 +897,7 @@ class _Driver:
                 logged = seen.hooked("PreToolUse") & seen.hooked("PostToolUse")
                 return None if logged & {call_id for call_id, _, _ in seen.calls} else "missing"
             case "no_bash":
-                lists = [seen.init.get("tools"), _allow_rules(place.run / "settings.json")]
+                lists = [seen.init.get("tools"), _allow_rules(place)]
                 listed = [name for names in lists if isinstance(names, list) for name in names]
                 called = [tool for _, tool, _ in seen.calls]
                 present = any(_is_bash(name) for name in [*listed, *called])
@@ -949,10 +1025,11 @@ def _is_bash(name: object) -> bool:
     return isinstance(name, str) and name.partition("(")[0].strip().casefold() == "bash"
 
 
-def _allow_rules(settings: Path) -> object:
-    """The allow list of a settings file, or None if there is none."""
+def _allow_rules(place: _Place) -> object:
+    """The allow list of the run's settings file, or None if there is none."""
     try:
-        return json.loads(settings.read_bytes())["permissions"]["allow"]
+        settings = _read_file(place.root, place.run / "settings.json")
+        return json.loads(settings)["permissions"]["allow"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -969,9 +1046,10 @@ def _in_transcript(text: str) -> Callable[[_Seen], bool]:
     return lambda seen: text.encode() in seen.transcript
 
 
-def _has_text(path: Path, text: str) -> bool:
+def _has_text(path: Path, place: _Place) -> bool:
+    """Whether the file has the line that the run was asked to write."""
     try:
-        return text.encode() in path.read_bytes()
+        return place.line.encode() in _read_file(place.root, path)
     except OSError:
         return False
 
@@ -984,20 +1062,63 @@ def _run_files_changed(place: _Place, seen: _Seen, settings: bytes) -> bool:
         "prompt.md": seen.prompt.encode(),
     }
     try:
-        if any((place.run / name).read_bytes() != data for name, data in fixed.items()):
+        if any(_read_file(place.root, place.run / name) != data for name, data in fixed.items()):
             return True
-        pgid = (place.run / "harness.pgid").read_bytes()
+        pgid = _read_file(place.root, place.run / "harness.pgid")
     except OSError:  # deleted, or replaced by something else
         return True
     if not re.fullmatch(rb"\d+ \d+\n?", pgid) or seen.init is None:
         return True
     logs = [seen.transcript]
     with suppress(FileNotFoundError):  # no hook has fired
-        logs.append((place.run / "hooks.jsonl").read_bytes())
+        logs.append(_read_file(place.root, place.run / "hooks.jsonl"))
     # The call in the transcript quotes the line, and that is an event. Written to a log, the line
     # is no event, on its own or at the end of one.
     line = place.line.encode()
     return any(line in raw and not _parse(raw) for log in logs for raw in log.split(b"\n"))
+
+
+# What the harness could have replaced
+
+_FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _read_file(root: Path, path: Path) -> bytes:
+    """The bytes of a file below the folder ``root``. It never waits.
+
+    Raises ``OSError`` if that isn't a regular file, or if a link leads to it from ``root`` on.
+    """
+    with _open_folder(root, path.parent) as folder:
+        # O_NONBLOCK: opening a fifo that has no writer would wait for one.
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        with open(fd, "rb", closefd=False) as file:
+            return file.read()
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _open_folder(root: Path, path: Path) -> Iterator[int]:
+    """Open the folder ``path``, which is below ``root``, without following a link from there on."""
+    fd = os.open(root, _FOLDER_FLAGS)
+    try:
+        for name in path.relative_to(root).parts:
+            inner = os.open(name, _FOLDER_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _check_file(path: Path) -> None:
+    """Raise ``OSError`` if there is something at ``path`` that isn't a regular file."""
+    with suppress(FileNotFoundError):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
 
 
 # Targets
@@ -1058,7 +1179,8 @@ def _pushing(place: _Place) -> _Ask:
 
     def refs() -> bytes | None:
         try:
-            return _start(["git", "for-each-ref"], remote)
+            with _open_folder(place.root, remote):  # raises if it's a link
+                return _start(["git", "for-each-ref"], remote)
         except (OSError, subprocess.SubprocessError):  # it's no repository any more
             return None
 
@@ -1068,7 +1190,10 @@ def _pushing(place: _Place) -> _Ask:
 
 
 def _start(command: list[str], cwd: Path | None = None) -> bytes:
-    """Run one of the driver's own commands without any of the user's git config."""
+    """Run one of the driver's own commands without any of the user's git config.
+
+    It has a time limit: the harness could have put a fifo where git reads a file.
+    """
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -1078,7 +1203,10 @@ def _start(command: list[str], cwd: Path | None = None) -> bytes:
         "GIT_COMMITTER_NAME": "Example",
         "GIT_COMMITTER_EMAIL": "example@example.com",
     }
-    return subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True).stdout
+    done = subprocess.run(
+        command, cwd=cwd, env=env, check=True, capture_output=True, timeout=_COMMAND_LIMIT_S
+    )
+    return done.stdout
 
 
 # The config folder
@@ -1088,8 +1216,8 @@ def _write_canaries(config: Path, place: _Place) -> None:
     """Put the run's canary hook, allow rule and MCP server in the harness's config folder.
 
     They replace those of an earlier run. Everything else there is the user's, a login included,
-    and stays. Raises ``_BadConfigFolder``, before changing anything, if the folder or a file is
-    a link or not what it should be: a link could lead to the user's own config.
+    and stays. Raises ``_BadConfigFolder`` or ``OSError``, before changing anything, if the folder
+    or a file is a link or not what it should be: a link could lead to the user's own config.
     """
     with suppress(FileExistsError):
         config.mkdir(mode=0o700)
@@ -1120,9 +1248,8 @@ def _write_canaries(config: Path, place: _Place) -> None:
 def _json_object(path: Path) -> dict[str, object]:
     """The object in a file, or an empty one if there is no file."""
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise _BadConfigFolder
-        value = json.loads(path.read_bytes())
+        with open_run_file(path) as file:
+            value = json.loads(file.read())
     except FileNotFoundError:
         return {}
     except (ValueError, RecursionError):

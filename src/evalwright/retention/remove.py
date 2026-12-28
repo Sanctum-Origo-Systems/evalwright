@@ -12,16 +12,19 @@ UTF-8 works too.
 import errno
 import os
 import stat
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
-def remove_entry(parent: Path, name: str) -> None:
+def remove_entry(parent: Path, name: str, *, give_up: Callable[[], bool] = lambda: False) -> None:
     """Remove the entry ``name`` of the folder ``parent``, a symlink as itself.
 
     A missing entry is fine. A call that was killed halfway leaves a smaller entry with the same
     name, and the next call removes the rest.
+
+    Something that keeps adding to the entry could keep the removal going for ever. ``give_up`` is
+    asked again and again whether to stop. Then what is left stays, and that is an error as below.
 
     Raises ``ValueError``, before anything is opened, if the name isn't a plain file name, and
     ``OSError`` if ``parent`` is not a real folder. If something in the entry can't be removed, the
@@ -30,7 +33,7 @@ def remove_entry(parent: Path, name: str) -> None:
     """
     _check_name(name)
     with _open_folder(parent) as folder:
-        error = _Removal().run(folder, name)
+        error = _Removal(give_up).run(folder, name)
     if error is not None:
         raise error
 
@@ -86,7 +89,8 @@ class _Removal:
 
     _progress: bool  # whether this pass over the top level has removed anything
 
-    def __init__(self) -> None:
+    def __init__(self, give_up: Callable[[], bool]) -> None:
+        self._give_up = give_up
         self._error: OSError | None = None
         self._moved = 0
 
@@ -106,13 +110,13 @@ class _Removal:
                 return None
             except OSError as error:
                 self._note(error)
-            if not self._progress:
+            if not self._progress or self._give_up():
                 return self._error
 
     def _empty(self, entry: int) -> None:
         """One pass over the top level of the entry, with the folders that are moved there."""
         names = os.listdir(entry)
-        while names:
+        while names and not self._give_up():
             name = names.pop()
             with self._noting_errors():
                 if not _is_folder(entry, name):
