@@ -48,9 +48,9 @@ def main(
 ) -> None:
     """Run the attempt that ``write_context`` put on stdin. The arguments are for tests.
 
-    It replaces ``os.environ`` and the handlers of SIGTERM and SIGINT, and leaves them so: the
-    process has nothing else to do. Raises what ``read_context``, ``build_env`` and
-    ``run_attempt`` raise.
+    It replaces ``os.environ`` and the handlers of SIGTERM, SIGINT and SIGHUP, and leaves them so:
+    the process has nothing else to do. A SIGHUP that is ignored, as under ``nohup``, stays so.
+    Raises what ``read_context``, ``build_env`` and ``run_attempt`` raise.
     """
     ctx, socket_path = read_context(sys.stdin.buffer.read())
     run = ctx.run_spec
@@ -61,8 +61,10 @@ def main(
     clock = clock or SystemClock()
     harness = harness or ClaudeCode(ctx.home, dict(os.environ), clock)
     client = client or SocketClient(ctx.home, socket_path)
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _stop)
     run_attempt(ctx, harness, client, clock, wait)
 
 
@@ -73,6 +75,7 @@ def _stop(signum: int, frame: FrameType | None) -> NoReturn:
     """
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if signum == signal.SIGINT:
         raise KeyboardInterrupt
     raise SystemExit(128 + signum)

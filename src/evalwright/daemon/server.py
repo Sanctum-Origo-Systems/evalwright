@@ -39,7 +39,7 @@ from evalwright.store.repo import SqliteStore, append_audit, transaction
 
 MAX_CONNECTIONS = 16
 MAX_STATUS_CHARS = 200
-STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
+STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
 
 # What a heartbeat may name as the harness process group, which the daemon may later signal. To
 # killpg(), 0 is the daemon's own group and 1 can be every process the user has.

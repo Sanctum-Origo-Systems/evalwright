@@ -77,7 +77,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
-    """Serve the API and run the scheduler until SIGINT or SIGTERM."""
+    """Serve the API and run the scheduler until SIGINT, SIGTERM or SIGHUP."""
     config = load_config(args.home)
     endpoint = _endpoint_for_tasks(config)
     harness = args.harness or _harness(args.home, endpoint)
@@ -219,20 +219,25 @@ def _open_database(path: Path) -> sqlite3.Connection:
 
 @contextmanager
 def _on_stop_signals(stop: Callable[[], None]) -> Iterator[socket.socket]:
-    """Call ``stop`` on SIGINT or SIGTERM, in place of what they did before.
+    """Call ``stop`` on SIGINT, SIGTERM or SIGHUP, in place of what they did before.
+
+    A SIGHUP that is ignored, as under ``nohup``, stays so.
 
     Python runs the handler in the main thread, on top of whatever that is doing, so ``stop``
     must not wait for it or take a lock that it may hold.
 
     A handler that is due just before a blocking call only runs after it. So this also yields a
     socket that gets the number of each signal, as one byte, the moment the signal arrives: wait
-    on it too. It gets every signal that has a Python handler, not only these two.
+    on it too. It gets every signal that has a Python handler, not only these three.
     """
+    signums = set(STOP_SIGNALS)
+    if signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+        signums.remove(signal.SIGHUP)
     receiver, sender = socket.socketpair()
     with receiver, sender:
         receiver.setblocking(False)
         sender.setblocking(False)
-        before = {signum: signal.signal(signum, lambda *_: stop()) for signum in STOP_SIGNALS}
+        before = {signum: signal.signal(signum, lambda *_: stop()) for signum in signums}
         # A full buffer needs no warning: the bytes in it already wake the reader.
         wakeup_fd = signal.set_wakeup_fd(sender.fileno(), warn_on_full_buffer=False)
         try:
@@ -348,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     version = commands.add_parser("version", help="print package, API and schema versions")
     _global_flags(version, top=False)
     version.set_defaults(func=_cmd_version)
-    daemon = commands.add_parser("daemon", help="run the daemon until SIGINT or SIGTERM")
+    daemon = commands.add_parser("daemon", help="run the daemon until SIGINT, SIGTERM or SIGHUP")
     _global_flags(daemon, top=False)
     daemon.add_argument(
         "--foreground", action="store_true", required=True, help="stay in this terminal"
