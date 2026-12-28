@@ -113,7 +113,7 @@ class AttemptContext:
     endpoint: str  # its ID in the config
     auth_path: str  # the endpoint's ``auth``
     endpoint_sha256: str  # of its settings, as in the ``SelfTestKey`` that dispatch looked up
-    policy_hash: str
+    policy_hash: str  # the daemon's; a harness that gives another one isn't started
     harness_version: str  # the one in the attempt's row; no other version is started
     runner_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
@@ -136,13 +136,14 @@ def run_attempt(
     heartbeat. If it accepts none, its error is raised.
 
     If the task has been cancelled by then, the harness isn't started and the outcome is
-    ``cancelled``. If the harness's version isn't the context's, or the task folder can't be made
-    ready, the harness isn't started either and the outcome is ``error``, for the version with
-    ``SELFTEST_REQUIRED``. For a class with a review, the folder isn't ready either if the diff or
-    ``meta.json`` in ``work/`` can't be read. Otherwise ``_classify`` judges how the run ended. A
-    run is stopped first if the task is cancelled, if ``run_spec`` asks for the sandbox and it
-    isn't confirmed, or if the run isn't over at the wall-clock cap. An ``ok`` run becomes an
-    ``error`` if its review fails the check or its class outputs can't be staged safely.
+    ``cancelled``. If the harness's version or policy hash isn't the context's, or the task folder
+    can't be made ready, the harness isn't started either and the outcome is ``error``, for the
+    version and the hash with ``SELFTEST_REQUIRED``. For a class with a review, the folder isn't
+    ready either if the diff or ``meta.json`` in ``work/`` can't be read. Otherwise ``_classify``
+    judges how the run ended. A run is stopped first if the task is cancelled, if ``run_spec`` asks
+    for the sandbox and it isn't confirmed, or if the run isn't over at the wall-clock cap. An
+    ``ok`` run becomes an ``error`` if its review fails the check or its class outputs can't be
+    staged safely.
 
     If the sandbox wasn't confirmed, a failing self-test row is added for the run's key before the
     finish, so that no other task is dispatched with that key in between.
@@ -179,8 +180,11 @@ def run_attempt(
     if cancelled:
         finish_unstarted(TerminalReason.CANCELLED, None)
         return
-    # An update between this reading and the start below still goes unnoticed. That time is short.
-    if version != ctx.harness_version:
+    # The daemon keeps the code that it was started with, but this process has the installed code,
+    # which may give another policy. An update between these readings and the start below still
+    # goes unnoticed. That time is short.
+    policy_hash = harness.policy_hash(ctx.run_spec.allowed_tools, ctx.run_spec.sandbox)
+    if version != ctx.harness_version or policy_hash != ctx.policy_hash:
         finish_unstarted(TerminalReason.ERROR, ErrorCode.SELFTEST_REQUIRED.name)
         return
     try:

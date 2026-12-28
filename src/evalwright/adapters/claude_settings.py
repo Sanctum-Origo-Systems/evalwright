@@ -5,6 +5,7 @@ filled in, so nothing in a path can break the JSON or change its structure.
 """
 
 import json
+from functools import cache
 from importlib import resources
 from pathlib import Path
 from string import Template
@@ -14,6 +15,12 @@ _TEMPLATE = "claude_settings.json.tmpl"
 # Claude Code matches path rules only for Read and Edit. A Read rule also covers Glob and Grep,
 # and an Edit rule also covers Write; a path rule naming any of those three never matches.
 _COVERED_TOOLS = {"Read": ("Read", "Glob", "Grep"), "Edit": ("Write", "Edit")}
+
+
+@cache
+def _template(name: str) -> str:
+    """The template's text, read once: an update must not change the policy of a running process."""
+    return resources.files("evalwright.adapters").joinpath(name).read_text(encoding="utf-8")
 
 
 def is_parsed_only(tools: tuple[str, ...]) -> bool:
@@ -37,8 +44,7 @@ def render_settings(task_dir: Path, home: Path, tools: tuple[str, ...], sandbox:
         if not path.is_absolute():
             raise ValueError(f"not an absolute path: {path}")
 
-    template = resources.files("evalwright.adapters").joinpath(_TEMPLATE)
-    settings = json.loads(template.read_text(encoding="utf-8"))
+    settings = json.loads(_template(_TEMPLATE))
     permissions = settings["permissions"]
     allow = [rule for rule in permissions["allow"] if _applies(rule, tools)]
     paths = {"task_dir": str(task_dir), "home": str(home)}
