@@ -1,4 +1,4 @@
-"""The scheduler: each tick picks one queued task, checks it and starts its next attempt.
+"""The scheduler: each tick handles expired leases and starts queued tasks in the free slots.
 
 SPEC.md#task-lifecycle and SPEC.md#leases-retries-and-caps.
 """
@@ -77,35 +77,76 @@ class Scheduler:
         self._harness_version = harness_version
         self._rng = rng
         self._store = SqliteStore(conn, clock)
-        self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry (#123)
+        self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry
+        self._preflight_reset = False
 
     def tick(self) -> None:
-        """Pick the first runnable task, if a slot is free, and start its attempt or fail it.
+        """Handle the leases that ran out, then start runnable tasks while a slot is free.
+
+        The first tick begins by requeuing the tasks that an earlier daemon left in ``preflight``.
+        A tick ends early after a task that fails its checks or whose runner can't be started.
+        The next one goes on with the next task.
 
         Call it outside a transaction. What a check raises fails the task and is not raised here.
-        Nor is what the spawner raises: a runner that can't be started is a lost worker, so its
-        attempt has ended and the retry rule applies. An error from the database is raised. If it
-        comes while the attempt is being started, it leaves no attempt, and the task stays in
-        ``preflight`` until the next daemon start.
+        Nor is what the spawner raises when it starts a runner: one that can't be started is a
+        lost worker, so its attempt has ended and the retry rule applies. An error from the
+        database, or from the spawner while a lease is handled, is raised. A database error while
+        an attempt is being started leaves no attempt, and the task stays in ``preflight`` until
+        the next daemon start.
         """
-        task = self._pick()
-        if task is None:
-            return
+        if not self._preflight_reset:
+            self._reset_preflight()
+            self._preflight_reset = True  # only now, so that a reset that failed is tried again
+        self._leases.expire(self._clock.now(), self._spawner)
+        while (task := self._pick()) is not None:
+            if not self._dispatch(task):
+                break
+
+    def _reset_preflight(self) -> None:
+        """Requeue every task in ``preflight``: the daemon that was checking it has died."""
+        with transaction(self._conn):
+            now = self._clock.now()
+            rows = self._conn.execute(
+                "SELECT id FROM tasks WHERE state = ? ORDER BY id", (TaskState.PREFLIGHT,)
+            ).fetchall()
+            for [task_id] in rows:
+                apply_transition(
+                    self._conn,
+                    at=now,
+                    task_id=task_id,
+                    expected=TaskState.PREFLIGHT,
+                    new=TaskState.QUEUED,
+                    actor="core",
+                    action="preflight_reset",
+                    meta={},
+                )
+
+    def _dispatch(self, task: Task) -> bool:
+        """Check a picked task, then start its attempt or fail it.
+
+        Returns whether the tick goes on: the attempt has started, or the task was cancelled.
+        """
         failure = self._run_preflight(task)
         if failure is None:
-            self._start_attempt(task.id)
-        else:
-            self._fail(task.id, failure)
+            return self._start_attempt(task.id)
+        return self._fail(task.id, failure)
 
     def _pick(self) -> Task | None:
-        """Move the first runnable task to ``preflight``. None if there is none, or no free slot."""
+        """Move the first runnable task to ``preflight``. None if there is none, or no free slot.
+
+        Every lease takes a slot and locks its ``source_key`` until its row is deleted, also while
+        its attempt is being stopped.
+        """
         with transaction(self._conn):
             now = self._clock.now()  # read under the write lock, which may take a while to get
             [leases] = self._conn.execute("SELECT count(*) FROM leases").fetchone()
             if leases >= self._slots:
                 return None
             row = self._conn.execute(
-                "SELECT id FROM tasks WHERE state = ? AND not_before <= ? ORDER BY id LIMIT 1",
+                # A NULL source_key equals nothing, so it neither locks nor is locked.
+                "SELECT id FROM tasks WHERE state = ? AND not_before <= ? AND NOT EXISTS "
+                "(SELECT 1 FROM leases WHERE leases.source_key = tasks.source_key) "
+                "ORDER BY id LIMIT 1",
                 (TaskState.QUEUED, now),
             ).fetchone()
             if row is None:
@@ -136,10 +177,11 @@ class Scheduler:
             return _Failure(ErrorCode.PREFLIGHT_FAILED, type(error).__name__)
         return None
 
-    def _fail(self, task_id: int, failure: _Failure) -> None:
+    def _fail(self, task_id: int, failure: _Failure) -> bool:
+        """Fail the task. Returns False, or True if it was cancelled and so is left alone."""
         with transaction(self._conn):
             if self._cancelled(task_id):
-                return
+                return True
             apply_transition(
                 self._conn,
                 at=self._clock.now(),
@@ -154,9 +196,13 @@ class Scheduler:
                 "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
                 (failure.code.name, failure.check, task_id),
             )
+        return False
 
-    def _start_attempt(self, task_id: int) -> None:
+    def _start_attempt(self, task_id: int) -> bool:
         """Add the attempt with its tokens and lease, and spawn its runner.
+
+        Returns False if the runner can't be started, and True if it has been or if the task was
+        cancelled, which leaves it alone.
 
         This is one transaction. If the runner can't be started, or its start time can't be read,
         the same transaction ends the attempt as ``worker_lost``, without a lease. After any other
@@ -172,7 +218,7 @@ class Scheduler:
         try:
             with transaction(self._conn):
                 if self._cancelled(task_id):
-                    return
+                    return True
                 now = self._clock.now()
                 attempt = self._add_attempt(task_id, now)
                 runner_token, bridge_token = issue_tokens_in(
@@ -209,6 +255,7 @@ class Scheduler:
             if pid is not None:
                 self._terminate(pid)
             raise
+        return lost is None
 
     def _terminate(self, pid: int) -> None:
         with contextlib.suppress(ProcessLookupError):  # it has already exited
