@@ -391,9 +391,9 @@ def _finish(
         files["scope.json"] = _to_json(scope)
     try:
         safe = not stage_evidence(task_dir, evidence_dir, files, ctx.class_outputs).unsafe
-    except FileExistsError:
-        raise  # the folder isn't this attempt's, so nothing may be written there
-    except OSError:
+    except OSError as error:
+        if isinstance(error, FileExistsError) and str(error.filename) == str(evidence_dir):
+            raise  # the folder isn't this attempt's, so nothing may be written there
         safe = False  # the harness can cause one, and it may leave a cut-off class output
     if outcome is TerminalReason.OK and not safe:
         outcome, error_code = TerminalReason.ERROR, _ARTIFACT_UNSAFE

@@ -1083,6 +1083,46 @@ def test_a_harness_that_exits_before_the_cap_is_not_cancelled(attempt, cap_s):
     assert finish["trajectory"]["caps_hit"] is None
 
 
+DAY_S = 86_400
+
+
+def jump_after_10_s(attempt: Attempt, monkeypatch, jump_s: int) -> None:
+    """Have ``now()`` jump once while the harness runs. ``monotonic_ms()`` goes on as before."""
+    now = attempt.clock.now
+
+    def on_wait(elapsed):
+        if attempt.clock.monotonic_ms() == 10_000:
+            monkeypatch.setattr(attempt.clock, "now", lambda: now() + jump_s)
+
+    attempt.on_wait = on_wait
+
+
+@pytest.mark.parametrize("jump_s", [DAY_S, -DAY_S])
+def test_a_run_that_ends_before_the_cap_is_not_cancelled_when_the_time_jumps(
+    attempt, monkeypatch, jump_s
+):
+    jump_after_10_s(attempt, monkeypatch, jump_s)
+    finish = attempt.run()
+    assert abs(attempt.clock.now() - START) > DAY_S / 2  # it did jump
+    assert attempt.clock.monotonic_ms() == 1000 * DURATION_S
+    assert attempt.harness.cancels == []
+    assert finish["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("jump_s", [DAY_S, -DAY_S])
+def test_a_run_that_never_ends_is_stopped_at_the_cap_when_the_time_jumps(
+    attempt, monkeypatch, jump_s
+):
+    never_ends(attempt, 100)
+    jump_after_10_s(attempt, monkeypatch, jump_s)
+    stopped_ms = []
+    attempt.harness.on_cancel = lambda: stopped_ms.append(attempt.clock.monotonic_ms())
+    finish = attempt.run()
+    assert abs(attempt.clock.now() - START) > DAY_S / 2  # it did jump
+    assert stopped_ms == [100_000]
+    assert_failed(attempt, finish, "timeout", None)
+
+
 def test_the_time_that_the_start_takes_counts_towards_the_cap(attempt):
     never_ends(attempt, 100)
     attempt.harness.on_start = lambda task: attempt.clock.advance(30)
@@ -1183,6 +1223,8 @@ def test_an_empty_summary_counts_as_incomplete(attempt, exit_code):
     finish = attempt.run()
     assert_failed(attempt, finish, "error", INCOMPLETE)
     assert finish["trajectory"]["complete"] == 0
+    assert finish["trajectory"]["schema"] == 1
+    assert finish["trajectory"]["source"] == "claude_stream"
 
 
 def test_an_empty_summary_does_not_change_a_timeout(attempt):
@@ -1279,6 +1321,28 @@ def test_a_failed_staging_counts_as_an_unsafe_output(
     if spoil is copy_fails:
         assert (attempt.evidence_dir / "review.md").read_text() == REVIEW["review.md"][:3]
     assert tree(outside) == before
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_reading_copy_that_keeps_coming_back_counts_as_an_unsafe_output(
+    attempt, monkeypatch, timed_out
+):
+    """A process that left the harness's group can make the file again after it's unlinked."""
+    replace = folders._replace
+
+    def replace_some(folder, name, data):
+        if name == "scores.json":
+            raise FileExistsError(errno.EEXIST, "File exists", name)
+        replace(folder, name, data)
+
+    monkeypatch.setattr(folders, "_replace", replace_some)
+    if timed_out:
+        never_ends(attempt, 30)
+    finish = attempt.run()
+    if timed_out:
+        assert_failed(attempt, finish, "timeout", None)
+    else:
+        assert_failed(attempt, finish, "error", "artifact_unsafe")
 
 
 def test_a_failed_staging_does_not_change_a_cancelled_attempt(attempt, monkeypatch):
