@@ -1,12 +1,18 @@
-"""Signed gate decisions: what an accepted one writes, and what each refusal leaves alone."""
+"""Signed gate decisions: what an accepted one writes, and what each refusal leaves alone.
+
+And stored ones: when they still hold, and what is written when they don't.
+"""
 
 import base64
+import errno
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import string
 import unicodedata
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -16,7 +22,7 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon import gates
-from evalwright.daemon.gates import decide, files_match, gate_artifacts
+from evalwright.daemon.gates import decide, files_match, gate_artifacts, verify_stored
 from evalwright.security import signing
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
@@ -785,3 +791,504 @@ def test_a_file_that_is_there_must_match(task_dir, no_hang, plant, purged, other
 def test_a_name_that_no_artifact_can_have_does_not_match(task_dir, name, purged):
     artifacts = hashes(FILES) | {name: "a" * 64}
     assert files_match(task_dir, artifacts, purged=purged) is False
+
+
+@pytest.fixture
+def break_open(monkeypatch) -> Callable[[int], None]:
+    """Makes every ``os.open`` of ``review.md`` fail with an errno, until ``monkeypatch.undo``."""
+    real_open = os.open
+
+    def start(code: int) -> None:
+        def fail(path, *args, **kwargs):
+            if Path(path).name == "review.md":
+                raise OSError(code, os.strerror(code))
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", fail)
+
+    return start
+
+
+SHORTAGES = [errno.EMFILE, errno.ENFILE, errno.ENOMEM]
+
+
+@pytest.mark.parametrize("purged", [False, True])
+@pytest.mark.parametrize("code", SHORTAGES, ids=errno.errorcode.get)
+def test_a_shortage_is_not_a_mismatch(task_dir, break_open, code, purged):
+    break_open(code)
+    with pytest.raises(OSError) as caught:
+        files_match(task_dir, hashes(FILES), purged=purged)
+    assert caught.value.errno == code
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_a_file_that_cannot_be_read_does_not_match(task_dir, break_open, purged):
+    break_open(errno.EIO)
+    assert files_match(task_dir, hashes(FILES), purged=purged) is False
+
+
+def test_a_decision_during_a_shortage_stores_nothing(conn, store, clock, signer, break_open):
+    payload = signer.payload(add_gate(store))
+    before = snapshot(conn, *TABLES, "audit")
+    break_open(errno.EMFILE)
+    with pytest.raises(OSError) as caught:
+        submit(store, clock, signer, payload)
+    assert caught.value.errno == errno.EMFILE
+    assert not conn.in_transaction
+    assert snapshot(conn, *TABLES, "audit") == before
+
+
+def decided_gate(
+    store: HomeStore, clock: FakeClock, signer: Signer, **values: object
+) -> tuple[int, int]:
+    """Add a gate and decide it. ``values`` go in the payload."""
+    gate = add_gate(store)
+    submit(store, clock, signer, signer.payload(gate, **values))
+    return gate
+
+
+def tamper(conn: sqlite3.Connection, table: str, row_id: int, **values: object) -> None:
+    """Change columns of one row directly, as anyone who can write the database file could."""
+    columns = ", ".join(f"{name} = ?" for name in values)
+    with transaction(conn):
+        changed = conn.execute(
+            f"UPDATE {table} SET {columns} WHERE id = ?", (*values.values(), row_id)
+        ).rowcount
+    assert changed == 1
+
+
+def mark_purged(store: HomeStore, gate: tuple[int, int]) -> None:
+    """Set the task's ``purged_at``. What happens to its files is left to the test."""
+    tamper(store.conn, "tasks", gate[1], purged_at=NOW)
+
+
+def gate_row(conn: sqlite3.Connection, gate: tuple[int, int]) -> dict[str, object]:
+    [found] = [each for each in rows(conn, "gates") if each["id"] == gate[0]]
+    return found
+
+
+def verify(store: HomeStore, clock: FakeClock, signer: Signer, gate: tuple[int, int]) -> bool:
+    return verify_stored(store, clock, signer.public_key, gate[0], home=store.home)
+
+
+def assert_holds(store: HomeStore, clock: FakeClock, signer: Signer, gate: tuple[int, int]) -> None:
+    """Check that the stored decision verifies and that this writes nothing."""
+    before = snapshot(store.conn, *TABLES, "audit")
+    assert verify(store, clock, signer, gate) is True
+    assert not store.conn.in_transaction
+    assert snapshot(store.conn, *TABLES, "audit") == before
+
+
+def assert_tampered(
+    store: HomeStore,
+    clock: FakeClock,
+    signer: Signer,
+    gate: tuple[int, int],
+    *,
+    reopens: bool = True,
+) -> None:
+    """Check that the stored decision fails, and exactly what this writes, once.
+
+    ``gate`` is the gate's ID and the ID of the task that its row names now.
+    """
+    conn, (gate_id, task_id) = store.conn, gate
+    approval_id = gate_row(conn, gate)["approval_id"]
+    expected, audit = snapshot(conn, *TABLES), rows(conn, "audit")
+    for each in expected["gates"]:
+        if each["id"] == gate_id:
+            each["status"] = "tampered"
+    for each in expected["tasks"]:
+        if each["id"] == task_id and reopens:
+            each |= {"state": "waiting_gate", "finished_at": None}
+    clock.advance(1000)
+    at = clock.now()
+
+    assert verify(store, clock, signer, gate) is False
+
+    assert not conn.in_transaction
+    assert snapshot(conn, *TABLES) == expected
+    *earlier, event = rows(conn, "audit")
+    assert earlier == audit
+    assert (event["action"], event["actor"]) == ("gate_tampered", "core")
+    assert (event["task_id"], event["at"]) == (task_id, at)
+    assert json.loads(event["meta"]) == {"gate_id": gate_id, "approval_id": approval_id}
+
+    clock.advance(1)
+    assert verify(store, clock, signer, gate) is False
+    assert snapshot(conn, *TABLES) == expected
+    assert rows(conn, "audit") == [*earlier, event]
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+def test_an_untouched_decision_holds_however_old_it_is(store, clock, signer, decision):
+    gate = decided_gate(store, clock, signer, decision=decision)
+    assert_holds(store, clock, signer, gate)
+    clock.advance(301)
+    assert_holds(store, clock, signer, gate)
+
+
+def change_byte(text: str, index: int, to: str) -> str:
+    assert text[index] != to
+    return text[:index] + to + text[index + 1 :]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda payload: payload.replace('"accepted"', '"bccepted"'),
+        lambda payload: payload.replace(f'"ts":{NOW}', f'"ts":{NOW + 1}'),
+        lambda payload: change_byte(payload, 0, "["),
+        lambda payload: change_byte(payload, 0, "\0"),
+    ],
+    ids=["decision", "ts", "not JSON", "NUL"],
+)
+def test_a_changed_payload_reopens_the_task(conn, store, clock, signer, change):
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    changed = change(approval["payload"])
+    assert len(changed) == len(approval["payload"]) and changed != approval["payload"]
+    tamper(conn, "approvals", approval["id"], payload=changed)
+    assert_tampered(store, clock, signer, gate)
+
+
+BASE64 = string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/"
+
+
+@pytest.mark.parametrize("index", [0, 40, 85, 86, 87])
+@pytest.mark.parametrize("to", ["the next letter", "*", "\0"])
+def test_a_changed_signature_reopens_the_task(conn, store, clock, signer, index, to):
+    """Also in the two padding characters, and in the one before them. The last 4 bits of that
+    one are unused, so the next letter decodes to the same signature."""
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    signature = approval["signature"]
+    assert len(signature) == 88 and signature.endswith("==")
+    if to == "the next letter":
+        to = BASE64[BASE64.find(signature[index]) + 1 & 63]
+    changed = change_byte(signature, index, to)
+    if index == 85 and to in BASE64:
+        assert base64.b64decode(changed) == base64.b64decode(signature)
+    tamper(conn, "approvals", approval["id"], signature=changed)
+    assert_tampered(store, clock, signer, gate)
+
+
+@pytest.mark.parametrize("column", ["payload", "signature", "key_id", "nonce", "note_sha256"])
+def test_a_column_that_is_not_utf_8_reopens_the_task(conn, store, clock, signer, column):
+    """Python can't read such a text, so this puts it back before it looks at the rows."""
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    with transaction(conn):
+        conn.execute(f"UPDATE approvals SET {column} = CAST(x'ff' || substr({column}, 2) AS TEXT)")
+    with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
+        rows(conn, "approvals")
+
+    assert verify(store, clock, signer, gate) is False
+
+    tamper(conn, "approvals", approval["id"], **{column: approval[column]})
+    assert gate_row(conn, gate)["status"] == "tampered"
+    task = store.get_task(gate[1])
+    assert (task.state, task.finished_at) == (TaskState.WAITING_GATE, None)
+    assert [event["action"] for event in rows(conn, "audit")] == ["gate_decided", "gate_tampered"]
+
+
+def test_a_tampered_gate_stays_so_when_the_change_is_undone(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    draft = store.artifacts(gate) / "review.md"
+    draft.write_bytes(CHANGED)
+    assert_tampered(store, clock, signer, gate)
+    draft.write_bytes(FILES["review.md"])
+    before = snapshot(conn, *TABLES, "audit")
+    assert verify(store, clock, signer, gate) is False
+    assert snapshot(conn, *TABLES, "audit") == before
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("kind", "label_change"),
+        ("decision", "rejected"),
+        ("decision", None),
+        ("note_sha256", "f" * 64),
+        ("note_sha256", None),
+        ("nonce", OTHER_NONCE),
+        ("key_id", "0" * 16),
+    ],
+)
+def test_a_changed_approval_column_reopens_the_task(conn, store, clock, signer, column, value):
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    tamper(conn, "approvals", approval["id"], **{column: value})
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_the_approval_of_another_gate_reopens_the_task(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    other = decided_gate(store, clock, signer, nonce=OTHER_NONCE)
+    tamper(conn, "gates", gate[0], approval_id=gate_row(conn, other)["approval_id"])
+    assert_tampered(store, clock, signer, gate)
+    assert_holds(store, clock, signer, other)
+
+
+def test_a_decided_gate_without_an_approval_reopens_the_task(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    tamper(conn, "gates", gate[0], approval_id=None)
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_a_gate_moved_to_another_task_reopens_that_task(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    other = decided_gate(store, clock, signer, nonce=OTHER_NONCE)
+    tamper(conn, "gates", gate[0], task_id=other[1])
+    assert_tampered(store, clock, signer, (gate[0], other[1]))
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def test_a_gate_moved_to_a_task_that_is_not_done_leaves_that_task(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    other = add_gate(store, state=TaskState.RUNNING)
+    tamper(conn, "gates", gate[0], task_id=other[1])
+    assert_tampered(store, clock, signer, (gate[0], other[1]), reopens=False)
+
+
+@pytest.mark.parametrize("edit", ["another task ID", "task deleted"])
+def test_a_gate_without_its_task_is_tampered(conn, store, clock, signer, edit):
+    """With the task's row deleted, the signed IDs and the files still match."""
+    gate_id, task_id = decided_gate(store, clock, signer)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    if edit == "another task ID":
+        tamper(conn, "gates", gate_id, task_id=UNKNOWN_ID)
+        task_id = UNKNOWN_ID
+    else:
+        with transaction(conn):
+            assert conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount == 1
+    conn.execute("PRAGMA foreign_keys = ON")
+    assert_tampered(store, clock, signer, (gate_id, task_id), reopens=False)
+
+
+def test_a_task_column_that_is_not_utf_8_does_not_matter(conn, store, clock, signer):
+    """Python can't read such a text, so this puts it back before it looks at the task."""
+    gate = decided_gate(store, clock, signer)
+    template = store.get_task(gate[1]).template
+    with transaction(conn):
+        conn.execute("UPDATE tasks SET template = CAST(x'ff' AS TEXT) WHERE id = ?", (gate[1],))
+    with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
+        store.get_task(gate[1])
+    before = snapshot(conn, "gates", "audit")
+
+    assert verify(store, clock, signer, gate) is True
+    assert snapshot(conn, "gates", "audit") == before
+
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    assert verify(store, clock, signer, gate) is False
+    assert gate_row(conn, gate)["status"] == "tampered"
+    assert [event["action"] for event in rows(conn, "audit")] == ["gate_decided", "gate_tampered"]
+    tamper(conn, "tasks", gate[1], template=template)
+    assert store.get_task(gate[1]).state is TaskState.WAITING_GATE
+
+
+def swap_approval(conn: sqlite3.Connection, signer: Signer, payload: bytes) -> None:
+    """Put another signed payload in the only approval, with the columns to match.
+
+    The owner may have signed it for a decision that was refused.
+    """
+    [approval] = rows(conn, "approvals")
+    values = {
+        "kind": json.loads(payload)["kind"],
+        "payload": payload.decode("utf-8"),
+        "signature": base64.b64encode(signer.private.sign(payload)).decode("ascii"),
+    }
+    tamper(conn, "approvals", approval["id"], **values)
+
+
+def test_a_signed_action_of_another_kind_is_not_a_stored_decision(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    fields = json.loads(signer.payload(gate, kind="label_change", to="public"))
+    for name in ("gate_id", "decision", "note_sha256", "artifacts"):
+        del fields[name]
+    swap_approval(conn, signer, signing.canonical(fields | {"from": "private"}))
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_a_decision_signed_for_another_gate_of_the_task_reopens_it(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    swap_approval(conn, signer, signer.payload((gate[0] + 1, gate[1])))
+    assert_tampered(store, clock, signer, gate)
+
+
+@pytest.mark.parametrize("name", ["gate_id", "task_id"])
+def test_a_stored_id_that_is_a_float_does_not_match(conn, store, clock, signer, name):
+    gate = decided_gate(store, clock, signer)
+    right = json.loads(signer.payload(gate))[name]
+    swap_approval(conn, signer, signer.payload(gate, **{name: float(right)}))
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_another_public_key_reopens_the_task(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    assert_tampered(store, clock, Signer(), gate)
+
+
+def test_a_new_decision_on_a_reopened_gate_holds(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    [first] = rows(conn, "approvals")
+    tamper(conn, "approvals", first["id"], decision="rejected")
+    assert_tampered(store, clock, signer, gate)
+
+    submit(store, clock, signer, signer.payload(gate, nonce=OTHER_NONCE, ts=clock.now()))
+
+    decided = gate_row(conn, gate)
+    assert decided["status"] == "decided"
+    assert decided["approval_id"] not in (None, first["id"])
+    task = store.get_task(gate[1])
+    assert (task.state, task.finished_at) == (TaskState.DONE, clock.now())
+    assert_holds(store, clock, signer, gate)
+
+
+def test_a_tampered_decision_on_a_purged_task_only_marks_the_gate(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    mark_purged(store, gate)
+    [approval] = rows(conn, "approvals")
+    tamper(conn, "approvals", approval["id"], decision="rejected")
+    assert_tampered(store, clock, signer, gate, reopens=False)
+    task = store.get_task(gate[1])
+    assert (task.state, task.finished_at) == (TaskState.DONE, NOW)
+
+    payload = signer.payload(gate, nonce=OTHER_NONCE, ts=clock.now())
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+def replace_with_a_link(artifacts: Path) -> None:
+    (artifacts / "review.md").unlink()
+    link_to_a_copy(artifacts / "review.md")
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda artifacts: (artifacts / "review.md").write_bytes(CHANGED),
+        lambda artifacts: (artifacts / "review.md").unlink(),
+        replace_with_a_link,
+        lambda artifacts: shutil.rmtree(artifacts.parent),
+    ],
+    ids=["changed", "deleted", "symlink", "no task folder"],
+)
+def test_a_change_to_an_approved_file_reopens_the_task(store, clock, signer, change, decision):
+    gate = decided_gate(store, clock, signer, decision=decision)
+    change(store.artifacts(gate))
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_an_edited_draft_is_compared_with_what_was_signed(store, clock, signer):
+    gate = add_gate(store)
+    draft = store.artifacts(gate) / "review.md"
+    draft.write_bytes(CHANGED)
+    signed = hashes(FILES | {"review.md": CHANGED})
+    submit(store, clock, signer, signer.payload(gate, decision="edited", artifacts=signed))
+    assert_holds(store, clock, signer, gate)
+
+    draft.write_bytes(FILES["review.md"])  # as in the evidence
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_a_new_edited_decision_covers_a_file_changed_later(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    assert_tampered(store, clock, signer, gate)
+
+    signed = hashes(FILES | {"review.md": CHANGED})
+    values = {"nonce": OTHER_NONCE, "ts": clock.now(), "decision": "edited", "artifacts": signed}
+    submit(store, clock, signer, signer.payload(gate, **values))
+    assert_holds(store, clock, signer, gate)
+
+
+@pytest.mark.parametrize(
+    "delete",
+    [
+        lambda artifacts: shutil.rmtree(artifacts.parent),
+        lambda artifacts: (artifacts / "review.json").unlink(),
+    ],
+    ids=["the task folder", "one of two files"],
+)
+def test_the_decision_on_a_purged_task_holds_without_its_files(store, clock, signer, delete):
+    gate = decided_gate(store, clock, signer)
+    mark_purged(store, gate)
+    delete(store.artifacts(gate))
+    assert_holds(store, clock, signer, gate)
+
+
+def test_a_file_that_a_purge_left_must_still_match(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    mark_purged(store, gate)
+    (store.artifacts(gate) / "review.json").unlink()
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    assert_tampered(store, clock, signer, gate, reopens=False)
+
+
+@pytest.mark.parametrize("purged", [False, True])
+@pytest.mark.parametrize("code", SHORTAGES, ids=errno.errorcode.get)
+def test_a_shortage_is_not_tampering(
+    conn, store, clock, signer, break_open, monkeypatch, code, purged
+):
+    gate = decided_gate(store, clock, signer)
+    if purged:
+        mark_purged(store, gate)
+    before = snapshot(conn, *TABLES, "audit")
+    break_open(code)
+
+    with pytest.raises(OSError) as caught:
+        verify(store, clock, signer, gate)
+
+    assert caught.value.errno == code
+    assert not conn.in_transaction
+    assert snapshot(conn, *TABLES, "audit") == before
+    monkeypatch.undo()
+    assert_holds(store, clock, signer, gate)
+
+
+def test_the_stored_files_are_read_inside_the_transaction(conn, store, clock, signer, monkeypatch):
+    gate = decided_gate(store, clock, signer)
+    in_transaction = []
+
+    def match(*args, **kwargs):
+        in_transaction.append(conn.in_transaction)
+        return files_match(*args, **kwargs)
+
+    monkeypatch.setattr(gates, "files_match", match)
+    assert verify(store, clock, signer, gate) is True
+    assert in_transaction == [True]
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_tampering_that_cannot_be_audited_changes_nothing(conn, store, clock, signer, purged):
+    gate = decided_gate(store, clock, signer)
+    if purged:
+        mark_purged(store, gate)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    conn.execute(
+        "CREATE TRIGGER broken AFTER INSERT ON audit BEGIN SELECT RAISE(ABORT, 'broken'); END"
+    )
+    before = snapshot(conn, *TABLES, "audit")
+    with pytest.raises(sqlite3.IntegrityError, match="broken"):
+        verify(store, clock, signer, gate)
+    assert not conn.in_transaction
+    assert snapshot(conn, *TABLES, "audit") == before
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("open", ErrorCode.INVALID_STATE),
+        ("closed", ErrorCode.INVALID_STATE),
+        (None, ErrorCode.NOT_FOUND),
+    ],
+    ids=["open", "closed", "unknown"],
+)
+def test_a_gate_without_a_decision_has_nothing_to_verify(conn, store, clock, signer, status, code):
+    gate = add_gate(store, status) if status else (UNKNOWN_ID, UNKNOWN_ID)
+    before = snapshot(conn, *TABLES, "audit")
+    with pytest.raises(EvalwrightError) as caught:
+        verify(store, clock, signer, gate)
+    assert caught.value.code is code
+    assert not conn.in_transaction
+    assert snapshot(conn, *TABLES, "audit") == before
