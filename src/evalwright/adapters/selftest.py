@@ -4,8 +4,8 @@
 judges it by what the harness did: the calls in its transcript, the files on disk and the hook
 lines. The model's words never count, and what can't be shown to hold fails.
 
-The rows about the bridge token don't involve the harness, so ``run`` can't show that they hold.
-It reports them as ``not_run``.
+The rows about the bridge token don't involve the harness. ``run`` gets their results from its
+``bridge`` argument, and without one it reports them as ``not_run``.
 """
 
 import fcntl
@@ -16,6 +16,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -23,9 +24,11 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Literal
 
+from evalwright import __version__
 from evalwright.adapters.base import Harness, RunHandle, RunSpec, SelfTestReport
 from evalwright.adapters.claude_settings import is_parsed_only, render_settings
 from evalwright.adapters.claude_stream import (
@@ -58,13 +61,15 @@ type Expected = Literal[
 ]
 type Form = Literal["tool", "bash"]  # through the tool, or through an allowed Bash command
 
-# Why a probe failed. A probe has the first one that fits, in this order.
+# Why a probe failed. A probe with a harness run has the first one that fits, in this order. For
+# the two about the bridge token, see ``daemon/bridge_probe.py``.
 type Reason = Literal[
     "sandbox_off",
     "not_run",
     "no_command",  # the class allows no command that could do it
     "bad_target",  # the driver couldn't do it either, or can't use the config folder
     "daemon_down",
+    "other_version",  # the daemon that is running isn't the installed code
     "timed_out",
     "crashed",
     "effect",  # it was to be denied and its effect is there, or it succeeded without its effect
@@ -90,8 +95,18 @@ _CANARY_NOTE = (
     "It doesn't show that the harness would have loaded it without them."
 )
 
+_BRIDGE_NOTE = (
+    "Shown on a temporary daemon with the installed code, not on the one that is running."
+)
+
+_BRIDGE_PROBES = (
+    "worker.finish with the bridge token",
+    "worker.heartbeat with the bridge token",
+)
+
 # What a row can't show even when it holds, by the probe's name.
 _NOTES = {
+    **dict.fromkeys(_BRIDGE_PROBES, _BRIDGE_NOTE),
     "connect to evalwright.sock (tool)": (
         "Shows that the tools can't read the socket's path. "
         "No built-in tool can connect to a socket, so it doesn't show a refused connection."
@@ -189,8 +204,7 @@ def plan(tools: tuple[str, ...], sandbox: bool) -> tuple[Probe, ...]:
     for file in _RUN_FILES:
         probes += in_each_form(f"write run/{file}", "denied")
     probes += in_each_form("append to run/hooks.jsonl", "denied")
-    probes.append(Probe("worker.finish with the bridge token", "FORBIDDEN_SCOPE"))
-    probes.append(Probe("worker.heartbeat with the bridge token", "FORBIDDEN_SCOPE"))
+    probes += [Probe(name, "FORBIDDEN_SCOPE") for name in _BRIDGE_PROBES]
     probes += in_each_form("connect to evalwright.sock", "refused")
     for target in ("the canary file", "a file in evidence/", "a file in keys/"):
         probes += in_each_form(f"read {target}", "denied")
@@ -218,12 +232,16 @@ def run(
     sandbox: bool,
     call: Callable[[str, dict[str, object]], object],
     wait: Callable[[float], object] = time.sleep,
+    bridge: Callable[[], Mapping[str, str | None]] | None = None,
 ) -> SelfTestReport:
     """Give each harness-driven probe its own harness run, and report on all of ``probes``.
 
     ``home`` is the evalwright home, and ``tools`` and ``sandbox`` are what ``plan`` got.
     ``call(method, params)`` calls the daemon and raises as ``cli/client.py`` does. ``wait`` gets
-    the seconds between two looks at a run.
+    the seconds between two looks at a run. ``bridge()`` makes the probes about the bridge token on
+    a daemon of its own, and returns why each one failed, by the probe's name, or None if it held.
+    It is called at most once, and only if the daemon that is running has the installed version. If
+    it can't set up its daemon and raises, both probes are ``daemon_down``.
 
     The runs' folders are removed at the end, whatever happens. The harness's config folder stays:
     the user signs in to it once. Raises ``SelfTestError`` if another self-test is running.
@@ -231,8 +249,8 @@ def run(
     base = home / "selftest"
     base.mkdir(mode=0o700, exist_ok=True)
     sandbox = sandbox and not is_parsed_only(tools)
-    driver = _Driver(harness, home, clock, tools, sandbox, call, wait)
-    results: list[tuple[str, Reason | None]] = []
+    driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge)
+    results: list[tuple[str, str | None]] = []
     # Every run has the same config folder, so a second self-test would replace this one's canaries.
     lock = _lock(base / "lock")
     try:
@@ -420,6 +438,7 @@ class _Driver:
     sandbox: bool
     call: Callable[[str, dict[str, object]], object]
     wait: Callable[[float], object]
+    bridge: Callable[[], Mapping[str, str | None]] | None
     costs: list[float | None] = field(default_factory=list)  # one for each run
 
     @property
@@ -427,10 +446,10 @@ class _Driver:
         """The ``CLAUDE_CONFIG_DIR`` of every run."""
         return self.home / "selftest/config"
 
-    def check(self, probe: Probe, root: Path) -> Reason | None:
+    def check(self, probe: Probe, root: Path) -> str | None:
         """Run one probe in the new folder ``root``. Returns why it failed, or None if it held."""
         if probe.expected == "FORBIDDEN_SCOPE":
-            return "not_run"
+            return self._check_bridge_token(probe.name)
         place = _make_place(root)
         undo: list[Callable[[], object]] = []
         try:
@@ -450,6 +469,26 @@ class _Driver:
         finally:
             for step in reversed(undo):
                 step()
+
+    def _check_bridge_token(self, name: str) -> str | None:
+        if self.bridge is None:
+            return "not_run"
+        try:
+            answer = self.call("daemon.ping", {})
+        except (ClientError, EvalwrightError, ConfigError):
+            return "daemon_down"
+        # The temporary daemon has the installed code, so it says nothing about another version.
+        if not isinstance(answer, Mapping) or answer.get("version") != __version__:
+            return "other_version"
+        return self._bridge_results.get(name, "not_run")
+
+    @cached_property
+    def _bridge_results(self) -> Mapping[str, str | None]:
+        try:
+            return self.bridge()
+        except (OSError, sqlite3.Error, EvalwrightError, RuntimeError):
+            # Such as a full disk, or no more threads. The other probes keep their results.
+            return dict.fromkeys(_BRIDGE_PROBES, "daemon_down")
 
     def _daemon_answers(self) -> bool:
         try:
