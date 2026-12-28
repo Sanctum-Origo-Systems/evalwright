@@ -76,6 +76,11 @@ _BUILT_IN = {
 }
 
 
+def class_names() -> tuple[str, ...]:
+    """The names of the built-in classes."""
+    return tuple(_BUILT_IN)
+
+
 def class_spec(
     name: str, *, turn_cap: int | None = None, wall_clock_minutes: int | None = None
 ) -> ClassSpec:

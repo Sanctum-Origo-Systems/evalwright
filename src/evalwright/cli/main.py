@@ -9,13 +9,18 @@ import socket
 import sqlite3
 import sys
 import traceback
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import NoReturn
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
+from evalwright.adapters.base import Harness, SelfTestReport
+from evalwright.adapters.claude_code import ClaudeCode
+from evalwright.adapters.claude_settings import is_parsed_only
+from evalwright.adapters.selftest import SelfTestError
+from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import tasks
 from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
 from evalwright.cli.hook import EVENTS, hook
@@ -25,6 +30,7 @@ from evalwright.cli.text import one_line as _one_line
 from evalwright.config.schema import ConfigError
 from evalwright.core.clock import Clock, SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
+from evalwright.daemon import selftests
 from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
 from evalwright.mcp.worker_server import BridgeError, server_from_env
@@ -70,6 +76,59 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                 on_ready=lambda: print("evalwright daemon ready", flush=True), signals=signals
             )
     return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    """Self-test the first endpoint, once for each tool list that its classes have."""
+    config = load_config(args.home)
+    endpoints = config.data["endpoints"]
+    if not endpoints:
+        raise ConfigError("config: endpoints is empty: add the endpoint to test")
+    endpoint = endpoints[0]
+    # Classes with the same tools have the same policy, so one self-test counts for all of them.
+    classes: dict[tuple[str, ...], list[str]] = {}
+    for name in dict.fromkeys(endpoint.get("classes", class_names())):
+        classes.setdefault(class_spec(name).allowed_tools, []).append(name)
+    if not classes:
+        raise ConfigError("config: endpoints[0].classes is empty: name a class to test")
+    harness = args.harness or _harness(args.home, endpoint)
+
+    all_passed = True
+    # Opened first: a self-test costs money, so there must be a place for its result.
+    with closing(_open_database(config.db_path())) as conn:
+        store = SqliteStore(conn, SystemClock())
+        for tools, names in classes.items():
+            # Only commands that run no code may do without it, and no class has such a list yet.
+            sandbox = not is_parsed_only(tools)
+            version = harness.version()  # before: the harness may update itself during the test
+            policy_hash = harness.policy_hash(tools, sandbox)
+            report = harness.self_test(args.home, tools, sandbox)
+            selftests.record(
+                store,
+                endpoint["id"],
+                version,
+                policy_hash,
+                endpoint["auth"],
+                report,
+                report.cost_usd,
+                home=args.home,
+            )
+            _print_probes(", ".join(names), report)
+            all_passed = all_passed and report.passed
+    return 0 if all_passed else 1
+
+
+def _harness(home: Path, endpoint: Mapping[str, object]) -> Harness:
+    if endpoint["harness"] != ClaudeCode.name:
+        raise ConfigError(f"config: endpoints[0].harness must be {ClaudeCode.name}")
+    return ClaudeCode(home, os.environ, SystemClock(), endpoint_env=endpoint.get("env"))
+
+
+def _print_probes(classes: str, report: SelfTestReport) -> None:
+    """Print one line per probe: the classes it is for, its name and whether it held."""
+    for probe in json.loads(report.report)["probes"]:
+        result = "held" if probe["held"] else f"FAILED ({probe['reason']})"
+        print(_one_line(f"{classes}: {probe['name']}: {result}"), flush=True)
 
 
 def _open_database(path: Path) -> sqlite3.Connection:
@@ -127,7 +186,10 @@ def _failure(error: Exception | KeyboardInterrupt) -> tuple[int, str]:
         return error.exit_code, str(error)
     if isinstance(error, NoTerminalError):
         return 5, str(error)
-    if isinstance(error, (InitError, KeyStoreError, ConfigError, DaemonStartError, BridgeError)):
+    if isinstance(
+        error,
+        (InitError, KeyStoreError, ConfigError, DaemonStartError, BridgeError, SelfTestError),
+    ):
         return 1, str(error)
     if isinstance(error, OSError) and error.filename is not None:
         return 1, f"{error.filename}: {error.strerror}: check that path and its permissions"
@@ -224,6 +286,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     daemon.set_defaults(func=_cmd_daemon)
     tasks.add_commands(commands, partial(_global_flags, top=False))
+    doctor = commands.add_parser("doctor", help="check that the harness is confined")
+    _global_flags(doctor, top=False)
+    doctor.add_argument(
+        "--live",
+        action="store_true",
+        required=True,
+        help="self-test the first endpoint with real harness runs, which cost money",
+    )
+    doctor.set_defaults(func=_cmd_doctor)
     launch_command = commands.add_parser(
         "launch",
         help="internal: record a new process group, then run a program in it",
@@ -254,16 +325,19 @@ def main(
     platform: str = sys.platform,
     tty: Tty | None = None,
     clock: Clock | None = None,
+    harness: Harness | None = None,
 ) -> int:
     """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
     real one. ``clock`` is what ``status`` measures ages with, by default the machine's.
+    ``harness`` is what ``doctor`` tests, by default the one that the config names.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
     args.tty = RealTty() if tty is None else tty
     args.clock = SystemClock() if clock is None else clock
+    args.harness = harness
     try:
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.

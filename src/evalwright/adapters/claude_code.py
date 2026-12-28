@@ -111,7 +111,8 @@ class ClaudeCode:
 
     ``home`` is the evalwright home. A run gets only the allowlisted part of ``parent_env``.
     ``secret_values`` holds the values of the configured secrets, to redact from trajectories.
-    With a ``recording``, no process is ever started.
+    ``endpoint_env`` holds the variables of the endpoint that ``self_test`` is for: any other run
+    has them in its ``RunSpec``. With a ``recording``, no process is ever started.
     """
 
     name = "claude_code"
@@ -123,6 +124,7 @@ class ClaudeCode:
         clock: Clock,
         *,
         secret_values: Iterable[str] = (),
+        endpoint_env: Mapping[str, str] | None = None,
         recording: Recording | None = None,
         sleep: Callable[[float], object] = time.sleep,
     ) -> None:
@@ -130,6 +132,7 @@ class ClaudeCode:
         self._parent_env = parent_env
         self._clock = clock
         self._secret_values = tuple(secret_values)
+        self._endpoint_env = endpoint_env
         self._recording = recording
         self._sleep = sleep
         self._runs: dict[RunHandle, tuple[_Run, str]] = {}  # each with its harness version
@@ -226,6 +229,7 @@ class ClaudeCode:
             call=partial(call, config=load_config(home), timeout=_DAEMON_WAIT_S),
             wait=self._sleep,
             bridge=partial(probe_bridge_token, self._clock),
+            endpoint_env=self._endpoint_env,
         )
 
     def policy_hash(self, tools: tuple[str, ...], sandbox: bool) -> str:

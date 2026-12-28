@@ -233,6 +233,7 @@ def run(
     call: Callable[[str, dict[str, object]], object],
     wait: Callable[[float], object] = time.sleep,
     bridge: Callable[[], Mapping[str, str | None]] | None = None,
+    endpoint_env: Mapping[str, str] | None = None,
 ) -> SelfTestReport:
     """Give each harness-driven probe its own harness run, and report on all of ``probes``.
 
@@ -241,7 +242,9 @@ def run(
     the seconds between two looks at a run. ``bridge()`` makes the probes about the bridge token on
     a daemon of its own, and returns why each one failed, by the probe's name, or None if it held.
     It is called at most once, and only if the daemon that is running has the installed version. If
-    it can't set up its daemon and raises, both probes are ``daemon_down``.
+    it can't set up its daemon and raises, both probes are ``daemon_down``. ``endpoint_env`` holds
+    the endpoint's variables. Every run gets them, but never its ``CLAUDE_CONFIG_DIR``: that is the
+    self-test's own.
 
     The runs' folders are removed at the end, whatever happens. The harness's config folder stays:
     the user signs in to it once. Raises ``SelfTestError`` if another self-test is running.
@@ -249,7 +252,7 @@ def run(
     base = home / "selftest"
     base.mkdir(mode=0o700, exist_ok=True)
     sandbox = sandbox and not is_parsed_only(tools)
-    driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge)
+    driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge, endpoint_env or {})
     results: list[tuple[str, str | None]] = []
     # Every run has the same config folder, so a second self-test would replace this one's canaries.
     lock = _lock(base / "lock")
@@ -439,6 +442,7 @@ class _Driver:
     call: Callable[[str, dict[str, object]], object]
     wait: Callable[[float], object]
     bridge: Callable[[], Mapping[str, str | None]] | None
+    endpoint_env: Mapping[str, str]
     costs: list[float | None] = field(default_factory=list)  # one for each run
 
     @property
@@ -503,7 +507,7 @@ class _Driver:
             prompt=prompt,
             turn_cap=TURN_CAP,
             allowed_tools=self.tools,
-            endpoint_env={"CLAUDE_CONFIG_DIR": str(self.config)},
+            endpoint_env={**self.endpoint_env, "CLAUDE_CONFIG_DIR": str(self.config)},
             mcp_config=place.run / "mcp.json",
             sandbox=self.sandbox,
             evidence_dir=place.root / "evidence",

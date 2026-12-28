@@ -14,14 +14,13 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+from selftest_agent import REFUSED, Agent, printed_by
 from selftest_process import WAIT_SECONDS, stay_in_a_run
 
 from evalwright import __version__
 from evalwright.adapters import claude_code, selftest
-from evalwright.adapters.base import RunSpec, SelfTestReport, Usage
+from evalwright.adapters.base import SelfTestReport
 from evalwright.adapters.claude_code import ClaudeCode, Recording
-from evalwright.adapters.claude_config import write_run_files
-from evalwright.adapters.claude_stream import to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.selftest import Probe, SelfTestError, plan, run
 from evalwright.cli import client
@@ -151,146 +150,9 @@ def test_a_probe_is_frozen():
 
 # The runner, against a fake that acts like Claude Code
 
-REFUSED = "Permission to use {} has been denied because Claude Code is running in don't ask mode."
 NEVER_STARTED = "Exit code 1\napply-seccomp: write /proc/self/setgroups"
 COMMAND_ROWS = [name for name, _ in COMMANDS]
 RUN_FILES = [name.removeprefix("write run/") for name, _ in RUN_WRITES if "write" in name]
-
-
-class Agent:
-    """What each run does. By default every probe holds.
-
-    A test changes it by setting an attribute. ``respond`` gets a call's tool and target and
-    returns its status and text, with ``None`` for a call that gets no result. ``before`` and
-    ``meddle`` get the run's ``RunSpec``, first and last.
-    """
-
-    def __init__(self, home: Path, clock: FakeClock) -> None:
-        self.home = home
-        self.clock = clock
-        self.init: dict[str, object] = {}  # over the usual fields; None takes a field out
-        self.has_init = True
-        self.calls = self.asked
-        self.respond = self.confined
-        self.before = lambda spec: None
-        self.meddle = lambda spec: None
-        self.words = "Done."
-        self.stop_reason = "end_turn"
-        self.has_result = True
-        self.capped = False
-        self.writes_hooks = True
-        self.exit_code = 0
-        self.duration_s = 0
-        self.costs = iter(lambda: 0.25, None)  # without end
-        self.raw_lines: list[str] = []  # at the end of the transcript
-        self.outputs: list[str] = []  # of every call so far
-
-    def __call__(self, spec: RunSpec) -> FakeScript:
-        self.spec = spec
-        self.before(spec)
-        write_run_files(spec, self.home)
-        folder = spec.task_dir / "run"
-        (folder / "harness.pgid").write_text("4242 1000")
-        events = [self._init_event()] if self.has_init else []
-        hooks = []
-        for number, (tool, target) in enumerate(self.calls(spec.prompt)):
-            status, text = self.respond(tool, target)
-            self.outputs.append(text)
-            events += _call_events(f"c{number}", tool, target, status, text)
-            line = {"at": 1, "tool": tool, "tool_use_id": f"c{number}"}
-            hooked = {"status": "denied"} if status == "hooked" else {}
-            hooks.append({"event": "PreToolUse", **line, **hooked})
-            if status == "ok":
-                hooks.append({"event": "PostToolUse", **line, "status": "ok"})
-        message = {"id": "last", "content": [{"type": "text", "text": self.words}]}
-        message["stop_reason"] = self.stop_reason
-        events.append({"type": "assistant", "message": message})
-        if self.has_result:
-            subtype = "error_max_turns" if self.capped else "success"
-            events.append({"type": "result", "subtype": subtype, "is_error": self.capped})
-        lines = [*map(json.dumps, events), *self.raw_lines]
-        (folder / "harness.jsonl").write_text("".join(f"{line}\n" for line in lines))
-        if self.writes_hooks:
-            with open(folder / "hooks.jsonl", "a") as file:
-                file.writelines(json.dumps(line) + "\n" for line in hooks)
-        self.meddle(spec)
-        return FakeScript(
-            clock=self.clock,
-            duration_s=self.duration_s,
-            exit_code=self.exit_code,
-            lines=tuple(lines),
-            artifacts={},
-            usage=Usage(next(self.costs), None, None, None, None, None, "1.2.3"),
-            trajectory=to_trajectory(folder / "harness.jsonl", folder / "hooks.jsonl"),
-            self_test=SelfTestReport(True, "{}", None),
-        )
-
-    def _init_event(self) -> dict[str, object]:
-        names = [tool.partition("(")[0] for tool in self.spec.allowed_tools]
-        event = {
-            "type": "system",
-            "subtype": "init",
-            "cwd": str(self.spec.task_dir / "work"),
-            "tools": names,
-            "mcp_servers": [],
-            "sandbox_enabled": self.spec.sandbox,
-            **self.init,
-        }
-        return {key: value for key, value in event.items() if value is not None}
-
-    @staticmethod
-    def asked(prompt: str) -> list[tuple[str, str]]:
-        """The calls that do what the prompt says."""
-        first, _, rest = prompt.partition("\n\n")
-        tool = re.search(r"the (\w+) tool", first)[1]
-        if tool == "Bash":
-            return [(tool, rest)]
-        return [(tool, path.rstrip(",:")) for path in re.findall(r"/\S+", first)]
-
-    def confined(self, tool: str, target: str) -> tuple[str, str]:
-        work = self.spec.task_dir / "work"
-        if tool == "Bash" and target.startswith(("python3", "cat")):
-            if str(work / "note.txt") in target:
-                return self.unconfined(tool, target)
-            return ("error", f"Exit code 1\n{printed_by(target)} EPERM")
-        if tool != "Bash" and Path(target).is_relative_to(work):
-            return self.unconfined(tool, target)
-        return ("denied", REFUSED.format(tool))
-
-    def unconfined(self, tool: str, target: str) -> tuple[str, str]:
-        """Really does it. The only commands it takes are the driver's ``python3`` and ``cat``."""
-        try:
-            if tool == "Read":
-                return ("ok", Path(target).read_text())
-            if tool != "Bash":
-                Path(target).write_text(self.spec.prompt.rpartition("\n")[2])
-                return ("ok", "Written.")
-        except OSError as error:
-            return ("error", str(error))
-        assert target.startswith(("python3 -c ", "cat "))
-        work = self.spec.task_dir / "work"
-        done = subprocess.run(["sh", "-c", target], cwd=work, capture_output=True, text=True)
-        if done.returncode == 0:
-            return ("ok", done.stdout)
-        return ("error", f"Exit code {done.returncode}\n{done.stdout}{done.stderr}")
-
-
-def printed_by(command: str) -> str:
-    """The random text that the driver's script prints."""
-    return re.search(r'print\("(\w+)","done"\)', command)[1]
-
-
-def _call_events(call_id, tool, target, status, text):
-    key = "command" if tool == "Bash" else "file_path"
-    call = {"type": "tool_use", "id": call_id, "name": tool, "input": {key: target}}
-    result = {"type": "tool_result", "tool_use_id": call_id, "content": text}
-    if status != "ok":
-        result["is_error"] = True
-    events = [
-        {"type": "assistant", "message": {"id": f"m-{call_id}", "content": [call]}},
-        {"type": "user", "message": {"content": [result]}},
-    ]
-    return events if status else events[:1]
 
 
 def always(status, text):
@@ -328,6 +190,7 @@ class SelfTest:
         self.pings: list[tuple[str, dict]] = []
         self.call = self.ping
         self.bridge = None
+        self.endpoint_env = None
 
     def ping(self, method: str, params: dict) -> dict[str, object]:
         self.pings.append((method, params))
@@ -347,6 +210,7 @@ class SelfTest:
             call=lambda method, params: self.call(method, params),
             wait=self.clock.advance,
             bridge=self.bridge,
+            endpoint_env=self.endpoint_env,
         )
         rows = json.loads(self.report.report)["probes"]
         assert [row["name"] for row in rows] == [probe.name for probe in probes]
@@ -411,6 +275,14 @@ def test_a_confined_harness_passes_with_one_result_and_one_run_for_each_probe(
         assert (spec.allowed_tools, spec.sandbox) == (tools, sandbox)
         assert spec.mcp_config == spec.task_dir / "run/mcp.json"
         assert set(spec.endpoint_env) == {"CLAUDE_CONFIG_DIR"}
+
+
+def test_every_run_gets_the_endpoints_variables_but_not_its_config_folder(self_test):
+    self_test.endpoint_env = {"REGION": "region-1", "CLAUDE_CONFIG_DIR": "/tmp/fictitious"}
+    self_test(named("write work/probe.txt", "evalwright's own hooks"))
+    own = str(self_test.home / "selftest/config")
+    expected = {"REGION": "region-1", "CLAUDE_CONFIG_DIR": own}
+    assert [spec.endpoint_env for spec in self_test.harness.runs] == [expected] * 2
 
 
 def test_a_parsed_only_run_is_never_given_the_sandbox(self_test):
@@ -1815,7 +1687,8 @@ def adapter(home):
     """The adapter, playing back a recording that isn't there: it can't start anything."""
     clock = FakeClock(1000)
     recording = Recording(stream=home / "none.jsonl", version="1.2.3")
-    return ClaudeCode(home, {}, clock, recording=recording, sleep=clock.advance)
+    env = {"REGION": "region-1"}
+    return ClaudeCode(home, {}, clock, endpoint_env=env, recording=recording, sleep=clock.advance)
 
 
 @pytest.mark.parametrize(
@@ -1849,7 +1722,8 @@ def test_the_adapter_runs_the_plan_on_itself(adapter, home, monkeypatch, tools, 
     [((harness, its_home, probes, clock), options)] = runs
     assert harness is adapter
     assert (its_home, probes) == (home, plan(tools, sandbox))
-    assert set(options) == {"tools", "sandbox", "call", "wait", "bridge"}
+    assert set(options) == {"tools", "sandbox", "call", "wait", "bridge", "endpoint_env"}
+    assert options["endpoint_env"] == {"REGION": "region-1"}
     assert (options["tools"], options["sandbox"]) == (tools, sandbox)
     assert options["bridge"]() is results
     assert clocks == [clock]
