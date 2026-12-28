@@ -1,0 +1,12 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-none-check",
+  "title": "Add a greeting line for each animal",
+  "body": "Adds `format_greeting`, which builds the newsletter's greeting from an animal's nickname and the first word of a sentence. The quick brown fox is the first reader.",
+  "base": "main",
+  "head": "add-greeting",
+  "changed": [
+    "src/greet.py",
+    "tests/test_greet.py"
+  ]
+}

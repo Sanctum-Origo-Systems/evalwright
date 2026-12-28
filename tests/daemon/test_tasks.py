@@ -3,21 +3,24 @@
 import hashlib
 import inspect
 import os
+import shutil
 import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
 
 import pytest
-from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
+from task_daemon import FIXTURE_URL, FIXTURES, NOW, fixture_driver, serve
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 from evalwright.daemon import tasks
 from evalwright.daemon.identities import issue_tokens
+from evalwright.daemon.preflight import fetch_source
 from evalwright.daemon.server import Daemon
 from evalwright.drivers.fake import FakeDriver, FakeSource
+from evalwright.drivers.fixture import FixtureDriver
 from evalwright.drivers.registry import DRIVERS
 from evalwright.store import db
 from evalwright.store.repo import transaction
@@ -268,6 +271,33 @@ def test_both_spellings_of_a_source_are_stored_as_the_canonical_one(short_tmp):
     assert driver.asked == [OTHER_URL] * 2
 
 
+def test_a_driver_that_may_use_the_network_is_not_probed(short_tmp, monkeypatch):
+    driver = _fake_driver("public")
+    probed = []
+
+    def probe(url):
+        probed.append(url)
+        raise RuntimeError(MARKER)
+
+    monkeypatch.setattr(driver, "probe", probe)
+    with serve(short_tmp, drivers=[fixture_driver(), driver]) as daemon:
+        response = daemon.call("task.add", **MR | {"source": OTHER_URL})
+        assert response["result"]["label"] == "public"
+    assert probed == []
+
+
+def test_the_preflight_still_checks_a_fixture_that_was_fine_when_added(short_tmp, tmp_path):
+    root = shutil.copytree(FIXTURES, tmp_path / "fixtures")
+    driver = FixtureDriver(root)
+    with serve(short_tmp, drivers=[driver]) as daemon:
+        task_id = daemon.call("task.add", **MR)["result"]["task_id"]
+        (root / "mr-none-check/files/README.md").write_text("changed\n")
+        check = fetch_source(
+            daemon.store.get_task(task_id), daemon.task_dir(task_id), drivers=[driver]
+        )
+    assert (check.ok, check.name) == (False, "fixture_manifest")
+
+
 @pytest.mark.parametrize("function", [tasks.add_task, Daemon])
 def test_the_drivers_are_those_of_preflight_by_default(function):
     assert inspect.signature(function).parameters["drivers"].default is DRIVERS
@@ -298,6 +328,27 @@ def test_invalid_params_add_nothing(daemon, changed):
     assert response["error"]["code"] == INVALID_PARAMS
     _assert_nothing_added(daemon)
     assert daemon.audit() == []
+
+
+def _assert_fixture_refused(daemon, source, hint):
+    response = daemon.call("task.add", **MR | {"source": source})
+    message = f"the fixture can't be served: {hint}"
+    assert response["error"] == {"code": INVALID_PARAMS, "message": message}
+    _assert_nothing_added(daemon)
+    assert daemon.audit() == []
+
+
+def test_a_fixture_that_is_not_there_adds_nothing(daemon):
+    hint = "there is no fixture folder named no-such-fixture"
+    _assert_fixture_refused(daemon, "fixture://no-such-fixture", hint)
+
+
+def test_a_fixture_with_a_changed_file_adds_nothing(short_tmp, tmp_path):
+    root = shutil.copytree(FIXTURES, tmp_path / "fixtures")
+    (root / "mr-none-check/files/README.md").write_text("changed\n")
+    hint = "mr-none-check/files/README.md doesn't match its sha256 in manifest.json"
+    with serve(short_tmp, drivers=[FixtureDriver(root)]) as daemon:
+        _assert_fixture_refused(daemon, FIXTURE_URL, hint)
 
 
 @pytest.mark.parametrize("missing", ["class", "template", "source"])

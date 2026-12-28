@@ -27,10 +27,15 @@ class _File(NamedTuple):
 
 
 class FixtureDriver:
-    """Serves the fixture folders directly under ``root``."""
+    """Serves the fixture folders directly under ``root``.
 
-    def __init__(self, root: Path) -> None:
+    With ``installed``, bytecode that the manifest doesn't list is ignored and never copied: an
+    installer such as pip compiles every ``.py`` file of a package, the fixture's too.
+    """
+
+    def __init__(self, root: Path, *, installed: bool = False) -> None:
         self._root = root
+        self._installed = installed
 
     def handles(self, url: str) -> bool:
         """Whether ``url`` names a fixture. ``probe`` tells whether that fixture exists."""
@@ -100,6 +105,12 @@ class FixtureDriver:
             if path.startswith(prefix)
         }
         found = _walk(folder)
+        if self._installed:
+            found = {
+                name: path
+                for name, path in found.items()
+                if name in listed or not _is_bytecode(path)
+            }
         for name in sorted(listed.keys() | found.keys() | {"pr.json", "diff.patch"}):
             if name not in found:
                 _refuse(f"{prefix}{name} is missing")
@@ -130,6 +141,10 @@ class FixtureDriver:
         ):
             _refuse("manifest.json isn't in the manifest.v1 shape")
         return manifest["files"]
+
+
+def _is_bytecode(path: Path) -> bool:
+    return path.suffix == ".pyc" and path.parent.name == "__pycache__"
 
 
 def _walk(folder: Path, parent: str = "") -> dict[str, Path]:

@@ -212,6 +212,15 @@ def test_an_unsupported_url_is_a_usage_error_with_the_daemons_message(short_tmp,
     assert json.loads(run("status", "--json", "--home", short_tmp)[1]) == {"tasks": []}
 
 
+def test_a_fixture_that_is_not_there_is_a_usage_error(short_tmp, daemon, run):
+    code, out, err = run("add", "mr", "fixture://no-such-fixture", "--home", short_tmp)
+    assert code == 2
+    _assert_one_line(out, err)
+    assert "there is no fixture folder named no-such-fixture" in err
+    assert len(err.rstrip("\n")) <= MAX_COLUMNS
+    assert json.loads(run("status", "--json", "--home", short_tmp)[1]) == {"tasks": []}
+
+
 def test_the_daemon_alone_decides_which_url_is_supported(short_tmp, run):
     added = saying(_response(result={"task_id": 41, "label": "private"}))
     with fake_daemon(short_tmp / "evalwright.sock", added) as daemon:
@@ -485,6 +494,56 @@ def test_show_prints_the_gate_status(short_tmp, daemon, run):
     code, out, err = run(*SHOW, "--home", short_tmp)
     assert (code, err) == (0, "")
     assert "  gate_status: open" in out.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("gate", "decide"),
+    [("open", "then decide"), ("tampered", "the decision has to be made again")],
+)
+def test_show_ends_with_how_to_decide_on_a_waiting_task(short_tmp, daemon, run, gate, decide):
+    _insert_ended_task(daemon, 40, state="waiting_gate", gate=gate)
+    code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[-2:] == [
+        f"read the files in {short_tmp}/tasks/40/artifacts/",
+        f"{decide}: evalwright approve 40 or evalwright reject 40",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "gate"),
+    [
+        ("queued", None),
+        ("running", None),
+        ("done", "decided"),
+        ("done", "tampered"),  # it was purged, so it takes no new decision
+        ("failed", None),
+        ("cancelled", "closed"),
+    ],
+)
+def test_show_of_any_other_task_does_not_say_how_to_decide(short_tmp, run, state, gate):
+    result = _shown_task(state=state, gate_status=gate)
+    with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
+        code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert f"  state: {state}" in out.splitlines()
+    for text in ("artifacts/", "evalwright approve", "evalwright reject"):
+        assert text not in out
+
+
+def test_the_folder_that_show_names_is_escaped_and_fits(short_tmp, run):
+    name = "h\n" + "h" * 150
+    home = short_tmp / name
+    home.mkdir()
+    socket_path = short_tmp / "evalwright.sock"
+    (home / "config.yaml").write_text(f"socket: {socket_path}\n")
+    result = _shown_task(task_id=40, state="waiting_gate", gate_status="open")
+    with fake_daemon(socket_path, saying(_response(result=result))):
+        code, out, err = run(*SHOW, "--home", home)
+    assert (code, err) == (0, "")
+    assert max(map(len, out.splitlines())) <= MAX_COLUMNS
+    escaped = name.replace("\n", r"\n")
+    assert f"{short_tmp}/{escaped}/tasks/40/artifacts/" in "".join(out.split())
 
 
 def test_show_prints_why_a_task_failed(short_tmp, daemon, run):

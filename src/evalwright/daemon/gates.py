@@ -10,13 +10,15 @@ import errno
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import GateStatus, TaskState
+from evalwright.daemon.log import log
 from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.security import signing
 from evalwright.store.repo import SqliteStore, append_audit, apply_transition, transaction
@@ -44,11 +46,18 @@ def gate_artifacts(conn: sqlite3.Connection, attempt_id: int) -> dict[str, str]:
     """The path and sha256 of each class output in the attempt's evidence.
 
     These are the files its gate is about. The runner's own files are left out.
+
+    Raises ``UnicodeDecodeError`` if a path or a sha256 in the evidence, also of a runner's file,
+    isn't UTF-8.
     """
+    # As bytes, because sqlite3's own error for such a text can't be told from its other ones.
     evidence = conn.execute(
-        "SELECT path, sha256 FROM evidence_files WHERE attempt_id = ? ORDER BY path", (attempt_id,)
+        "SELECT CAST(path AS BLOB), CAST(sha256 AS BLOB) FROM evidence_files "
+        "WHERE attempt_id = ? ORDER BY path",
+        (attempt_id,),
     )
-    return {path: sha256 for path, sha256 in evidence if path not in RUNNER_FILES}
+    decoded = [(path.decode("utf-8"), sha256.decode("utf-8")) for path, sha256 in evidence]
+    return {path: sha256 for path, sha256 in decoded if path not in RUNNER_FILES}
 
 
 def files_match(task_dir: Path, artifacts: Mapping[str, str], *, purged: bool) -> bool:
@@ -98,7 +107,7 @@ def decide(
     5. ``NOT_FOUND`` for an unknown gate or task. ``INVALID_STATE`` if the gate isn't the task's
        or can't be decided, or if the task is purged or not in ``waiting_gate``. Also if
        ``artifacts`` doesn't name exactly the gate's artifacts, or doesn't match their files or,
-       for ``accepted``, the evidence.
+       for ``accepted``, the evidence. Also if the evidence or the task's state isn't UTF-8.
 
     An ``OSError`` from ``files_match`` isn't a refusal: it is raised and nothing is written.
     """
@@ -142,50 +151,32 @@ def verify_stored(
     ``tampered`` is False and nothing is written, whatever is stored: only a new decision moves it
     on.
 
+    The write lock is taken only if the first check fails: a decision that holds never makes
+    another writer wait.
+
     Raises, writing nothing, ``NOT_FOUND`` for an unknown gate, ``INVALID_STATE`` for an ``open``
     or ``closed`` one, which has no decision that counts, and ``OSError`` as ``files_match`` does.
     """
     now = clock.now()
-    # One transaction, so a purge can't set purged_at and delete files between the checks and the
-    # writes.
+    with _snapshot(store.conn):
+        stored = _check_stored(store.conn, public_key, gate_id, home)
+    if stored.holds or stored.is_tampered:
+        return stored.holds
+    # Checked again in the transaction that writes. Since the first time, a purge may have set
+    # purged_at and deleted files, or another call may have written this already.
     with transaction(store.conn):
-        gate = store.conn.execute(
-            "SELECT task_id, status, approval_id FROM gates WHERE id = ?", (gate_id,)
-        ).fetchone()
-        if gate is None:
-            raise EvalwrightError(ErrorCode.NOT_FOUND, f"there is no gate {gate_id}")
-        task_id, status, approval_id = gate
-        if status in _UNDECIDED:
-            message = f"gate {gate_id} is {status}, so it has no decision to verify"
-            raise EvalwrightError(ErrorCode.INVALID_STATE, message)
-        if status == "tampered":
-            return False
-        # Only these columns: another one may have been changed to a text that isn't UTF-8, which
-        # sqlite3 can't return.
-        task = store.conn.execute(
-            "SELECT state, purged_at FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        state, purged_at = task or (None, None)
-        purged = purged_at is not None
-        signed = _stored_fields(store.conn, public_key, approval_id)
-        if (
-            task is not None
-            and signed is not None
-            and _is_id(signed["gate_id"])  # True and 1.0 equal 1 too
-            and _is_id(signed["task_id"])
-            and (signed["gate_id"], signed["task_id"]) == (gate_id, task_id)
-            and files_match(home / "tasks" / str(task_id), signed["artifacts"], purged=purged)
-        ):
-            return True
+        stored = _check_stored(store.conn, public_key, gate_id, home)
+        if stored.holds or stored.is_tampered:
+            return stored.holds
         store.conn.execute("UPDATE gates SET status = 'tampered' WHERE id = ?", (gate_id,))
         event = {
             "at": now,
-            "task_id": task_id,
+            "task_id": stored.task_id,
             "actor": "core",
             "action": "gate_tampered",
-            "meta": {"gate_id": gate_id, "approval_id": approval_id},
+            "meta": {"gate_id": gate_id, "approval_id": stored.approval_id},
         }
-        if state == TaskState.DONE and not purged:
+        if stored.is_reopenable:
             apply_transition(
                 store.conn, expected=TaskState.DONE, new=TaskState.WAITING_GATE, **event
             )
@@ -233,6 +224,10 @@ def list_gates(
     ``_done_without_decision`` finds is one ``tampered`` entry without artifacts, whatever its gate
     rows say. ``artifacts`` has the hashes in the evidence, never content.
 
+    A gate whose evidence or whose task's state isn't UTF-8 is listed without artifacts, with the
+    status in its row, also if that is ``decided``. The log gets a line for it, and ``decide``
+    refuses it.
+
     Raises ``InvalidParamsError`` for params it can't use, and ``OSError`` as ``verify_stored``
     does.
     """
@@ -240,29 +235,38 @@ def list_gates(
         raise InvalidParamsError("a param is not auth")
     verify_decided(store, clock, public_key, home=home)
     conn = store.conn
-    conn.execute("BEGIN")  # so that every query sees the same moment, without the write lock
-    try:
+    damaged = []
+    with _snapshot(conn):
         undecided = _done_without_decision(conn)
         entries = [
             {"gate_id": gate_id, "task_id": task_id, "status": GateStatus.TAMPERED, "artifacts": {}}
             for task_id, gate_id in undecided.items()
         ]
-        waiting = conn.execute(
-            "SELECT id, task_id, status, attempt_id FROM gates WHERE status IN (?, ?) ORDER BY id",
-            _DECIDABLE,
+        rows = conn.execute(
+            "SELECT id, task_id, status, attempt_id FROM gates WHERE status IN (?, ?, ?) "
+            "ORDER BY id",
+            (*_DECIDABLE, GateStatus.DECIDED),
         )
-        entries += [
-            {
-                "gate_id": gate_id,
-                "task_id": task_id,
-                "status": status,
-                "artifacts": gate_artifacts(conn, attempt_id),
-            }
-            for gate_id, task_id, status, attempt_id in waiting
-            if task_id not in undecided
-        ]
-    finally:
-        conn.execute("ROLLBACK")
+        for gate_id, task_id, status, attempt_id in rows:
+            if task_id in undecided:
+                continue
+            is_readable = _has_readable_state(conn, task_id)
+            if is_readable and status == GateStatus.DECIDED:
+                continue
+            artifacts = {}
+            if is_readable:
+                try:
+                    artifacts = gate_artifacts(conn, attempt_id)
+                except UnicodeDecodeError:
+                    is_readable = False
+            if not is_readable:
+                damaged.append(gate_id)
+            entries.append(
+                {"gate_id": gate_id, "task_id": task_id, "status": status, "artifacts": artifacts}
+            )
+    for gate_id in damaged:
+        # Nothing from the row, which may hold any text.
+        log(f"gate.list: gate {gate_id} has a damaged row: listed without artifacts")
     return {"gates": sorted(entries, key=lambda entry: entry["task_id"])}
 
 
@@ -271,8 +275,8 @@ def verify_decided(
 ) -> None:
     """Call ``verify_stored`` for every ``decided`` gate, or only for those of one task.
 
-    Each is a transaction of its own. A task that doesn't exist has none. Raises ``OSError`` as
-    ``verify_stored`` does.
+    Each is verified on its own, not all at one moment. A task that doesn't exist has none. Raises
+    ``OSError`` as ``verify_stored`` does.
     """
     if task_id is not None and not _is_id(task_id):
         return  # Python can't pass SQLite a larger one
@@ -314,6 +318,74 @@ def _done_without_decision(conn: sqlite3.Connection) -> dict[int, int | None]:
             (TaskState.DONE, GateStatus.DECIDED, GateStatus.TAMPERED),
         )
     )
+
+
+@contextmanager
+def _snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """Let every query in the block see the same moment, without the write lock."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.execute("ROLLBACK")
+
+
+def _has_readable_state(conn: sqlite3.Connection, task_id: int) -> bool:
+    """Whether the task's state is UTF-8. A task that doesn't exist has nothing unreadable."""
+    row = conn.execute("SELECT CAST(state AS BLOB) FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    try:
+        if row is not None:
+            row[0].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class _Stored:
+    """What ``_check_stored`` found."""
+
+    task_id: int  # the one the gate names, which may not exist
+    approval_id: int | None
+    is_tampered: bool = False  # the gate already was, so nothing else was checked
+    holds: bool = False
+    is_reopenable: bool = False  # the task is done and not purged
+
+
+def _check_stored(conn: sqlite3.Connection, public_key: str, gate_id: int, home: Path) -> _Stored:
+    """The checks of ``verify_stored``, which says what they are and what this raises.
+
+    Writes nothing. The caller must have a transaction open, so that every query sees the same
+    moment.
+    """
+    gate = conn.execute(
+        "SELECT task_id, status, approval_id FROM gates WHERE id = ?", (gate_id,)
+    ).fetchone()
+    if gate is None:
+        raise EvalwrightError(ErrorCode.NOT_FOUND, f"there is no gate {gate_id}")
+    task_id, status, approval_id = gate
+    if status in _UNDECIDED:
+        message = f"gate {gate_id} is {status}, so it has no decision to verify"
+        raise EvalwrightError(ErrorCode.INVALID_STATE, message)
+    if status == GateStatus.TAMPERED:
+        return _Stored(task_id, approval_id, is_tampered=True)
+    # Only these columns, and the state is only compared: any text may have been changed to one
+    # that isn't UTF-8, which sqlite3 can't return.
+    task = conn.execute(
+        "SELECT state = ?, purged_at FROM tasks WHERE id = ?", (TaskState.DONE, task_id)
+    ).fetchone()
+    is_done, purged_at = task or (False, None)
+    purged = purged_at is not None
+    signed = _stored_fields(conn, public_key, approval_id)
+    holds = (
+        task is not None
+        and signed is not None
+        and _is_id(signed["gate_id"])  # True and 1.0 equal 1 too
+        and _is_id(signed["task_id"])
+        and (signed["gate_id"], signed["task_id"]) == (gate_id, task_id)
+        and files_match(home / "tasks" / str(task_id), signed["artifacts"], purged=purged)
+    )
+    return _Stored(task_id, approval_id, holds=holds, is_reopenable=bool(is_done) and not purged)
 
 
 def _stored_fields(
@@ -416,6 +488,8 @@ def _check_gate(store: SqliteStore, gate_id: object, task_id: object) -> int:
     ).fetchone()
     if gate is None:
         raise EvalwrightError(ErrorCode.NOT_FOUND, f"there is no gate {gate_id}")
+    if not _has_readable_state(store.conn, task_id):  # get_task() can't return such a task
+        raise EvalwrightError(ErrorCode.INVALID_STATE, f"the state of task {task_id} is damaged")
     task = store.get_task(task_id)
     gate_task_id, attempt_id, status = gate
     if gate_task_id != task_id:
@@ -435,7 +509,12 @@ def _check_artifacts(
 
     No message holds a path or a hash from the payload.
     """
-    signed, evidence = fields["artifacts"], gate_artifacts(conn, attempt_id)
+    signed = fields["artifacts"]
+    try:
+        evidence = gate_artifacts(conn, attempt_id)
+    except UnicodeDecodeError:
+        message = "the gate's evidence is damaged"
+        raise EvalwrightError(ErrorCode.INVALID_STATE, message) from None
     if signed.keys() != evidence.keys():
         message = "the payload does not name exactly the gate's artifacts"
         raise EvalwrightError(ErrorCode.INVALID_STATE, message)
