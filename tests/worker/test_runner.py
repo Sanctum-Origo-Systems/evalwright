@@ -12,14 +12,24 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
 
-from evalwright.adapters.base import RunSpec, RunStatus, SelfTestReport, Trajectory, Usage
+from evalwright.adapters.base import (
+    RunResult,
+    RunSpec,
+    RunStatus,
+    SelfTestReport,
+    Trajectory,
+    Usage,
+)
+from evalwright.adapters.claude_stream import read_usage, to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.adapters.sandbox_gate import SandboxGate
 from evalwright.cli.client import ClientError, DaemonNotRunningError
 from evalwright.cli.launch import process_start_time
 from evalwright.cli.main import build_parser
@@ -956,9 +966,27 @@ def cancelled(attempt: Attempt) -> None:
     attempt.client.replies["worker.heartbeat"] = [CANCELLED]
 
 
+def cancelled_later(attempt: Attempt) -> None:
+    attempt.change(heartbeat_s=3)  # so that one would be due between the finishes
+    stops_with_its_group(attempt)
+    attempt.client.replies["worker.heartbeat"] = [OK, OK, CANCELLED]
+
+
+def sandbox_off(attempt: Attempt) -> None:
+    attempt.change(heartbeat_s=3)
+    stops_with_its_group(attempt)
+    needs_sandbox(attempt, SANDBOX_IS_OFF)
+
+
 @pytest.mark.parametrize(
     ("make", "outcome", "first"),
-    [(normal, "ok", DURATION_S), (not_ready, "error", 0), (cancelled, "cancelled", 0)],
+    [
+        (normal, "ok", DURATION_S),
+        (not_ready, "error", 0),
+        (cancelled, "cancelled", 0),
+        (cancelled_later, "cancelled", 3),
+        (sandbox_off, "error", 0),
+    ],
 )
 def test_only_the_call_is_repeated_when_a_finish_gets_no_reply(
     attempt, monkeypatch, make, outcome, first
@@ -1235,7 +1263,7 @@ def test_an_empty_summary_does_not_change_a_timeout(attempt):
     assert (finish["trajectory"]["complete"], finish["trajectory"]["caps_hit"]) == (0, "wall_clock")
 
 
-def test_the_runner_imports_nothing_of_one_adapter():
+def test_the_runner_imports_nothing_of_one_adapter_but_the_sandbox_gate():
     tree = ast.parse(Path(runner.__file__).read_text(encoding="utf-8"))
     names = set()
     for node in ast.walk(tree):
@@ -1245,6 +1273,8 @@ def test_the_runner_imports_nothing_of_one_adapter():
             names |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
     assert "evalwright.adapters.base" in names
     assert not [name for name in names if name.startswith("evalwright.adapters.claude")]
+    of_the_gate = {name for name in names if name.startswith("evalwright.adapters.sandbox_gate.")}
+    assert {name.rpartition(".")[2] for name in of_the_gate} == {"SandboxGate", "SandboxState"}
 
 
 def link_an_output(task_dir: Path, target: Path) -> None:
@@ -1468,3 +1498,519 @@ def test_the_graders_of_a_timed_out_fixture_attempt_see_the_cap(attempt):
     assert finish["grades"] == GRADES
     assert seen == [finish["trajectory"]]
     assert seen[0]["caps_hit"] == "wall_clock"
+
+
+def stops_with_its_group(attempt: Attempt) -> None:
+    """Have the harness lead a process group from its start until it's cancelled."""
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.harness.on_cancel = attempt.groups.clear
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+@pytest.mark.parametrize(("accepted", "at"), [(1, 0), (2, 13), (4, 39)])
+def test_a_cancel_reported_while_the_harness_runs_stops_it(attempt, accepted, at, fixture):
+    """With one accepted heartbeat, it's the one right after the harness is spawned."""
+    attempt.change(heartbeat_s=13, fixture=fixture)
+    stops_with_its_group(attempt)
+    attempt.client.replies["worker.heartbeat"] = [OK] * accepted + [CANCELLED]
+    finish = attempt.run()
+    assert [grace_s for _, grace_s in attempt.harness.cancels] == [10]
+    assert len(attempt.client.params("worker.heartbeat")) == accepted + 1
+    assert attempt.client.times("worker.heartbeat")[-1] == at
+    assert attempt.client.times("worker.finish") == [at]
+    assert attempt.harness.read == ["collect", "trajectory"]
+    assert_failed(attempt, finish, "cancelled", None)
+    assert set(REVIEW) <= set(listed(finish))
+    assert finish["trajectory"]["caps_hit"] is None
+
+
+@pytest.mark.parametrize("reply", [OK, {"ok": True, "cancelled": False}])
+def test_a_heartbeat_that_reports_no_cancel_never_stops_the_harness(attempt, reply):
+    attempt.change(heartbeat_s=13)
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.on_wait = lambda elapsed: attempt.groups.clear() if elapsed == DURATION_S else None
+    attempt.client.replies["worker.heartbeat"] = [reply] * 6
+    assert attempt.run()["outcome"] == "ok"
+    assert attempt.client.times("worker.heartbeat") == [0, 0, 13, 26, 39, 52]
+    assert attempt.harness.cancels == []
+
+
+def test_a_cancelled_run_is_staged_once_its_group_is_gone_and_no_heartbeat_is_sent(attempt):
+    """The cancel is seen at 13 s. The last child is gone at 50 s, which is after the cap."""
+    attempt.change(heartbeat_s=13, wall_clock_s=30)
+    attempt.harness.on_start = lambda task: attempt.write_group()
+    attempt.client.replies["worker.heartbeat"] = [OK, OK, CANCELLED]
+
+    def on_wait(elapsed):
+        assert attempt.harness.read == []
+        assert not attempt.evidence_dir.exists()
+        if elapsed == 50:
+            attempt.groups.clear()
+
+    attempt.on_wait = on_wait
+    finish = attempt.run()
+    assert attempt.client.times("worker.heartbeat") == [0, 0, 13]
+    assert attempt.client.times("worker.finish") == [50]
+    assert len(attempt.harness.cancels) == 1
+    assert_failed(attempt, finish, "cancelled", None)
+    assert finish["trajectory"]["caps_hit"] is None
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("summary", [{**SUMMARY, "complete": 0}, {}])
+def test_a_cancelled_run_with_an_incomplete_trajectory_stays_cancelled(attempt, summary, exit_code):
+    stops_with_its_group(attempt)
+    attempt.harness.play(trajectory=Trajectory(EVENTS, summary=summary), exit_code=exit_code)
+    attempt.client.replies["worker.heartbeat"] = [OK, CANCELLED]
+    finish = attempt.run()
+    assert_failed(attempt, finish, "cancelled", None)
+    assert finish["trajectory"]["complete"] == 0
+
+
+def test_a_cancel_reported_after_the_cap_does_not_stop_the_harness_again(attempt):
+    never_ends(attempt, 20)
+    attempt.change(heartbeat_s=13)
+    attempt.harness.on_start = lambda task: attempt.write_group()  # it outlives the cancel
+    attempt.client.replies["worker.heartbeat"] = [OK, OK, OK, CANCELLED]
+    attempt.on_wait = lambda elapsed: attempt.groups.clear() if elapsed == 45 else None
+    finish = attempt.run()
+    assert attempt.client.times("worker.heartbeat") == [0, 0, 13, 26]
+    assert attempt.client.times("worker.finish") == [45]
+    assert len(attempt.harness.cancels) == 1
+    assert_failed(attempt, finish, "cancelled", None)
+    assert finish["trajectory"]["caps_hit"] == "wall_clock"
+
+
+def test_a_cancel_reported_after_the_harness_has_exited_stops_its_children(attempt):
+    attempt.change(heartbeat_s=70)
+    stops_with_its_group(attempt)
+    attempt.client.replies["worker.heartbeat"] = [OK, OK, CANCELLED]
+    finish = attempt.run()
+    assert attempt.client.times("worker.finish") == [70]
+    assert len(attempt.harness.cancels) == 1
+    assert_failed(attempt, finish, "cancelled", None)
+
+
+def test_a_cancelled_run_that_cannot_be_stopped_is_left_to_the_lease_expiry(attempt):
+    attempt.change(lease_ttl_s=30)
+    attempt.harness.on_start = lambda task: attempt.write_group()  # it outlives the cancel
+    attempt.client.replies["worker.heartbeat"] = [OK, CANCELLED]
+    attempt.run_only()
+    assert attempt.clock.now() - START == 31
+    assert attempt.client.times("worker.heartbeat") == [0, 0]
+    assert attempt.client.params("worker.finish") == []
+    assert not attempt.evidence_dir.exists()
+
+
+SANDBOX_IS_ON = '{"type":"system","subtype":"init","sandbox_enabled":true}'
+SANDBOX_IS_OFF = '{"type":"system","subtype":"init","sandbox_enabled":false}'
+NO_FIELD = '{"type":"system","subtype":"init"}'
+NOT_INIT = '{"type":"assistant","sandbox_enabled":true}'
+MARKER = "fictitious-text-of-the-stream"
+MIB = 1024 * 1024
+
+
+class RecordingGate(SandboxGate):
+    """A gate that records how it's used, and raises in the method named by ``fails``."""
+
+    built_at: list[int]
+    calls: list[tuple]  # each method's name and arguments
+    threads: set[int]
+    active: list[str]  # the calls that haven't returned yet
+    fails: str | None
+
+    def __init__(self, clock, kill):
+        super().__init__(clock, kill)
+        self.built_at.append(clock.now() - START)
+
+    def _record(self, name, method, *args):
+        if self.active:  # the gate calls itself
+            return method(*args)
+        self.calls.append((name, *args))
+        self.threads.add(threading.get_ident())
+        self.active.append(name)
+        try:
+            if self.fails == name:
+                raise RuntimeError(MARKER)
+            return method(*args)
+        finally:
+            self.active.pop()
+
+    def feed(self, line):
+        return self._record("feed", super().feed, line)
+
+    def poll(self):
+        return self._record("poll", super().poll)
+
+    def close(self):
+        return self._record("close", super().close)
+
+
+@pytest.fixture
+def gate(monkeypatch) -> type[RecordingGate]:
+    """The class of every gate that the runner builds. It holds the records of them all."""
+
+    class Gate(RecordingGate):
+        built_at, calls, threads, active, fails = [], [], set(), [], None
+
+    monkeypatch.setattr(runner, "SandboxGate", Gate)
+    return Gate
+
+
+def names(gate: type[RecordingGate]) -> list[str]:
+    return [name for name, *_ in gate.calls]
+
+
+def needs_sandbox(attempt: Attempt, *lines: str) -> Path:
+    """Have the run need the sandbox and start with these lines. Returns the stream's file."""
+    attempt.change(run_spec=dataclasses.replace(attempt.ctx.run_spec, sandbox=True))
+    attempt.harness.play(lines=lines)
+    return attempt.task_dir / "run/harness.jsonl"
+
+
+def assert_sandbox_off(attempt: Attempt, at: int) -> dict:
+    """Run an attempt that must be over at ``at`` seconds as its sandbox isn't confirmed."""
+    finish = attempt.run()
+    assert_failed(attempt, finish, "error", "SANDBOX_OFF")
+    assert [grace_s for _, grace_s in attempt.harness.cancels] == [10]
+    assert attempt.client.times("worker.finish") == [at]
+    return finish
+
+
+def test_a_missing_first_event_stops_the_harness_long_before_the_next_heartbeat(attempt):
+    needs_sandbox(attempt)
+    attempt.change(heartbeat_s=300)
+    stops_with_its_group(attempt)
+    assert_sandbox_off(attempt, 31)  # the first look after the 30 s
+    assert attempt.client.times("worker.heartbeat") == [0, 0]
+
+
+def test_a_missing_stream_is_looked_for_again(attempt, gate):
+    stream = needs_sandbox(attempt)
+    start = attempt.harness.start
+
+    def start_without_stream(run):
+        handle = start(run)
+        stream.unlink()
+        return handle
+
+    attempt.harness.start = start_without_stream
+    assert_sandbox_off(attempt, 31)
+    assert names(gate) == ["poll"] * 32
+
+
+def test_the_30_s_count_from_when_the_harness_has_started(attempt, gate):
+    needs_sandbox(attempt)
+    attempt.harness.on_start = lambda task: attempt.clock.advance(40)
+    assert_sandbox_off(attempt, 71)
+    assert gate.built_at == [40]
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("first", [NOT_INIT, NO_FIELD, SANDBOX_IS_OFF, "not JSON", ""])
+def test_a_first_event_that_does_not_confirm_the_sandbox_stops_the_run(attempt, first, exit_code):
+    needs_sandbox(attempt, first, SANDBOX_IS_ON)
+    attempt.harness.play(exit_code=exit_code)
+    stops_with_its_group(attempt)
+    assert_sandbox_off(attempt, 0)
+
+
+@pytest.mark.parametrize("at", [1, 30])
+def test_a_first_event_in_time_lets_the_run_finish(attempt, gate, at):
+    stream = needs_sandbox(attempt)
+
+    def on_wait(elapsed):
+        if elapsed == at:
+            stream.write_text(f"{SANDBOX_IS_ON}\n{SANDBOX_IS_OFF}\n")
+
+    attempt.on_wait = on_wait
+    finish = attempt.run()
+    assert (finish["outcome"], finish["error_code"]) == ("ok", None)
+    assert "gate" in finish
+    assert attempt.harness.cancels == []
+    assert attempt.client.times("worker.finish") == [DURATION_S]
+    assert gate.calls == [("poll",)] * at + [("feed", f"{SANDBOX_IS_ON}\n".encode())]
+
+
+def test_a_first_event_that_comes_too_late_stops_the_run(attempt):
+    stream = needs_sandbox(attempt)
+    attempt.on_wait = lambda elapsed: elapsed == 31 and stream.write_text(f"{SANDBOX_IS_ON}\n")
+    assert_sandbox_off(attempt, 31)
+
+
+def test_a_partly_written_first_line_is_read_again(attempt, gate):
+    stream = needs_sandbox(attempt)
+    parts = {3: SANDBOX_IS_ON[:20], 5: SANDBOX_IS_ON[20:], 7: "\n"}
+
+    def on_wait(elapsed):
+        with stream.open("a") as file:
+            file.write(parts.get(elapsed, ""))
+
+    attempt.on_wait = on_wait
+    assert attempt.run()["outcome"] == "ok"
+    assert attempt.harness.cancels == []
+    assert gate.calls == [("poll",)] * 7 + [("feed", f"{SANDBOX_IS_ON}\n".encode())]
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("written", ["", SANDBOX_IS_ON[:20], SANDBOX_IS_ON])
+def test_a_harness_that_exits_without_a_whole_first_line_had_no_sandbox(
+    attempt, gate, written, exit_code
+):
+    stream = needs_sandbox(attempt)
+    ends(attempt, exit_code, complete=0)
+    attempt.harness.play(duration_s=5)
+    attempt.on_wait = lambda elapsed: stream.write_text(written)
+    finish = assert_sandbox_off(attempt, 5)
+    assert finish["trajectory"]["complete"] == 0
+    assert "feed" not in names(gate)
+    assert names(gate)[-1] == "close"
+
+
+def test_a_first_line_written_just_before_the_exit_still_counts(attempt, gate):
+    stream = needs_sandbox(attempt)
+    attempt.harness.play(duration_s=5)
+    attempt.on_wait = lambda elapsed: elapsed == 5 and stream.write_text(f"{SANDBOX_IS_ON}\n")
+    assert attempt.run()["outcome"] == "ok"
+    assert attempt.harness.cancels == []
+    assert names(gate) == ["poll"] * 5 + ["feed", "close"]
+
+
+@pytest.mark.parametrize(
+    ("fails", "lines", "at"), [("feed", [SANDBOX_IS_ON], 0), ("poll", [], 0), ("close", [], 5)]
+)
+def test_a_gate_that_fails_counts_as_no_sandbox_and_its_error_is_not_shown(
+    attempt, gate, capfd, caplog, fails, lines, at
+):
+    caplog.set_level(0)
+    gate.fails = fails
+    needs_sandbox(attempt, *lines)
+    attempt.harness.play(duration_s=5)
+    finish = assert_sandbox_off(attempt, at)
+    assert names(gate).count(fails) == 1
+    assert MARKER not in json.dumps(finish)
+    assert MARKER not in "".join([*capfd.readouterr(), caplog.text])
+    assert all(MARKER.encode() not in (data or b"") for data in tree(attempt.home).values())
+
+
+def test_a_stream_that_cannot_be_read_counts_as_no_sandbox(attempt):
+    stream = needs_sandbox(attempt)
+
+    def on_wait(elapsed):
+        if elapsed == 3:
+            stream.unlink()
+            stream.mkdir()
+
+    attempt.on_wait = on_wait
+    assert_sandbox_off(attempt, 3)
+
+
+def replace_stream(stream: Path, kind: str) -> None:
+    """Put something that isn't a readable regular file in place of the stream."""
+    stream.unlink()
+    if kind == "folder":
+        stream.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(stream)
+    elif kind == "link":
+        other = stream.with_name("other.jsonl")
+        other.write_text(f"{SANDBOX_IS_ON}\n")
+        stream.symlink_to(other)
+    else:
+        stream.symlink_to("/dev/zero")
+
+
+@pytest.mark.parametrize("kind", ["folder", "fifo", "link", "endless"])
+def test_a_replaced_stream_still_ends_with_one_sandbox_off_finish(attempt, monkeypatch, kind):
+    """The harness reads its stream in collect and trajectory, as the real adapter does."""
+    stream = needs_sandbox(attempt)
+    stops_with_its_group(attempt)
+    hooks = attempt.task_dir / "run/hooks.jsonl"
+    monkeypatch.setattr(
+        attempt.harness, "collect", lambda h: RunResult(None, read_usage(stream, "1.0"), stream)
+    )
+    monkeypatch.setattr(attempt.harness, "trajectory", lambda h: to_trajectory(stream, hooks))
+    attempt.on_wait = lambda elapsed: elapsed == 3 and replace_stream(stream, kind)
+    finish = assert_sandbox_off(attempt, 3)
+    assert finish["trajectory"]["complete"] == 0
+
+
+@pytest.mark.parametrize("method", ["collect", "trajectory"])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_a_run_without_a_sandbox_that_cannot_be_read_has_an_empty_usage(
+    attempt, capfd, caplog, method, timed_out
+):
+    caplog.set_level(0)
+    needs_sandbox(attempt, *([] if timed_out else [SANDBOX_IS_OFF]))
+    if timed_out:
+        never_ends(attempt, 20)
+    read = getattr(attempt.harness, method)
+    setattr(attempt.harness, method, raise_once(read, ValueError(MARKER)))
+    finish = assert_sandbox_off(attempt, 20 if timed_out else 0)
+    usage = finish["usage"]
+    assert usage.pop("harness_version") == "1.2.3"
+    assert set(usage.values()) == {None}
+    assert finish["trajectory"]["complete"] == 0
+    assert finish["trajectory"]["caps_hit"] == ("wall_clock" if timed_out else None)
+    assert MARKER not in json.dumps(finish)
+    assert MARKER not in "".join([*capfd.readouterr(), caplog.text])
+    assert all(MARKER.encode() not in (data or b"") for data in tree(attempt.home).values())
+
+
+def confirmed(attempt: Attempt) -> None:
+    needs_sandbox(attempt, SANDBOX_IS_ON)
+
+
+def confirmed_and_cancelled(attempt: Attempt) -> None:
+    confirmed(attempt)
+    cancelled_later(attempt)
+
+
+def confirmed_and_timed_out(attempt: Attempt) -> None:
+    confirmed(attempt)
+    never_ends(attempt, 20)
+
+
+@pytest.mark.parametrize("method", ["collect", "trajectory"])
+@pytest.mark.parametrize(
+    ("make", "error"),
+    [
+        (normal, OSError),
+        (confirmed, OSError),
+        (confirmed_and_cancelled, OSError),
+        (confirmed_and_timed_out, OSError),
+        (sandbox_off, KeyboardInterrupt),
+    ],
+)
+def test_any_other_error_while_the_run_is_read_is_raised(attempt, make, error, method):
+    make(attempt)
+    raised = error("fictitious")
+    setattr(attempt.harness, method, raise_once(getattr(attempt.harness, method), raised))
+    assert_raised(attempt, raised)
+
+
+@pytest.mark.parametrize("line_end", ["", "\n"])
+def test_a_first_line_over_1_mib_is_never_fed(attempt, gate, line_end):
+    stream = needs_sandbox(attempt)
+    line = SANDBOX_IS_ON.ljust(MIB + 1) + line_end
+    attempt.on_wait = lambda elapsed: elapsed == 2 and stream.write_text(line)
+    assert_sandbox_off(attempt, 2)
+    assert "feed" not in names(gate)
+
+
+def test_a_first_line_of_exactly_1_mib_is_fed(attempt, gate):
+    needs_sandbox(attempt, SANDBOX_IS_ON.ljust(MIB))
+    assert attempt.run()["outcome"] == "ok"
+    [(name, line)] = gate.calls
+    assert (name, len(line)) == ("feed", MIB + 1)
+
+
+@pytest.mark.parametrize("first", [SANDBOX_IS_ON, SANDBOX_IS_OFF])
+def test_the_gate_is_called_from_one_thread_and_never_stops_the_harness_itself(
+    attempt, gate, first
+):
+    stream = needs_sandbox(attempt)
+    attempt.on_wait = lambda elapsed: elapsed == 4 and stream.write_text(f"{first}\n")
+    active = []
+    attempt.harness.on_cancel = lambda: active.append(list(gate.active))
+    attempt.run()
+    assert gate.threads == {threading.get_ident()}
+    assert names(gate) == ["poll"] * 4 + ["feed"]
+    assert len(gate.built_at) == 1
+    assert active == ([] if first == SANDBOX_IS_ON else [[]])
+
+
+def test_an_error_while_a_run_without_a_sandbox_is_stopped_is_raised(attempt, gate):
+    """It couldn't be stopped, so it's left to the lease expiry. The gate's error isn't shown."""
+    gate.fails = "poll"
+    needs_sandbox(attempt)
+    error = TimeoutError("still there")
+    attempt.harness.on_cancel = raise_once(lambda: None, error)
+    assert_raised(attempt, error)
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize("first", [SANDBOX_IS_ON, SANDBOX_IS_OFF])
+def test_the_stream_keeps_every_byte(attempt, first):
+    lines = [first, '{"type":"assistant"}', "not JSON", '{"type":"result"}']
+    stream = needs_sandbox(attempt, *lines)
+    attempt.run()
+    assert len(attempt.harness.cancels) == (first == SANDBOX_IS_OFF)
+    assert stream.read_bytes() == "".join(f"{line}\n" for line in lines).encode()
+
+
+@pytest.mark.parametrize("lines", [(), (NOT_INIT,), (NO_FIELD,), (SANDBOX_IS_OFF,)])
+def test_a_run_that_needs_no_sandbox_is_not_checked(attempt, gate, lines):
+    attempt.harness.play(lines=lines)
+    finish = attempt.run()
+    assert (finish["outcome"], finish["error_code"]) == ("ok", None)
+    assert attempt.harness.cancels == []
+    assert gate.built_at == []
+
+
+def test_a_run_stopped_at_the_cap_without_a_first_event_had_no_sandbox(attempt):
+    needs_sandbox(attempt)
+    never_ends(attempt, 20)
+    finish = assert_sandbox_off(attempt, 20)
+    assert finish["trajectory"]["caps_hit"] == "wall_clock"
+
+
+def test_a_run_cancelled_before_its_first_event_is_cancelled(attempt):
+    needs_sandbox(attempt)
+    stops_with_its_group(attempt)
+    attempt.client.replies["worker.heartbeat"] = [OK, CANCELLED]
+    assert_failed(attempt, attempt.run(), "cancelled", None)
+    assert len(attempt.harness.cancels) == 1
+
+
+def test_a_cancel_reported_after_the_sandbox_was_found_off_does_not_hide_that(attempt):
+    needs_sandbox(attempt, SANDBOX_IS_OFF)
+    attempt.change(heartbeat_s=13)
+    attempt.harness.on_start = lambda task: attempt.write_group()  # it outlives the cancel
+    attempt.client.replies["worker.heartbeat"] = [OK, OK, CANCELLED]
+    attempt.on_wait = lambda elapsed: attempt.groups.clear() if elapsed == 45 else None
+    assert_sandbox_off(attempt, 45)
+    assert attempt.client.times("worker.heartbeat") == [0, 0, 13]
+
+
+def cancel_raises(attempt: Attempt, *errors: BaseException) -> list[dict]:
+    """Have the first ``cancel`` calls raise these. Returns the keywords of every call."""
+    calls = []
+    cancel = attempt.harness.cancel
+    left = list(errors)
+
+    def logged(handle, **keywords):
+        calls.append(keywords)
+        if left:
+            raise left.pop(0)
+        cancel(handle, **keywords)
+
+    attempt.harness.cancel = logged
+    return calls
+
+
+AT_ONCE = {"grace_s": 0}
+
+
+@pytest.mark.parametrize(
+    ("errors", "calls", "stopped"),
+    [
+        ([], [{}], 1),
+        ([SystemExit], [{}, AT_ONCE], 1),
+        ([SystemExit, KeyboardInterrupt, SystemExit], [{}, AT_ONCE, AT_ONCE, AT_ONCE], 1),
+        ([TimeoutError], [{}], 0),
+        ([SystemExit, TimeoutError], [{}, AT_ONCE], 0),
+    ],
+)
+@pytest.mark.parametrize(
+    ("where", "first"),
+    [(in_wait, KeyboardInterrupt()), (in_a_later_heartbeat, INVALID_STATE)],
+)
+def test_an_interrupted_clean_up_goes_on_until_the_harness_is_stopped(
+    attempt, where, first, errors, calls, stopped
+):
+    where(attempt, first)
+    made = cancel_raises(attempt, *[error() for error in errors])
+    assert_raised(attempt, first)
+    assert made == calls
+    assert len(attempt.harness.cancels) == stopped

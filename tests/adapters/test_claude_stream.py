@@ -1,6 +1,7 @@
 """Claude Code's stream and hook lines as trajectory lines. The streams are synthetic."""
 
 import json
+import os
 import re
 import time
 from dataclasses import asdict
@@ -486,6 +487,25 @@ def test_a_missing_stream_file_is_like_an_empty_one(tmp_path):
     assert (trajectory.events, trajectory.complete, trajectory.hooks) == ((), 0, {})
     assert trajectory.summary["complete"] == 0
     assert trajectory.error_code is ErrorCode.TRAJECTORY_INCOMPLETE
+
+
+@pytest.mark.parametrize("name", ["harness.jsonl", "hooks.jsonl"])
+@pytest.mark.parametrize("kind", ["fifo", "folder", "link", "dangling"])
+def test_anything_but_a_regular_file_is_refused_at_once(tmp_path, kind, name):
+    """The harness can put it there, and opening a fifo would wait for a writer."""
+    path = tmp_path / name
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "folder":
+        path.mkdir()
+    else:
+        path.symlink_to(tmp_path / "other.jsonl")
+    if kind == "link":
+        (tmp_path / "other.jsonl").write_text(json.dumps(RESULT) + "\n")
+    with pytest.raises(OSError):
+        to_trajectory(tmp_path / "harness.jsonl", tmp_path / "hooks.jsonl")
+    with pytest.raises(OSError):
+        read_usage(path, "1.2.3")
 
 
 # Usage
