@@ -1,0 +1,471 @@
+"""Removing one entry of a folder: all of it goes, and nothing outside it changes."""
+
+import errno
+import os
+import signal
+import socket
+import subprocess
+import sys
+import traceback
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+from evalwright.retention.remove import remove_entry, size_of
+
+NAME = "entry"
+DEPTH = 2000
+OUTSIDE = b"outside the entry\n"
+BAD_NAMES = ["", ".", "..", "a/b", "/", "/etc", "entry/"]
+
+# Every child ends itself if it hangs, so that a test fails and doesn't wait for ever.
+CHILD = """
+import os, signal, sys
+from pathlib import Path
+from evalwright.retention.remove import remove_entry, size_of
+signal.alarm(60)
+parent = Path(sys.argv[1])
+"""
+FEW_OPEN_FILES = """
+import resource
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+"""
+
+
+def child(code: str, parent: Path) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", CHILD + code, str(parent)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
+def run_child(code: str, parent: Path) -> str:
+    with child(code, parent) as process:
+        output, _ = process.communicate()
+    assert process.returncode == 0
+    return output
+
+
+def make_tree(folder: Path, width: int, depth: int) -> None:
+    """``width`` files, and ``width`` folders that hold the same, ``depth`` levels deep."""
+    folder.mkdir()
+    for i in range(width):
+        (folder / f"file-{i}").write_bytes(b"x")
+        if depth > 1:
+            make_tree(folder / f"folder-{i}", width, depth - 1)
+
+
+def on_disk(path: Path) -> int:
+    status = path.lstat()
+    return max(status.st_size, status.st_blocks * 512)
+
+
+def write_synced(path: Path, data: bytes) -> None:
+    """Write a file whose blocks are all counted by now."""
+    with open(path, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+@pytest.fixture
+def outside(short_tmp: Path) -> Callable[[], None]:
+    """A file and a folder next to the entry. The value checks that they haven't changed."""
+    (short_tmp / "folder").mkdir()
+    paths = [short_tmp / "file", short_tmp / "folder/file"]
+    for path in paths:
+        path.write_bytes(OUTSIDE)
+        path.chmod(0o640)
+    (short_tmp / "folder").chmod(0o750)
+
+    def check() -> None:
+        assert [path.read_bytes() for path in paths] == [OUTSIDE] * 2
+        assert [path.stat().st_mode & 0o777 for path in paths] == [0o640] * 2
+        assert (short_tmp / "folder").stat().st_mode & 0o777 == 0o750
+        assert os.listdir(short_tmp / "folder") == ["file"]
+
+    return check
+
+
+@pytest.fixture
+def deep(tmp_path: Path) -> Iterator[int]:
+    """An entry of ``DEPTH`` folders inside each other, with a file in each. Gives its bytes."""
+    total = 0
+    folder = os.open(tmp_path, os.O_RDONLY)
+    try:
+        for name in [NAME, *["d"] * (DEPTH - 1)]:
+            os.mkdir(name, dir_fd=folder)
+            inner = os.open(name, os.O_RDONLY, dir_fd=folder)
+            os.close(folder)
+            folder = inner
+            os.close(os.open("file", os.O_WRONLY | os.O_CREAT, dir_fd=folder))
+        # Upwards, so that every folder is measured after it got its last entry.
+        for _ in range(DEPTH):
+            for name in (".", "file"):
+                status = os.stat(name, dir_fd=folder)
+                total += max(status.st_size, status.st_blocks * 512)
+            upper = os.open("..", os.O_RDONLY, dir_fd=folder)
+            os.close(folder)
+            folder = upper
+        yield total
+    finally:
+        os.close(folder)
+        flatten_and_remove(tmp_path)
+
+
+def flatten_and_remove(parent: Path) -> None:
+    """Remove what a test left of the deep entry, without recursion: pytest's own way has some."""
+    folders = [parent / NAME] if (parent / NAME).exists() else []
+    count = 0
+    while folders:
+        folder = folders.pop()
+        for path in list(folder.iterdir()):
+            if path.is_dir(follow_symlinks=False):
+                count += 1
+                folders.append(path.rename(parent / f"left-{count}"))
+            else:
+                path.unlink()
+        folder.rmdir()
+
+
+def test_everything_in_a_folder_goes_and_the_targets_of_links_stay(short_tmp, outside, no_hang):
+    entry = short_tmp / NAME
+    for folder in (entry, entry / "inner", entry / "inner/deeper"):
+        folder.mkdir()
+        (folder / "file").write_bytes(b"data")
+        (folder / "empty").mkdir()
+        (folder / "to-file").symlink_to(short_tmp / "file")
+        (folder / "to-folder").symlink_to(short_tmp / "folder")
+        (folder / "dangling").symlink_to("nowhere")
+        os.mkfifo(folder / "fifo")
+        with socket.socket(socket.AF_UNIX) as unix:
+            unix.bind(str(folder / "socket"))
+    remove_entry(short_tmp, NAME)
+    assert sorted(os.listdir(short_tmp)) == ["file", "folder"]
+    outside()
+
+
+@pytest.mark.parametrize("target", ["file", "folder", "nowhere"])
+def test_an_entry_that_is_a_symlink_is_unlinked_as_itself(short_tmp, outside, target):
+    (short_tmp / NAME).symlink_to(target)
+    remove_entry(short_tmp, NAME)
+    assert sorted(os.listdir(short_tmp)) == ["file", "folder"]
+    outside()
+
+
+def test_an_entry_that_is_a_file_is_removed(tmp_path):
+    (tmp_path / NAME).write_bytes(b"data")
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_missing_entry_is_fine(tmp_path):
+    remove_entry(tmp_path, NAME)
+    assert size_of(tmp_path, NAME) == 0
+
+
+@pytest.mark.parametrize("function", [remove_entry, size_of])
+def test_a_parent_that_is_a_symlink_is_refused(tmp_path, function):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / NAME).write_bytes(b"data")
+    (tmp_path / "link").symlink_to("real")
+    with pytest.raises(OSError):
+        function(tmp_path / "link", NAME)
+    assert (tmp_path / "real" / NAME).read_bytes() == b"data"
+
+
+@pytest.mark.parametrize("function", [remove_entry, size_of])
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_a_name_that_is_not_plain_is_refused_before_anything_is_opened(tmp_path, function, name):
+    with pytest.raises(ValueError, match="not a plain file name"):
+        function(tmp_path / "missing", name)  # opening it would be another error
+
+
+def test_a_deep_tree_is_removed_with_few_open_files(tmp_path, deep):
+    run_child(FEW_OPEN_FILES + f"remove_entry(parent, {NAME!r})", tmp_path)
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_deep_tree_is_measured_with_few_open_files(tmp_path, deep):
+    output = run_child(FEW_OPEN_FILES + f"print(size_of(parent, {NAME!r}))", tmp_path)
+    assert int(output) == deep
+
+
+@pytest.mark.parametrize("mode", [0o500, 0o000])
+def test_missing_permissions_stop_nothing(tmp_path, mode):
+    entry = tmp_path / NAME
+    folders = [entry, entry / "a", entry / "a/b", entry / "a/b/c"]
+    for folder in folders:
+        folder.mkdir()
+        (folder / "file").write_bytes(b"data")
+        (folder / "file").chmod(0o400)
+    for folder in reversed(folders):
+        folder.chmod(mode)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+def test_names_like_those_of_moved_folders_may_be_taken(tmp_path):
+    entry = tmp_path / NAME
+    (entry / ".moved-1/inner/.moved-1").mkdir(parents=True)
+    (entry / ".moved-1/file").write_bytes(b"data")
+    (entry / ".moved-2").write_bytes(b"data")
+    make_tree(entry / "tree", width=2, depth=3)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+def test_what_cannot_be_removed_stops_nothing_else(tmp_path, monkeypatch, no_hang):
+    make_tree(tmp_path / NAME, width=3, depth=3)
+    kept = tmp_path / NAME / "folder-1/folder-1"
+    (kept / "private-name").write_bytes(b"data")
+    real, failed = os.unlink, []
+
+    def unlink(path, **options):
+        if path == "private-name":
+            failed.append(path)
+            raise PermissionError(errno.EACCES, "Permission denied", path, None, "private-name")
+        real(path, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", unlink)
+        with pytest.raises(PermissionError) as raised:
+            remove_entry(tmp_path, NAME)
+
+    assert failed
+    assert (raised.value.filename, raised.value.filename2) == (None, None)
+    assert str(raised.value) == f"[Errno {errno.EACCES}] Permission denied"
+    assert raised.value.__cause__ is raised.value.__context__ is None
+    text = "".join(traceback.format_exception(raised.value))
+    assert "private-name" not in text and "folder-1" not in text
+    left = [path for path in (tmp_path / NAME).rglob("*") if not path.is_dir()]
+    assert [path.name for path in left] == ["private-name"]
+    # Only the file and the folder that holds it are left.
+    assert list((tmp_path / NAME).iterdir()) == [left[0].parent]
+
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+def test_the_first_error_is_the_one_raised(tmp_path, monkeypatch):
+    (tmp_path / NAME).mkdir()
+    for name in ("a", "b"):
+        (tmp_path / NAME / name).write_bytes(b"data")
+    errors = [errno.EPERM, errno.EIO]
+    raised_first = errors[0]
+
+    def unlink(path, **options):
+        code = errors.pop(0) if errors else errno.EBUSY
+        raise OSError(code, os.strerror(code), path)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(OSError) as raised:
+        remove_entry(tmp_path, NAME)
+    assert raised.value.errno == raised_first
+
+
+def test_an_error_that_a_later_pass_gets_past_is_not_raised(tmp_path, monkeypatch):
+    make_tree(tmp_path / NAME, width=2, depth=3)
+    real, full = os.rename, [True]
+
+    def rename(*args, **options):
+        if full:
+            full.pop()
+            raise OSError(errno.ENOSPC, "No space left on device")  # the first pass makes some
+        real(*args, **options)
+
+    monkeypatch.setattr(os, "rename", rename)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+    assert not full
+
+
+@pytest.mark.parametrize("function", ["chmod", "rename"])
+def test_a_folder_of_another_user_goes_if_it_can(tmp_path, monkeypatch, function):
+    """Its mode can't be changed, and it can't be moved, but it's empty."""
+    (tmp_path / NAME / "a/empty").mkdir(parents=True)
+
+    def refuse(*args, **options):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, function, refuse)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("function", ["unlink", "rmdir"])
+def test_what_vanishes_in_the_meantime_is_no_error(tmp_path, monkeypatch, function):
+    make_tree(tmp_path / NAME, width=2, depth=3)
+    real = getattr(os, function)
+
+    def somebody_was_faster(path, **options):
+        real(path, **options)
+        real(path, **options)
+
+    monkeypatch.setattr(os, function, somebody_was_faster)
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_second_call_finishes_what_a_killed_one_left(tmp_path):
+    make_tree(tmp_path / NAME, width=4, depth=4)
+    code = f"""
+real, calls = os.unlink, 0
+def unlink(*args, **options):
+    global calls
+    calls += 1
+    if calls == 100:
+        print("halfway", flush=True)
+        signal.pause()
+    real(*args, **options)
+os.unlink = unlink
+remove_entry(parent, {NAME!r})
+"""
+    with child(code, tmp_path) as process:
+        assert process.stdout.readline() == "halfway\n"
+        process.kill()
+    assert process.returncode == -signal.SIGKILL
+
+    assert os.listdir(tmp_path) == [NAME]
+    left = [path for path in (tmp_path / NAME).rglob("*") if path.is_file()]
+    assert len(left) == 4 + 4**2 + 4**3 + 4**4 - 99
+    remove_entry(tmp_path, NAME)
+    assert os.listdir(tmp_path) == []
+
+
+def test_two_processes_can_remove_the_same_entry_at_once(tmp_path):
+    code = f"""
+for line in sys.stdin:
+    try:
+        remove_entry(parent, {NAME!r})
+    except OSError:
+        pass
+    print("done", flush=True)
+"""
+    with child(code, tmp_path) as one, child(code, tmp_path) as other:
+        for _ in range(50):
+            make_tree(tmp_path / NAME, width=3, depth=3)
+            for process in (one, other):
+                process.stdin.write("go\n")
+                process.stdin.flush()
+            # A child that ends with anything but an OSError prints nothing.
+            assert [process.stdout.readline() for process in (one, other)] == ["done\n"] * 2
+            remove_entry(tmp_path, NAME)
+            assert os.listdir(tmp_path) == []
+
+
+def test_the_size_is_that_of_the_entry_and_everything_in_it(tmp_path):
+    entry = tmp_path / NAME
+    (entry / "a/b").mkdir(parents=True)
+    (entry / "c/d").mkdir(parents=True)
+    (entry / "c/e").mkdir()
+    write_synced(entry / "one", b"x" * 10_000)
+    write_synced(entry / "a/b/two", b"x")
+    write_synced(entry / "c/d/three", b"x" * 5_000)
+    write_synced(entry / "c/e/four", b"")
+    with open(entry / "c/sparse", "wb") as file:
+        file.truncate(1 << 20)
+    with open(tmp_path / "large", "wb") as file:
+        file.truncate(1 << 30)
+    (entry / "a/link").symlink_to(tmp_path / "large")
+    (entry / "a/up").symlink_to(tmp_path)
+
+    size = size_of(tmp_path, NAME)
+    assert size == (
+        on_disk(entry)
+        + on_disk(entry / "one")
+        + on_disk(entry / "a")
+        + on_disk(entry / "a/link")
+        + on_disk(entry / "a/up")
+        + on_disk(entry / "a/b")
+        + on_disk(entry / "a/b/two")
+        + on_disk(entry / "c")
+        + on_disk(entry / "c/sparse")
+        + on_disk(entry / "c/d")
+        + on_disk(entry / "c/d/three")
+        + on_disk(entry / "c/e")
+        + on_disk(entry / "c/e/four")
+    )
+    assert 1 << 20 < size < 1 << 30
+
+
+def test_the_size_of_a_symlink_is_its_own(tmp_path):
+    with open(tmp_path / "large", "wb") as file:
+        file.truncate(1 << 30)
+    (tmp_path / NAME).symlink_to("large")
+    assert size_of(tmp_path, NAME) == on_disk(tmp_path / NAME)
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o400, 0o300])
+def test_what_cannot_be_read_counts_as_nothing(tmp_path, mode):
+    entry = tmp_path / NAME
+    names = ["a", "b", "c"]
+    for name in names:
+        (entry / name / "inner").mkdir(parents=True)
+        write_synced(entry / name / "inner/file", b"x" * 5_000)
+    (entry / "b").chmod(mode)
+    try:
+        size = size_of(tmp_path, NAME)
+    finally:
+        (entry / "b").chmod(0o700)
+    read = [entry / name for name in names]
+    read += [entry / name / inner for name in "ac" for inner in ("inner", "inner/file")]
+    assert size == on_disk(entry) + sum(map(on_disk, read))
+
+
+def test_what_vanishes_while_it_is_measured_counts_as_nothing(tmp_path, monkeypatch):
+    entry = tmp_path / NAME
+    entry.mkdir()
+    write_synced(entry / "gone", b"x" * 5_000)
+    write_synced(entry / "stays", b"x" * 5_000)
+    expected = on_disk(entry) + on_disk(entry / "stays")  # a folder can shrink with its entries
+    real = os.listdir
+
+    def listdir(folder):
+        names = real(folder)
+        (entry / "gone").unlink()
+        return names
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", listdir)
+        size = size_of(tmp_path, NAME)
+    assert size == expected
+
+
+def test_a_folder_that_is_moved_away_does_not_lead_the_walk_outside(tmp_path, monkeypatch):
+    entry, elsewhere = tmp_path / NAME, tmp_path / "elsewhere"
+    (entry / "a/b/c").mkdir(parents=True)
+    # Named like the folder that the walk still has to do where it came from.
+    for folder in (entry / "a", elsewhere):
+        (folder / "x").mkdir(parents=True)
+    write_synced(elsewhere / "x/large", b"x" * 1_000_000)
+    real = os.listdir
+
+    def listdir(folder):
+        names = real(folder)
+        if names == ["c"]:
+            (entry / "a/b").rename(elsewhere / "b")
+        return sorted(names, reverse=True)  # the walk takes the last one first, so ``b``
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert 0 < size_of(tmp_path, NAME) < 1_000_000
+    assert (elsewhere / "b").exists()
+
+
+def test_a_name_that_is_not_utf8_works(tmp_path):
+    name = os.fsdecode(b"caf\xe9")
+    try:
+        (tmp_path / name).touch()
+        (tmp_path / name).unlink()
+    except OSError:  # macOS has only UTF-8 names
+        name = "caf\N{LATIN SMALL LETTER E WITH ACUTE}"
+    (tmp_path / name / "folder" / name).mkdir(parents=True)
+    write_synced(tmp_path / name / name, b"x" * 5_000)
+    assert size_of(tmp_path, name) == sum(
+        map(on_disk, [tmp_path / name, *(tmp_path / name).rglob("*")])
+    )
+    remove_entry(tmp_path, name)
+    assert os.listdir(tmp_path) == []
