@@ -18,6 +18,7 @@ MARKER = "the-lazy-dog-said-this"
 SECONDS = 30
 MAX_PATCH = 5 * 1024 * 1024
 FILE, EXECUTABLE, LINK, SUBMODULE = "100644", "100755", "120000", "160000"
+FOLDER = "40000"
 OPTIONS = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
 EMPTY = (
     "diff_empty",
@@ -40,21 +41,25 @@ class Repository:
         self._git("init", "--quiet", "--bare", "--template=")
 
     def commit(self, files: Files, *, message: str = "Change files") -> str:
-        """A commit of exactly ``files``, all in the top folder. A submodule's content is its ID."""
+        """A commit of exactly ``files`` in the top folder."""
+        person = "Quick Fox <fox@example.test> 1700000000 +0000"
+        tree = self.tree(files)
+        text = f"tree {tree}\nauthor {person}\ncommitter {person}\n\n{message}\n"
+        return self._write("commit", text.encode())
+
+    def tree(self, files: Files) -> str:
+        """A tree of exactly ``files``. The content of a submodule or a folder is its ID."""
         blobs: dict[bytes, str] = {}
         entries = []
         for name, file in files.items():
             mode, content = file if isinstance(file, tuple) else (FILE, file)
-            if mode == SUBMODULE:
+            if mode in (SUBMODULE, FOLDER):
                 sha = content.decode()
             else:
                 sha = blobs.get(content) or self._write("blob", content)
                 blobs[content] = sha
             entries.append(b"%s %s\0%s" % (mode.encode(), os.fsencode(name), bytes.fromhex(sha)))
-        person = "Quick Fox <fox@example.test> 1700000000 +0000"
-        tree = self._write("tree", b"".join(entries))
-        text = f"tree {tree}\nauthor {person}\ncommitter {person}\n\n{message}\n"
-        return self._write("commit", text.encode())
+        return self._write("tree", b"".join(entries))
 
     def _write(self, kind: str, content: bytes) -> str:
         args = ("hash-object", "-t", kind, "-w", "--literally", "--stdin")
@@ -357,11 +362,38 @@ def test_a_file_with_another_mode_or_path_counts_as_changed(read, monkeypatch, n
         read({"a": b"1234\n"}, new)
 
 
-def test_a_name_that_a_tree_has_twice_counts_twice(read, monkeypatch):
-    """git takes the second one for a new file, and nothing checks the names here."""
-    monkeypatch.setattr(gitlab_diff, "_MAX_CHANGED", 4)
-    with _refuses(TOO_LARGE_FILES):
-        read({"a": b"1234\n"}, {"a": b"1234\n", b"a": b"1234\n"})
+@pytest.mark.parametrize(
+    "turned", [False, True], ids=["in the new tree", "in both, in another order"]
+)
+def test_a_name_that_a_tree_has_twice_is_refused_before_git_compares(read, commands, turned):
+    """git compares such entries by their order, so equal ones can still be loaded."""
+    twice: Files = {"a": b"1234\n", b"a": b"5678\n"}
+    old = dict(reversed(twice.items())) if turned else {"a": b"1234\n"}
+    with _refuses(UNSAFE):
+        read(old, twice)
+    assert commands.started == []
+
+
+@pytest.mark.parametrize("beside", ["folder", "file"])
+def test_a_folder_that_repeats_a_path_is_refused_in_either_commit(repo, read, commands, beside):
+    """Either the folder is there twice, or a file has the path of a file in it as its name."""
+    one, two = ((FOLDER, repo.tree({MARKER: text}).encode()) for text in (b"1234\n", b"5678\n"))
+    other: Files = {b"d": two} if beside == "folder" else {f"d/{MARKER}": b"5678\n"}
+    once: Files = {"d": one}
+    assert read({}, once).changed == (f"d/{MARKER}",)
+    commands.started.clear()
+    for old, new in ((once, once | other), (once | other, once)):
+        with _refuses(UNSAFE) as raised:
+            read(old, new)
+        _assert_no_marker(raised.value)
+    assert commands.started == []
+
+
+def test_a_repeated_path_is_found_across_chunks(read, commands, monkeypatch):
+    monkeypatch.setattr(gitlab_diff, "_CHUNK", 1)
+    with _refuses(UNSAFE):
+        read({}, {"a": b"1234\n", "b": b"x\n", b"a": b"1234\n"})
+    assert commands.started == []
 
 
 def test_a_submodule_counts_as_no_bytes(read, monkeypatch):

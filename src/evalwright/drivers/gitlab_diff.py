@@ -35,6 +35,7 @@ _EMPTY = (
 _TOO_MANY_FILES = "over 1,000 changed files: is the target branch right?"
 _TOO_MANY_BYTES = "over 5 MiB of changes: is the target branch right?"
 _TOO_LARGE_FILES = "over 64 MiB of changed files: is the target branch right?"
+_UNSAFE_NAME = "a file name can't be used here"
 
 
 @dataclass(frozen=True)
@@ -82,10 +83,12 @@ def _entries(
 ) -> Counter[tuple[bytes, int]]:
     """The digest and the size of every entry of the commit. Stops at the first limit.
 
-    Only digests are kept, as the paths can be long. Equal entries are counted: nothing checks that
-    a tree has a name only once, and git compares each of them.
+    Only digests are kept, as the paths can be long. A path that is listed twice is refused: git
+    compares entries of one name by their order, so it can load them even if both commits have the
+    same ones. Nothing else checks that a tree has a name only once.
     """
     entries: Counter[tuple[bytes, int]] = Counter()
+    paths: set[bytes] = set()
     count = length = 0
     rest = b""
     with commands.git_stream(["ls-tree", "-r", "-z", "-l", commit], budget, repo=repo) as stream:
@@ -102,6 +105,9 @@ def _entries(
                 size = record.split(maxsplit=4)[3]
                 key = (hashlib.sha256(record).digest(), int(size) if size.isdigit() else 0)
                 entries[key] += 1
+                paths.add(hashlib.sha256(record.partition(b"\t")[2]).digest())
+            if len(paths) != count:
+                refuse("snapshot_unsafe", _UNSAFE_NAME)
     return entries
 
 
@@ -135,7 +141,7 @@ def _changed(listing: bytes) -> tuple[str, ...]:
         try:
             names = [path.decode("utf-8") for path in paths]
         except UnicodeDecodeError:
-            refuse("snapshot_unsafe", "a file name can't be used here")
+            refuse("snapshot_unsafe", _UNSAFE_NAME)
         if status != b"D":
             changed.append(names[-1])
     return tuple(sorted(changed))
