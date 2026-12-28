@@ -14,11 +14,11 @@ import subprocess
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from enum import Enum, auto
 from pathlib import Path
 from typing import Protocol
 
 from evalwright.adapters.base import Harness, RunHandle, RunSpec, Trajectory, Usage, to_jsonl
+from evalwright.adapters.sandbox_gate import SandboxGate, SandboxState
 from evalwright.adapters.trajectory_counters import summarize
 from evalwright.cli.client import ClientError
 from evalwright.cli.launch import process_start_time
@@ -39,7 +39,8 @@ from evalwright.worker.folders import (
 
 _POLL_S = 1
 _RETRY_S = 5  # the wait before a call to the daemon is made again
-_GRACE_S = 10  # between SIGTERM and SIGKILL at the wall-clock cap
+_GRACE_S = 10  # between SIGTERM and SIGKILL when the runner ends a run
+_MAX_LINE = 1024 * 1024  # bytes of the stream's first line, without its line end
 
 # The output check that an attempt fails when its class outputs can't be staged safely.
 _ARTIFACT_UNSAFE = "artifact_unsafe"
@@ -107,14 +108,15 @@ def run_attempt(
 
     If the task has been cancelled by then, the harness isn't started and the outcome is
     ``cancelled``. If the task folder can't be made ready, the harness isn't started either and
-    the outcome is ``error``. Otherwise ``_classify`` judges how the run ended. A run that isn't
-    over at the wall-clock cap is stopped first. An ``ok`` run becomes an ``error`` if its class
-    outputs can't be staged safely.
+    the outcome is ``error``. Otherwise ``_classify`` judges how the run ended. A run is stopped
+    first if the task is cancelled, if ``run_spec`` asks for the sandbox and it isn't confirmed,
+    or if the run isn't over at the wall-clock cap. An ``ok`` run becomes an ``error`` if its
+    class outputs can't be staged safely.
 
     If the lease is lost while the harness runs, the harness is stopped, and there is no evidence
-    and no finish. An error or an interrupt while the harness runs stops the harness as well, and
-    is then raised. Any other error from the daemon or the harness is raised, and so is one that
-    leaves no valid evidence to send. Then the lease runs out.
+    and no finish. An error or an interrupt while the harness runs stops the harness as well, even
+    if more interrupts follow, and is then raised. Any other error from the daemon or the harness
+    is raised, and so is one that leaves no valid evidence to send. Then the lease runs out.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
@@ -150,18 +152,18 @@ def run_attempt(
     handle = harness.start(ctx.run_spec)
     try:
         end = _watch(ctx, harness, handle, daemon, clock, wait, cap_ms)
-        if end is _End.LEASE_LOST:
+        if end.lease_lost:
             harness.cancel(handle)
             return
     except BaseException:  # an interrupt too: nobody else would stop the harness
-        harness.cancel(handle)
+        _stop(harness, handle)
         raise
     scope = None
     if ctx.fixture:
         after = snapshot_scope(ctx.run_spec.task_dir)
         scope = {"schema": "scope.v1", "before": before, "after": after}
     result = harness.collect(handle)
-    trajectory = _sendable(harness.trajectory(handle), timed_out=end is _End.TIMED_OUT)
+    trajectory = _sendable(harness.trajectory(handle), timed_out=end.timed_out)
     outcome, error_code = _classify(end, trajectory.summary, result.exit_code)
     _finish(
         ctx,
@@ -178,12 +180,78 @@ def run_attempt(
     )
 
 
-class _End(Enum):
-    """Why the runner stopped watching a run."""
+def _stop(harness: Harness, handle: RunHandle) -> None:
+    """Stop the harness, even if that is interrupted.
 
-    OVER = auto()  # it ended without being stopped
-    TIMED_OUT = auto()  # it was stopped at the wall-clock cap, and is over
-    LEASE_LOST = auto()  # it may still go on
+    An interrupted ``cancel`` may not have sent SIGKILL yet, so it's called again without a grace
+    period. If ``cancel`` fails by itself, the lease runs out and the daemon stops what is left.
+    """
+    grace: dict[str, int] = {}
+    while True:
+        try:
+            harness.cancel(handle, **grace)
+            return
+        except Exception:
+            return
+        except BaseException:
+            grace = {"grace_s": 0}
+
+
+@dataclass
+class _End:
+    """Why the runner stopped watching a run. With nothing set, it ended without being stopped."""
+
+    lease_lost: bool = False  # it may still go on; in every other case it's over
+    cancelled: bool = False
+    sandbox_off: bool = False
+    timed_out: bool = False  # it was stopped at the wall-clock cap
+
+
+class _Sandbox:
+    """Whether the sandbox of a run is on, as the first line of the run's stream says.
+
+    Only ``look`` calls the gate, so all calls come from the thread that watches the run.
+    """
+
+    def __init__(self, stream: Path, clock: Clock) -> None:
+        self.off = False  # also set when it can't be found out
+        self._stream = stream
+        self._gate = SandboxGate(clock, self._turn_off)
+
+    def look(self, *, running: bool) -> None:
+        """Look at the stream, unless the answer is known. ``running`` was read before this."""
+        try:
+            if self.off or self._gate.state is SandboxState.PASSED:
+                return
+            line = self._first_line()
+            if line is None:
+                self._gate.poll()
+            else:
+                self._gate.feed(line)
+            if not running:
+                self._gate.close()
+        except Exception:  # not logged: its text may quote the stream
+            self.off = True
+
+    def _turn_off(self) -> None:
+        # Only a flag: an error while the harness is stopped must not come out of the gate.
+        self.off = True
+
+    def _first_line(self) -> bytes | None:
+        """The first line of the stream, or None while it isn't whole.
+
+        Raises ``ValueError`` if it's too long, and ``OSError`` if the stream can't be read.
+        """
+        try:
+            with self._stream.open("rb") as stream:
+                line = stream.readline(_MAX_LINE + 1)
+        except FileNotFoundError:
+            return None
+        if line.endswith(b"\n"):
+            return line
+        if len(line) > _MAX_LINE:
+            raise ValueError("the first line of the stream is too long")
+        return None
 
 
 def _sendable(trajectory: Trajectory, *, timed_out: bool) -> Trajectory:
@@ -200,9 +268,15 @@ def _classify(
 ) -> tuple[TerminalReason, str | None]:
     """The outcome and ``error_code`` of a run that is over, before its evidence is staged.
 
-    A timed-out run stays ``timeout`` even if its trajectory is incomplete.
+    A run that had no confirmed sandbox, was cancelled or timed out is judged by that alone, even
+    if its trajectory is incomplete. ``SANDBOX_OFF`` comes first: it was found before the cancel,
+    and the daemon has to record it. A cancelled task stays cancelled all the same.
     """
-    if end is _End.TIMED_OUT:
+    if end.sandbox_off:
+        return TerminalReason.ERROR, ErrorCode.SANDBOX_OFF.name
+    if end.cancelled:
+        return TerminalReason.CANCELLED, None
+    if end.timed_out:
         return TerminalReason.TIMEOUT, None
     complete = summary["complete"]
     if type(complete) is not int or complete != 1:  # as the daemon reads it: True isn't 1
@@ -305,39 +379,53 @@ def _watch(
 ) -> _End:
     """Send heartbeats until the harness has exited and its process group is gone.
 
-    If that isn't so at ``cap_ms``, on the monotonic clock, the harness is cancelled once and
-    then waited for. Returns as soon as the lease is lost.
+    The harness is cancelled once, and then waited for, if a heartbeat says that the task is
+    cancelled, if the sandbox isn't confirmed, or if the run isn't over at ``cap_ms``, on the
+    monotonic clock. No heartbeat follows the one that says the task is cancelled. Returns as
+    soon as the lease is lost.
     """
-    pgid_file = ctx.run_spec.task_dir / "run/harness.pgid"
+    run_dir = ctx.run_spec.task_dir / "run"
+    sandbox = _Sandbox(run_dir / "harness.jsonl", clock) if ctx.run_spec.sandbox else None
     group: tuple[int, int] | None = None
     next_ms = clock.monotonic_ms()
-    timed_out = False
+    end = _End()
+    stopped = False
     while True:
         # Read before the status: a harness that still runs then was running at this time.
         now_ms = clock.monotonic_ms()
-        # The status comes before the file: once the harness has exited, no file means no group.
+        # The status comes before the files: once the harness has exited, no group file means no
+        # group, and the stream gets no more lines.
         running = harness.status(handle).state == "running"
-        group = group or _read_pgid_file(pgid_file)
-        if group is not None and now_ms >= next_ms and not daemon.lease_ran_out():
+        group = group or _read_pgid_file(run_dir / "harness.pgid")
+        due = now_ms >= next_ms and not end.cancelled
+        if group is not None and due and not daemon.lease_ran_out():
             pgid, leader_started_at = group
             try:
-                daemon.heartbeat(harness_pgid=pgid, harness_started_at=leader_started_at)
+                result = daemon.heartbeat(harness_pgid=pgid, harness_started_at=leader_started_at)
+                end.cancelled = result.get("cancelled") is True
             except ClientError:
                 pass  # no reply: the run goes on until the lease has run out
             except EvalwrightError as error:
                 if error.code in _LOST_CODES:
-                    return _End.LEASE_LOST
+                    return _End(lease_lost=True)
                 raise
             next_ms = now_ms + 1000 * ctx.heartbeat_s
         if daemon.lease_ran_out():
-            return _End.LEASE_LOST
-        if not running and (group is None or _group_gone(*group)):
-            return _End.TIMED_OUT if timed_out else _End.OVER
-        if now_ms >= cap_ms and not timed_out:
-            timed_out = True
-            harness.cancel(handle, grace_s=_GRACE_S)
-        else:
-            wait(_POLL_S)
+            return _End(lease_lost=True)
+        if sandbox is not None and not end.cancelled:  # a cancelled run may have no first line
+            sandbox.look(running=running)
+            end.sandbox_off = sandbox.off
+        over = not running and (group is None or _group_gone(*group))
+        if not stopped:
+            stopped = end.cancelled or end.sandbox_off
+            if not stopped and not over and now_ms >= cap_ms:
+                stopped = end.timed_out = True
+            if stopped:
+                harness.cancel(handle, grace_s=_GRACE_S)
+                continue
+        if over:
+            return end
+        wait(_POLL_S)
 
 
 def _group_gone(pgid: int, started_at: int) -> bool:
