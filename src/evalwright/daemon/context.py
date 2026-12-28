@@ -12,6 +12,7 @@ from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.types import Attempt, Task
+from evalwright.daemon.selftests import endpoint_sha256
 from evalwright.security.endpoints import Endpoint, endpoints
 from evalwright.worker.runner import AttemptContext
 
@@ -73,6 +74,7 @@ def build_context(
         class_outputs=class_outputs,
         endpoint=attempt.endpoint,
         auth_path=endpoint.auth,
+        endpoint_sha256=endpoint_sha256(endpoint.harness, endpoint.env),
         policy_hash=harness.policy_hash(spec.allowed_tools, sandbox),
         harness_version=attempt.harness_version,
         runner_token=runner_token,

@@ -5,6 +5,7 @@ import sqlite3
 import stat
 from contextlib import closing
 from functools import partial
+from types import MappingProxyType
 
 import pytest
 
@@ -13,6 +14,7 @@ from evalwright.core.clock import FakeClock
 from evalwright.daemon.selftests import (
     NewerFailureError,
     SelfTestKey,
+    endpoint_sha256,
     latest_passed,
     newest_id,
     record,
@@ -22,7 +24,7 @@ from evalwright.daemon.selftests import (
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
-KEY = SelfTestKey("claude-max", "1.2.3", "ab" * 32, "subscription_login")
+KEY = SelfTestKey("claude-max", "1.2.3", "ab" * 32, "subscription_login", "ef" * 32)
 PASSING = SelfTestReport(True, '{"probes": [{"name": "é", "held": true}]}', 0.5)
 PASSING_BYTES = '{"probes":[{"held":true,"name":"é"}]}'.encode()
 FAILING = SelfTestReport(False, '{"probes": [{"name": "é", "held": false}]}', 0.5)
@@ -42,9 +44,33 @@ def store(tmp_path, clock):
 
 def rows(store):
     return store.conn.execute(
-        "SELECT endpoint, harness_version, policy_hash, auth_path, passed, report_sha256, "
-        "cost_usd, at FROM selftests ORDER BY id"
+        "SELECT endpoint, harness_version, policy_hash, auth_path, endpoint_sha256, passed, "
+        "report_sha256, cost_usd, at FROM selftests ORDER BY id"
     ).fetchall()
+
+
+@pytest.mark.parametrize(
+    ("env", "settings"),
+    [
+        ({}, '{"env":{},"harness":"claude_code"}'),
+        (
+            MappingProxyType({"EXAMPLE_B": "é", "EXAMPLE_A": ""}),  # as the config holds it
+            '{"env":{"EXAMPLE_A":"","EXAMPLE_B":"é"},"harness":"claude_code"}',
+        ),
+    ],
+    ids=["no-env", "env"],
+)
+def test_the_hash_of_an_endpoint_is_that_of_its_canonical_settings(env, settings):
+    assert endpoint_sha256("claude_code", env) == hashlib.sha256(settings.encode()).hexdigest()
+
+
+def test_settings_that_have_no_hash_are_not_in_the_error():
+    with pytest.raises(ValueError, match="isn't valid Unicode") as caught:
+        endpoint_sha256("claude_code", {"EXAMPLE_KEY": "marker\ud800"})
+    # A chained error would still hold the values, even if the traceback doesn't show it.
+    assert type(caught.value) is ValueError
+    assert (caught.value.__context__, caught.value.__cause__) == (None, None)
+    assert "marker" not in str(caught.value)
 
 
 def test_record_adds_one_row_and_saves_the_canonical_report(store, tmp_path):
@@ -60,13 +86,13 @@ def test_record_adds_one_row_and_saves_the_canonical_report(store, tmp_path):
 def test_a_failing_report_is_a_row_that_did_not_pass(store, tmp_path):
     record(store, *KEY, FAILING, 0.25, home=tmp_path)
     [row] = rows(store)
-    assert row[4] == 0
+    assert row[5] == 0
 
 
 def test_an_unreported_cost_is_null(store, tmp_path):
     record(store, *KEY, PASSING, None, home=tmp_path)
     [row] = rows(store)
-    assert row[6] is None
+    assert row[7] is None
 
 
 def test_the_same_report_twice_is_two_rows_and_one_file(store, tmp_path):
@@ -126,9 +152,9 @@ def test_a_pass_is_not_stored_after_a_newer_failure(store, tmp_path):
     record(store, *KEY, PASSING, 0.25, home=tmp_path)  # a newer pass doesn't undo the failure
     with pytest.raises(NewerFailureError):
         record(store, *KEY, PASSING, 0.25, home=tmp_path, after=after)
-    assert [row[4] for row in rows(store)] == [0, 1]
+    assert [row[5] for row in rows(store)] == [0, 1]
     record(store, *KEY, FAILING, 0.25, home=tmp_path, after=after)
-    assert [row[4] for row in rows(store)] == [0, 1, 0]
+    assert [row[5] for row in rows(store)] == [0, 1, 0]
 
 
 def test_a_pass_is_stored_after_an_older_failure(store, tmp_path):
@@ -155,6 +181,7 @@ def test_the_newest_row_is_the_one_inserted_last(store, clock, tmp_path, seconds
         {"harness_version": "1.2.4"},
         {"policy_hash": "cd" * 32},
         {"auth_path": "cloud_profile"},
+        {"endpoint_sha256": "cd" * 32},
     ],
     ids=lambda other: next(iter(other)),
 )

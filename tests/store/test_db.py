@@ -74,21 +74,36 @@ def test_connect_accepts_the_oldest_supported_sqlite(path, monkeypatch):
     db.connect(path).close()
 
 
-def test_migrate_brings_a_new_file_to_version_one(conn, path):
-    assert db.migrate(conn) == 1
-    assert _versions(conn) == [(1,)]
+def test_migrate_brings_a_new_file_to_the_newest_version(conn, path):
+    assert db.migrate(conn) == SCHEMA_VERSION
+    assert _versions(conn) == [(SCHEMA_VERSION,)]
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     other = db.connect(path)  # committed, so another connection sees it
     try:
-        assert _versions(other) == [(1,)]
+        assert _versions(other) == [(SCHEMA_VERSION,)]
     finally:
         other.close()
+
+
+def test_version_two_keeps_a_self_test_and_adds_an_empty_column(conn, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "SCHEMA_VERSION", 1)
+        assert db.migrate(conn) == 1
+    row = (7, "claude-max", "1.2.3", "ab" * 32, "subscription_login", 1, "cd" * 32, 0.5, 1000)
+    conn.execute("INSERT INTO selftests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+    conn.commit()
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 2)
+    assert db.migrate(conn) == 2
+    assert _versions(conn) == [(2,)]
+    selected = conn.execute("SELECT * FROM selftests")
+    assert selected.description[-1][0] == "endpoint_sha256"
+    assert selected.fetchall() == [(*row, None)]
 
 
 def test_a_second_migrate_changes_nothing(conn):
     db.migrate(conn)
     before = _schema(conn), _versions(conn)
-    assert db.migrate(conn) == 1
+    assert db.migrate(conn) == SCHEMA_VERSION
     assert (_schema(conn), _versions(conn)) == before
 
 
@@ -114,8 +129,8 @@ def test_migrate_skips_a_migration_another_connection_just_ran(conn, path, monke
         return version
 
     monkeypatch.setattr(db, "_stored_version", then_another_migrates)
-    assert db.migrate(conn) == 1
-    assert _versions(conn) == [(1,)]
+    assert db.migrate(conn) == SCHEMA_VERSION
+    assert _versions(conn) == [(SCHEMA_VERSION,)]
 
 
 def test_migrate_refuses_a_newer_database(conn):

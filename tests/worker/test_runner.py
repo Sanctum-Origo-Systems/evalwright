@@ -214,6 +214,7 @@ class Attempt:
             class_outputs=("review.md", "review.json"),
             endpoint="claude-max",
             auth_path="subscription_login",
+            endpoint_sha256="c" * 64,
             policy_hash="b" * 64,
             harness_version="1.2.3",
             runner_token=RUNNER_TOKEN,
@@ -1747,8 +1748,8 @@ def needs_sandbox(attempt: Attempt, *lines: str) -> Path:
 def selftest_rows(attempt: Attempt) -> list[tuple]:
     with closing(db.connect(attempt.ctx.db_path)) as conn:
         return conn.execute(
-            "SELECT endpoint, harness_version, policy_hash, auth_path, passed, report_sha256, "
-            "cost_usd, at FROM selftests ORDER BY id"
+            "SELECT endpoint, harness_version, policy_hash, auth_path, endpoint_sha256, passed, "
+            "report_sha256, cost_usd, at FROM selftests ORDER BY id"
         ).fetchall()
 
 
@@ -1769,7 +1770,7 @@ def assert_sandbox_off(attempt: Attempt, at: int) -> dict:
     assert [grace_s for _, grace_s in attempt.harness.cancels] == [10]
     assert attempt.client.times("worker.finish") == [at]
     sha256 = hashlib.sha256(b'{"attempt":41,"reason":"SANDBOX_OFF"}').hexdigest()
-    key = ("claude-max", "1.2.3", "b" * 64, "subscription_login")
+    key = ("claude-max", "1.2.3", "b" * 64, "subscription_login", "c" * 64)
     assert at_finish == [(*key, 0, sha256, 0.0, START + at)]
     assert selftest_rows(attempt) == at_finish
     return finish

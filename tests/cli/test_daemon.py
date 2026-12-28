@@ -36,7 +36,7 @@ from evalwright.store.repo import SqliteStore
 WAIT_SECONDS = 30
 MARKER = "marker-88c1"
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
-PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 1}
+PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 2}
 FOREGROUND = ["daemon", "--foreground"]
 BIN = Path(sys.executable).parent
 COMMAND = BIN / "evalwright"  # the real command

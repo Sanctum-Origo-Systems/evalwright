@@ -62,7 +62,8 @@ def pass_self_test(store: SqliteStore, config, version: str = "1.2.3") -> None:
     """Record a passing self-test of ``ReviewHarness`` for the config's first endpoint."""
     endpoint = config.data["endpoints"][0]
     policy_hash = ReviewHarness().policy_hash(class_spec("mr_review").allowed_tools, False)
-    key = (endpoint["id"], version, policy_hash, endpoint["auth"])
+    settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
+    key = (endpoint["id"], version, policy_hash, endpoint["auth"], settings)
     selftests.record(store, *key, PASSING, None, home=config.home)
 
 

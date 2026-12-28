@@ -6,24 +6,26 @@ clock and the start of the runner's process are fake.
 
 import hashlib
 import json
+from contextlib import closing
 from functools import partial
-from pathlib import Path
 
 import pytest
 from task_daemon import NOW, serve
 
-from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
+from evalwright.adapters.base import SelfTestReport, Trajectory, Usage
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.classes import loader
 from evalwright.classes.loader import ClassSpec, class_spec
+from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
-from evalwright.daemon import selftests
+from evalwright.daemon import context, selftests
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.preflight import Preflight, SelfTestCheck, selftest_present
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
-from evalwright.worker.runner import AttemptContext, run_attempt
+from evalwright.store import db
+from evalwright.worker.runner import run_attempt
 
 PARSED_ONLY = "research"
 SANDBOXED = "builds"  # a class made up for these tests: no built-in one lists Bash
@@ -31,6 +33,12 @@ SANDBOXED_SPEC = ClassSpec(("Read", "Write", "Bash(python3 *)"), 5, 45, "Build i
 VERSION = "1.2.3"
 SANDBOX_IS_OFF = '{"type":"system","subtype":"init","sandbox_enabled":false}'
 PASSING = SelfTestReport(True, '{"probes": []}', 0.5)
+MARKER = "marker-6d0f"
+ENV = {"EXAMPLE_BASE_URL": "http://endpoint.invalid", "EXAMPLE_REGION": "fictitious-1"}
+KEYS = (
+    "SELECT endpoint, harness_version, policy_hash, auth_path, endpoint_sha256, passed "
+    "FROM selftests ORDER BY id"
+)
 
 
 class Harness(FakeHarness):
@@ -67,6 +75,7 @@ class World:
         self.harness = Harness(self.clock)
         self.spawner = FakeSpawner(self.clock)
         [endpoint] = daemon.config.data["endpoints"]
+        self.settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
         self.check = partial(
             selftest_present, store=self.store, endpoint=endpoint, harness=self.harness
         )
@@ -85,7 +94,8 @@ class World:
 
     def key(self, class_, *, sandbox):
         policy_hash = self.harness.policy_hash(class_spec(class_).allowed_tools, sandbox)
-        return SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login")
+        auth = "subscription_login"
+        return SelfTestKey("claude-max", VERSION, policy_hash, auth, self.settings)
 
     def passes(self, key):
         """Record a passing self-test for ``key``, a minute after what came before."""
@@ -108,39 +118,17 @@ class World:
     def run(self):
         """Do what the last started runner does: run its attempt to the end."""
         task, attempt, runner_token, bridge_token = self.spawner.spawns[-1]
-        spec = class_spec(task.class_)
-        sandbox = task.class_ == SANDBOXED
         task_dir = self.home / "tasks" / str(task.id)
         for folder in ("artifacts", "work", "run"):
             (task_dir / folder).mkdir(parents=True)
         (self.home / "evidence").mkdir(exist_ok=True)
-        ctx = AttemptContext(
-            attempt_id=attempt.id,
-            attempt_uid=attempt.uid,
-            n=attempt.n,
-            home=self.home,
-            db_path=self.daemon.config.db_path(),
-            run_spec=RunSpec(
-                task_dir=task_dir,
-                prompt=spec.prompt_template,
-                turn_cap=spec.turn_cap,
-                allowed_tools=spec.allowed_tools,
-                endpoint_env={},
-                mcp_config=task_dir / "run/mcp.json",
-                sandbox=sandbox,
-                evidence_dir=Path(attempt.evidence_dir),
-            ),
-            fixture=False,
-            class_outputs=("review.md",),
-            endpoint=attempt.endpoint,
-            auth_path="subscription_login",
-            policy_hash=self.harness.policy_hash(spec.allowed_tools, sandbox),
-            harness_version=attempt.harness_version,
-            runner_token=runner_token,
-            bridge_token=bridge_token,
-            wall_clock_s=900,
-            lease_ttl_s=1500,
-            heartbeat_s=60,
+        ctx = context.build_context(
+            task,
+            attempt,
+            runner_token,
+            bridge_token,
+            config=self.daemon.config,
+            harness=self.harness,
         )
         run_attempt(ctx, self.harness, self, self.clock, self.clock.advance)
         return attempt.id
@@ -159,11 +147,30 @@ class World:
             self.scheduler.tick()
 
 
-@pytest.fixture
-def world(short_tmp, monkeypatch):
+@pytest.fixture(autouse=True)
+def classes(monkeypatch):
+    """The made-up class, and what a run of either class writes."""
     monkeypatch.setitem(loader._BUILT_IN, SANDBOXED, SANDBOXED_SPEC)
+    for class_ in (PARSED_ONLY, SANDBOXED):
+        monkeypatch.setitem(context._CLASS_OUTPUTS, class_, ("review.md",))
+
+
+@pytest.fixture
+def world(short_tmp):
     with serve(short_tmp) as daemon:
         yield World(daemon)
+
+
+def configure(home, **changes):
+    """Write a config with one endpoint: the default one, with ``changes``."""
+    endpoint = {
+        "id": "claude-max",
+        "harness": "claude_code",
+        "auth": "subscription_login",
+        "labels": ["public"],
+    }
+    config = {"endpoints": [endpoint | changes]}
+    (home / "config.yaml").write_text(json.dumps(config))  # JSON is YAML too
 
 
 def assert_refused(world, class_=PARSED_ONLY):
@@ -231,6 +238,7 @@ def test_a_pass_for_another_key_does_not_count(world):
         {"harness_version": "1.2.4"},
         {"policy_hash": "cd" * 32},
         {"auth_path": "cloud_profile"},
+        {"endpoint_sha256": "cd" * 32},
     ):
         world.passes(key._replace(**other))
     assert_refused(world)
@@ -246,14 +254,7 @@ def test_a_pass_for_another_key_does_not_count(world):
     ids=["version", "endpoint", "auth"],
 )
 def test_the_key_is_that_of_the_harness_and_the_config(short_tmp, installed, configured, needed):
-    endpoint = {
-        "id": "claude-max",
-        "harness": "claude_code",
-        "auth": "subscription_login",
-        "labels": ["public"],
-    }
-    config = {"endpoints": [endpoint | configured]}
-    (short_tmp / "config.yaml").write_text(json.dumps(config))  # JSON is YAML too
+    configure(short_tmp, **configured)
     with serve(short_tmp) as daemon:
         world = World(daemon)
         world.harness.installed = installed
@@ -262,6 +263,99 @@ def test_the_key_is_that_of_the_harness_and_the_config(short_tmp, installed, con
         assert_refused(world)
         world.passes(key._replace(**needed))
         assert world.dispatch(PARSED_ONLY).state is TaskState.RUNNING
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"env": ENV | {"EXAMPLE_REGION": "fictitious-2"}},
+        {"env": {"EXAMPLE_BASE_URL": "http://endpoint.invalid", "EXAMPLE_ZONE": "fictitious-1"}},
+        {"env": ENV | {"EXAMPLE_ADDED": ""}},
+        {"env": {"EXAMPLE_BASE_URL": "http://endpoint.invalid"}},
+        {"harness": "other"},
+    ],
+    ids=["value", "name", "one-more", "one-less", "harness"],
+)
+def test_changed_settings_of_the_endpoint_need_a_new_self_test(short_tmp, changed):
+    before = {"env": ENV}
+    configure(short_tmp, **before)
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        world.passes(world.key(PARSED_ONLY, sandbox=False))
+    configure(short_tmp, **(before | changed))
+    with serve(short_tmp) as daemon:
+        assert_refused(World(daemon))
+    configure(short_tmp, **before)  # the pass is still that of the old settings
+    with serve(short_tmp) as daemon:
+        assert World(daemon).dispatch(PARSED_ONLY).state is TaskState.RUNNING
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"env": ENV}, {"env": dict(reversed(ENV.items()))}),
+        ({"env": ENV}, {"env": ENV, "labels": ["private", "public"]}),
+        ({"env": ENV}, {"env": ENV, "classes": [PARSED_ONLY]}),
+        ({}, {"env": {}}),
+        ({"env": {}}, {}),
+    ],
+    ids=["order", "labels", "classes", "none-to-empty", "empty-to-none"],
+)
+def test_a_pass_still_counts_after_a_change_of_anything_else(short_tmp, before, after):
+    configure(short_tmp, **before)
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        world.passes(world.key(PARSED_ONLY, sandbox=False))
+    configure(short_tmp, **after)
+    with serve(short_tmp) as daemon:
+        assert World(daemon).dispatch(PARSED_ONLY).state is TaskState.RUNNING
+
+
+def test_a_pass_from_before_the_settings_were_stored_does_not_count(short_tmp, monkeypatch):
+    tools = class_spec(PARSED_ONLY).allowed_tools
+    policy_hash = Harness(FakeClock(NOW)).policy_hash(tools, False)
+    old = ("claude-max", VERSION, policy_hash, "subscription_login")
+    with (
+        monkeypatch.context() as patch,
+        closing(db.connect(short_tmp / "evalwright.db")) as conn,
+    ):
+        patch.setattr(db, "SCHEMA_VERSION", 1)
+        assert db.migrate(conn) == 1
+        conn.execute(
+            "INSERT INTO selftests (endpoint, harness_version, policy_hash, auth_path, passed, "
+            "report_sha256, at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+            (*old, "ab" * 32, NOW),
+        )
+        conn.commit()
+    with serve(short_tmp) as daemon:  # it migrates the database
+        world = World(daemon)
+        key = world.key(PARSED_ONLY, sandbox=False)
+        assert key[:4] == old
+        assert world.rows(KEYS) == [(*old, None, 1)]
+        assert_refused(world)
+        world.passes(key)
+        assert world.dispatch(PARSED_ONLY).state is TaskState.RUNNING
+
+
+def test_no_value_of_the_env_is_stored_or_logged(short_tmp, capsys):
+    configure(short_tmp, env={"EXAMPLE_KEY": MARKER})
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        assert_refused(world, SANDBOXED)
+        key = world.key(SANDBOXED, sandbox=True)
+        world.passes(key)
+        assert world.dispatch(SANDBOXED).state is TaskState.RUNNING
+        world.run()
+        [run] = world.harness.runs
+        assert run.endpoint_env == {"EXAMPLE_KEY": MARKER}  # so it could have been stored
+        assert world.rows(KEYS) == [(*key, 1), (*key, 0)]
+        assert_refused(world, SANDBOXED)
+        stored = "\n".join(world.conn.iterdump())
+        assert key.endpoint_sha256 in stored
+        assert MARKER not in stored
+    files = [path for path in short_tmp.rglob("*") if path.is_file()]
+    assert [path.name for path in files if MARKER.encode() in path.read_bytes()] == ["config.yaml"]
+    assert MARKER not in "".join(capsys.readouterr())
 
 
 def test_a_harness_updated_after_the_dispatch_is_not_started(world):
@@ -314,8 +408,8 @@ def test_a_run_without_its_sandbox_blocks_the_next_dispatch(world):
 
     report = json.dumps({"attempt": attempt_id, "reason": "SANDBOX_OFF"}, separators=(",", ":"))
     [_, added] = world.rows(
-        "SELECT endpoint, harness_version, policy_hash, auth_path, passed, cost_usd, "
-        "report_sha256, at FROM selftests ORDER BY id"
+        "SELECT endpoint, harness_version, policy_hash, auth_path, endpoint_sha256, passed, "
+        "cost_usd, report_sha256, at FROM selftests ORDER BY id"
     )
     assert added == (*key, 0, 0.0, hashlib.sha256(report.encode()).hexdigest(), NOW + 60)
 

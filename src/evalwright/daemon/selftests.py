@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -27,10 +27,26 @@ class SelfTestKey(NamedTuple):
     harness_version: str
     policy_hash: str
     auth_path: str  # the endpoint's ``auth``
+    endpoint_sha256: str  # of its settings, from the function of that name
 
 
 class NewerFailureError(Exception):
     """A failure for the same key was stored while a passing result waited for its row."""
+
+
+def endpoint_sha256(harness: str, env: Mapping[str, str]) -> str:
+    """The hash of an endpoint's settings: its ``harness`` and its ``env``, empty if it has none.
+
+    Raises ``ValueError``, which holds no value of ``env``, for text that has no UTF-8 form.
+    """
+    try:
+        # dict(): JSON has no form for the read-only mappings of the config.
+        data = canonical({"env": dict(env), "harness": harness})
+    except UnicodeEncodeError:
+        data = None
+    if data is None:  # raised out here: the original error holds every value
+        raise ValueError("the endpoint's harness or env has text that isn't valid Unicode")
+    return hashlib.sha256(data).hexdigest()
 
 
 def record(
@@ -39,6 +55,7 @@ def record(
     harness_version: str,
     policy_hash: str,
     auth_path: str,
+    endpoint_sha256: str,
     report: SelfTestReport,
     cost_usd: float | None,
     *,
@@ -55,7 +72,7 @@ def record(
     sha256 = hashlib.sha256(data).hexdigest()
     # The file first, so that no row names a report that isn't there.
     _save(home / "selftest" / f"{sha256}.json", data)
-    key = SelfTestKey(endpoint, harness_version, policy_hash, auth_path)
+    key = SelfTestKey(endpoint, harness_version, policy_hash, auth_path, endpoint_sha256)
     _add_row(store, key, passed=report.passed, report_sha256=sha256, cost_usd=cost_usd, after=after)
 
 
@@ -118,7 +135,7 @@ def latest_passed(store: SqliteStore, key: SelfTestKey) -> bool:
     # By ID and not by time: a clock that was set back must not hide a later failure.
     row = store.conn.execute(
         "SELECT passed FROM selftests WHERE endpoint = ? AND harness_version = ? "
-        "AND policy_hash = ? AND auth_path = ? ORDER BY id DESC LIMIT 1",
+        "AND policy_hash = ? AND auth_path = ? AND endpoint_sha256 = ? ORDER BY id DESC LIMIT 1",
         tuple(key),
     ).fetchone()
     return row is not None and row[0] == 1
@@ -139,7 +156,8 @@ def _add_row(
             raise NewerFailureError("a failure for the same key was stored in the meantime")
         store.conn.execute(
             "INSERT INTO selftests (endpoint, harness_version, policy_hash, auth_path, "
-            "passed, report_sha256, cost_usd, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "endpoint_sha256, passed, report_sha256, cost_usd, at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (*key, int(passed), report_sha256, cost_usd, store.clock.now()),
         )
 
@@ -148,7 +166,8 @@ def _failed_since(store: SqliteStore, key: SelfTestKey, after: int) -> bool:
     """Whether exactly this key has a failing row with an ID higher than ``after``."""
     row = store.conn.execute(
         "SELECT 1 FROM selftests WHERE endpoint = ? AND harness_version = ? "
-        "AND policy_hash = ? AND auth_path = ? AND passed = 0 AND id > ? LIMIT 1",
+        "AND policy_hash = ? AND auth_path = ? AND endpoint_sha256 = ? AND passed = 0 "
+        "AND id > ? LIMIT 1",
         (*key, after),
     ).fetchone()
     return row is not None
