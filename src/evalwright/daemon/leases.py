@@ -14,6 +14,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
+from evalwright.adapters.base import open_run_file
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
@@ -37,6 +38,10 @@ from evalwright.store.repo import (
 # Both count from ``stop_started_at``.
 _KILL_AFTER_S = 30
 _STUCK_AFTER_S = 90
+
+# The largest ID of a process or process group that the system's type for them holds.
+MAX_PID = 2**31 - 1
+_MAX_PGID_FILE_BYTES = 4096  # far more than the launcher writes
 
 _LEASE_COLUMNS = ", ".join(field.name for field in fields(Lease))
 
@@ -169,6 +174,8 @@ class Leases:
         # The delay after attempt 1, after attempt 2 and so on. The config may list spare ones.
         delays = scheduler["backoff_minutes"][: scheduler["retries"]]
         self._backoff_s = {n: 60 * minutes for n, minutes in enumerate(delays, start=1)}
+        # By attempt ID, the type of the failure logged last, until its lease can be checked again.
+        self._logged: dict[int, type[Exception]] = {}
 
     def heartbeat(
         self,
@@ -224,7 +231,8 @@ class Leases:
 
         What the spawner or the harness's file raises for one lease is logged, and the others are
         still handled. That lease isn't released on such a call, as its processes may still run.
-        An error from the store is raised.
+        A lease that fails in the same way on every call is logged once. An error from the store
+        is raised.
         """
         for lease in self._select("expires_at <= ? AND stop_started_at IS NULL", now):
             self._end_attempt(lease, now, spawner)
@@ -240,8 +248,8 @@ class Leases:
         failures = []
         with _collect(failures):
             alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
+        self._report(lease, failures)
         if failures:  # the terminal reason isn't known, so a later call ends the attempt
-            _log_failure(lease, failures)
             return
         reason = TerminalReason.LEASE_LOST if alive else TerminalReason.WORKER_LOST
         with transaction(self._conn):
@@ -291,6 +299,7 @@ class Leases:
         if group_gone:
             self._record_group_gone(lease, now)
         if pid is None and pgid is None and not failures:
+            self._report(lease, failures)
             self._release(lease)
             return
         stopping_s = now - lease.stop_started_at
@@ -302,10 +311,23 @@ class Leases:
                 # ProcessLookupError: it has just exited.
                 with _collect(failures), contextlib.suppress(ProcessLookupError):
                     spawner.signal(target, sig, group)
-        if failures:
-            _log_failure(lease, failures)
+        self._report(lease, failures)
         if stopping_s >= _STUCK_AFTER_S:
             self._mark_stuck(lease, now, pid, pgid)
+
+    def _report(self, lease: Lease, failures: list[Exception]) -> None:
+        """Log one line with the first failure's type, unless it is the one logged last.
+
+        Without a failure the lease could be checked, so the next one is logged again.
+        """
+        if not failures:
+            self._logged.pop(lease.attempt_id, None)
+            return
+        kind = type(failures[0])
+        if self._logged.get(lease.attempt_id) is not kind:
+            self._logged[lease.attempt_id] = kind
+            # Only the type: the message may hold a path.
+            log(f"lease of attempt {lease.attempt_id} failed: {kind.__name__}")
 
     def _look_at_group(self, lease: Lease, spawner: Spawner) -> tuple[int | None, bool]:
         """The attempt's harness group if it is alive, and whether it was seen gone just now.
@@ -340,16 +362,14 @@ class Leases:
     def _recorded_group(self, lease: Lease) -> tuple[int, int] | None:
         """The harness group's ID and its leader's start time, from the lease or else the file.
 
-        Raises ``OSError`` or ``UnicodeDecodeError`` if there is a file that can't be read: it may
-        be the launcher's, so it doesn't count as missing.
+        Raises ``OSError`` or ``UnicodeDecodeError`` if there is a file that can't be read, or
+        something else in its place: a harness may have started, so it doesn't count as missing.
         """
         if lease.harness_pgid is not None and _may_be_harness(lease.harness_pgid):
             return lease.harness_pgid, lease.harness_started_at
         path = self._home / "tasks" / str(lease.task_id) / "run" / "harness.pgid"
-        try:
-            recorded = _parse_pgid(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
+        data = _read_if_short(path)
+        recorded = None if data is None else _parse_pgid(data.decode("utf-8"))
         return recorded if recorded and _may_be_harness(recorded[0]) else None
 
     def _release(self, lease: Lease) -> None:
@@ -441,17 +461,34 @@ def _may_be_harness(pgid: int) -> bool:
     """False for an ID that must never be signalled as a group, whoever recorded it.
 
     To ``kill``, group 0 is the caller's own and group 1 is every process. The runner is in the
-    daemon's group, so that one is never a harness's either.
+    daemon's group, so that one is never a harness's either. No group has an ID above ``MAX_PID``.
     """
-    return pgid > 1 and pgid != os.getpgrp()
+    return 1 < pgid <= MAX_PID and pgid != os.getpgrp()
 
 
 def _read_pgid_file(path: Path) -> tuple[int, int] | None:
-    """What ``_parse_pgid`` finds in the file, or None if it is missing or isn't ASCII."""
+    """What ``_parse_pgid`` finds in the file, or None if it is missing, too long or not ASCII.
+
+    Raises ``OSError`` if it can't be read or isn't a regular file.
+    """
+    data = _read_if_short(path)
     try:
-        return _parse_pgid(path.read_text(encoding="ascii"))
-    except (FileNotFoundError, UnicodeDecodeError):
+        return None if data is None else _parse_pgid(data.decode("ascii"))
+    except UnicodeDecodeError:
         return None
+
+
+def _read_if_short(path: Path) -> bytes | None:
+    """The content of a pgid file, or None if it is missing or too long to be the launcher's.
+
+    Never blocks. Raises ``OSError`` if it can't be read or isn't a regular file.
+    """
+    try:
+        with open_run_file(path) as file:
+            data = file.read(_MAX_PGID_FILE_BYTES + 1)  # the extra byte tells that it's too long
+    except FileNotFoundError:
+        return None
+    return data if len(data) <= _MAX_PGID_FILE_BYTES else None
 
 
 def _parse_pgid(text: str) -> tuple[int, int] | None:
@@ -480,8 +517,3 @@ def _collect(failures: list[Exception]) -> Iterator[None]:
         yield
     except Exception as error:
         failures.append(error)
-
-
-def _log_failure(lease: Lease, failures: list[Exception]) -> None:
-    """Log one line for the lease, with the first failure's type. Its message may hold a path."""
-    log(f"lease of attempt {lease.attempt_id} failed: {type(failures[0]).__name__}")
