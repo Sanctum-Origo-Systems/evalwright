@@ -566,12 +566,12 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
    isn't a regular file directly there, is over 1 MiB or would bring them over 4 MiB in total fails
    the output check `artifact_unsafe`, and no part of it is kept. Then copy the runner's files to `artifacts/`
    for reading: unlink what's there and create the file with `O_EXCL | O_NOFOLLOW`.
-2. Only now is the outcome known: write `run.json` there and copy it the same way. Then run the
+2. Now that the outcome is known, write `run.json` and copy it the same way. Then run the
    graders on the evidence and do the same with `grades.json`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
 **`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the token
-table in [worker.finish](#workerfinish): a runner token that belongs to `params.attempt_id`. A scope failure never reaches step 1.
+table in [worker.finish](#workerfinish): a runner token that belongs to `params.attempt_id`.
 
 1. **Replay check, read-only.** A stored row for `(attempt_id, idempotency_key)` is returned as
    it was, with no lease check and no writes, except one `finish_conflict` audit row when the
