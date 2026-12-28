@@ -69,6 +69,9 @@ class Daemon:
 
     ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
+    ``after_call`` is called with the method's name after each request that gets a ``result``, just
+    before that is sent. It runs in the connection's thread, so it must not block or raise.
+
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID and
     exactly as sent. It is kept nowhere else, and only until ``drop_ended_statuses`` finds that the
     attempt has ended.
@@ -82,12 +85,14 @@ class Daemon:
         *,
         peer_uid: Callable[[socket.socket], int] = peer.peer_uid,
         drivers: Sequence[SourceDriver] = DRIVERS,
+        after_call: Callable[[str], None] | None = None,
     ) -> None:
         self._config = config
         self._store = store
         self._clock = clock
         self._peer_uid = peer_uid
         self._drivers = drivers
+        self._after_call = after_call
         self.statuses: dict[int, str] = {}
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
@@ -261,7 +266,11 @@ class Daemon:
             if error and error["code"] in _REFUSALS:
                 meta = {"reason": _REFUSALS[error["code"]]} | _call_meta(line)
                 self._audit_refusal(_actor(caller), meta)
-            return json.dumps(response, allow_nan=False).encode() + b"\n"
+            answer = json.dumps(response, allow_nan=False).encode() + b"\n"
+            # Not after the answer is sent: the call has had its effect even if the client is gone.
+            if self._after_call is not None and "result" in response:
+                self._after_call(_method(line))
+            return answer
         except Exception as bug:
             # Neither the message nor the params, which may be private.
             log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
@@ -385,7 +394,12 @@ def _call_meta(line: bytes) -> dict[str, object]:
     return meta
 
 
+def _method(line: bytes) -> str:
+    """The method that a request which parsed asks for. It may be any text."""
+    return json.loads(line.decode("utf-8"))["method"]
+
+
 def _log_name(line: bytes) -> str:
     """What the log calls a request that parsed: its method, if that is a known name."""
-    name = json.loads(line.decode("utf-8"))["method"]
+    name = _method(line)
     return name if rpc.is_known(name) else "an unknown method"

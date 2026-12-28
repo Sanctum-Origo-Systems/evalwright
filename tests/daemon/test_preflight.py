@@ -213,7 +213,7 @@ def _tick(home, checks, url=URL):
             spawner,
             endpoint="fake",
             harness="fake",
-            harness_version="1",
+            harness_version=lambda: "1",
             rng=random.Random(0).randbytes,
         )
         scheduler.tick()

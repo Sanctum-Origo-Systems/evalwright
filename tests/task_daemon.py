@@ -8,7 +8,7 @@ import json
 import socket
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest import mock
@@ -68,7 +68,12 @@ class TaskDaemon:
 
 
 @contextmanager
-def serve(home: Path, *, drivers: Sequence[SourceDriver] | None = None) -> Iterator[TaskDaemon]:
+def serve(
+    home: Path,
+    *,
+    drivers: Sequence[SourceDriver] | None = None,
+    after_call: Callable[[str], None] | None = None,
+) -> Iterator[TaskDaemon]:
     """Serve on ``home`` until the block ends, by default with only the fixture driver.
 
     What the daemon registers is gone afterwards. The home stays, and can be served again.
@@ -86,6 +91,7 @@ def serve(home: Path, *, drivers: Sequence[SourceDriver] | None = None) -> Itera
             SqliteStore(conn, clock),
             clock,
             drivers=(fixture_driver(),) if drivers is None else drivers,
+            after_call=after_call,
         )
         ready = threading.Event()
         thread = threading.Thread(

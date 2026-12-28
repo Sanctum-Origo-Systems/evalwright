@@ -75,7 +75,7 @@ class World:
             self.spawner,
             endpoint=endpoint["id"],
             harness=self.harness.name,
-            harness_version=VERSION,
+            harness_version=lambda: VERSION,
             rng=lambda size: hashlib.shake_256(str(next(calls)).encode()).digest(size),
         )
 

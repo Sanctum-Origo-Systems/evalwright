@@ -68,6 +68,8 @@ def daemon_command(home, clock):
     with (
         mock.patch.object(main_module, "Daemon", Watched),
         mock.patch.object(main_module, "SystemClock", lambda: clock),
+        # The scheduler of ``Queue`` takes its place, and ticks only when a test says so.
+        mock.patch.object(main_module, "SchedulerLoop"),
         # Only the main thread may set signal handlers.
         mock.patch.object(main_module, "_on_stop_signals", lambda stop: nullcontext()),
         mock.patch.object(rpc, "_methods", dict(rpc._methods)),
@@ -150,7 +152,7 @@ class Queue:
             self.spawner,
             endpoint="fake",
             harness="fake",
-            harness_version="1.2.3",
+            harness_version=lambda: "1.2.3",
             rng=self._rng,
         )
 

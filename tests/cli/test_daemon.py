@@ -1,6 +1,7 @@
 """``evalwright daemon --foreground`` (FR-6a), mostly as a real process on a ``short_tmp`` home."""
 
 import errno
+import fcntl
 import os
 import select
 import selectors
@@ -11,18 +12,28 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
+import loop_processes
 import pytest
+from loop_processes import FETCHING, ReviewHarness, pass_self_test
 
 import evalwright
+from evalwright.classes import loader
+from evalwright.classes.loader import ClassSpec
 from evalwright.cli import main as main_module
 from evalwright.cli.client import call
 from evalwright.cli.main import build_parser, main
+from evalwright.config.load import load
+from evalwright.core.clock import SystemClock
 from evalwright.daemon import rpc
 from evalwright.daemon.server import Daemon
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore
 
 WAIT_SECONDS = 30
+MARKER = "marker-88c1"
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
 PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 1}
 FOREGROUND = ["daemon", "--foreground"]
@@ -83,7 +94,7 @@ def no_socket_use(monkeypatch):
 def run_steps(short_tmp, monkeypatch):
     """Run the daemon in this process, calling one of ``steps`` right before each wait."""
 
-    def run(*steps):
+    def run(*steps, **options):
         left = list(steps)
 
         class Selector(selectors.DefaultSelector):
@@ -95,11 +106,21 @@ def run_steps(short_tmp, monkeypatch):
                 return ready
 
         monkeypatch.setattr(selectors, "DefaultSelector", Selector)
-        code = main([*FOREGROUND, "--home", str(short_tmp)])
+        code = _run_to_the_end(short_tmp, **options)
         assert left == [], "the serve loop ended early"
         return code
 
     return run
+
+
+def _run_to_the_end(home: Path, **options) -> int:
+    """Run the daemon in this process, and return once the thread of its scheduler has ended too."""
+    code = main([*FOREGROUND, "--home", str(home)], **options)
+    for thread in threading.enumerate():
+        if thread.name == "evalwright-scheduler":
+            thread.join(WAIT_SECONDS)
+            assert not thread.is_alive(), "the scheduler did not stop"
+    return code
 
 
 def _long_home(folder: Path) -> Path:
@@ -257,7 +278,7 @@ def test_a_signal_whose_handler_has_not_run_ends_the_wait_of_a_shortage(
         monkeypatch.setattr(Daemon, "shutdown", lambda self: None)  # what the handler calls
         monkeypatch.setattr(socket.socket, "accept", fail)
         monkeypatch.setattr(selectors, "DefaultSelector", Selector)
-        code = main([*FOREGROUND, "--home", str(short_tmp)])
+        code = _run_to_the_end(short_tmp)
         returned_at = time.monotonic()
 
     assert code == 0
@@ -303,3 +324,153 @@ def test_the_command_puts_the_handlers_and_the_wakeup_fd_back(run_steps):
             after = signal.set_wakeup_fd(original)
         assert after == sender.fileno()
     assert [signal.getsignal(signum) for signum in signums] == handlers
+
+
+# The scheduler
+
+
+BASH = ClassSpec(("Read", "Bash"), 5, 45, "Review it.", True)  # refused: it claims parsed_only
+ENTRY = "id: one, harness: claude_code, auth: cloud_profile, labels: [public]"
+
+
+@pytest.mark.parametrize(
+    ("config", "classes", "named"),
+    [
+        ("endpoints: []", {}, "endpoints is empty"),
+        (f"endpoints: [{{ {ENTRY}, env: {{ GITLAB_TOKEN: {MARKER} }} }}]", {}, "GITLAB_TOKEN"),
+        (f"endpoints: [{{ {ENTRY.replace('claude_code', 'other')} }}]", {}, "endpoints[0].harness"),
+        ("", {"research": BASH}, "research"),
+    ],
+    ids=["no-endpoint", "refused-variable", "unknown-harness", "refused-class"],
+)
+def test_what_would_fail_every_attempt_stops_the_start(
+    short_tmp, monkeypatch, capsys, no_socket_use, config, classes, named
+):
+    (short_tmp / "config.yaml").write_text(config)
+    for name, spec in classes.items():
+        monkeypatch.setitem(loader._BUILT_IN, name, spec)
+    assert main([*FOREGROUND, "--home", str(short_tmp)]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert len(err.splitlines()) == 1
+    assert named in err
+    assert MARKER not in err
+    assert no_socket_use == []
+    assert os.listdir(short_tmp) == ["config.yaml"]
+
+
+def test_the_loop_runs_while_the_daemon_serves(short_tmp, run_steps, monkeypatch):
+    config = f"scheduler: {{ tick_seconds: 7 }}\ndb: {short_tmp}/x.db"
+    (short_tmp / "config.yaml").write_text(config)
+    events, daemons = [], []
+    has_run = threading.Event()
+
+    class Recorded(Daemon):
+        def __init__(self, *args, after_call, **options):
+            super().__init__(*args, after_call=after_call, **options)
+            self.after_call = after_call
+            daemons.append(self)
+
+    class Loop:
+        def __init__(self, opener, tick_seconds, *, db_path, after_tick):
+            assert (tick_seconds, db_path) == (7, short_tmp / "x.db")
+            assert after_tick == daemons[0].drop_ended_statuses
+
+        def run(self):
+            assert threading.current_thread().daemon
+            events.append("run" if (short_tmp / "evalwright.sock").exists() else "too early")
+            has_run.set()
+
+        def wake(self):
+            events.append("wake")
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(main_module, "Daemon", Recorded)
+    monkeypatch.setattr(main_module, "SchedulerLoop", Loop)
+    monkeypatch.setattr(
+        main_module, "revoke_finished_attempts", lambda conn, clock: events.append("revoke")
+    )
+
+    def end():
+        assert has_run.wait(WAIT_SECONDS)
+        for method in ("task.add", "daemon.ping", "worker.heartbeat", "worker.finish"):
+            events.append(method)
+            daemons[0].after_call(method)
+        signal.raise_signal(signal.SIGTERM)
+
+    assert run_steps(end) == 0
+    expected = ["task.add", "wake", "daemon.ping", "worker.heartbeat", "worker.finish", "wake"]
+    assert events == ["revoke", "run", *expected, "stop"]
+
+
+def test_a_daemon_with_an_empty_queue_leaves_the_harness_alone(run_steps, monkeypatch, capsys):
+    ticked = threading.Event()
+    monkeypatch.setattr(Daemon, "drop_ended_statuses", lambda self: ticked.set())
+    harness = ReviewHarness()
+
+    def end():
+        assert ticked.wait(WAIT_SECONDS)
+        signal.raise_signal(signal.SIGTERM)
+
+    assert run_steps(end, harness=harness) == 0
+    assert harness.calls == []
+    assert capsys.readouterr() == ("evalwright daemon ready\n", "")
+
+
+def test_sigterm_during_a_fetch_ends_the_daemon_and_the_next_one_resets_the_task(short_tmp):
+    (short_tmp / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
+    (short_tmp / "tasks").mkdir()
+    command = [sys.executable, loop_processes.__file__, "daemon", *FOREGROUND]
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    processes = []
+
+    def start(*lines):
+        process = subprocess.Popen([*command, "--home", short_tmp], **pipes)
+        processes.append(process)
+        _expect(process, *lines)
+        return process
+
+    try:
+        with closing(db.connect(short_tmp / "evalwright.db")) as conn:
+            db.migrate(conn)
+            pass_self_test(SqliteStore(conn, SystemClock()), load(short_tmp))
+            first = start("evalwright daemon ready")
+            params = {"class": "mr_review", "template": "mr", "source": "fixture://mr-none-check"}
+            task_id = call("task.add", params, home=short_tmp)["task_id"]
+            _expect(first, FETCHING)
+            with open(short_tmp / "evalwright.db.lock") as lock, pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            first.send_signal(signal.SIGTERM)
+            assert first.communicate(timeout=WAIT_SECONDS) == ("", "")
+            assert first.returncode == 0
+            assert not os.path.lexists(short_tmp / "evalwright.sock")
+            query = "SELECT task_id FROM audit WHERE action = 'preflight_reset'"
+            assert conn.execute(query).fetchall() == []
+
+            start("evalwright daemon ready", FETCHING)
+            assert conn.execute(query).fetchall() == [(task_id,)]
+    finally:
+        for process in processes:
+            process.kill()
+            process.communicate()
+
+
+def _expect(process: subprocess.Popen, *lines: str) -> None:
+    """Read these lines, in any order, from the process's output."""
+    read = []
+    for _ in lines:
+        readable, _, _ = select.select([process.stdout], [], [], WAIT_SECONDS)
+        assert readable, "the daemon printed too little"
+        # Unbuffered, because select() doesn't see what a buffer holds.
+        read.append(_read_line(process.stdout.fileno()))
+    assert sorted(read) == sorted(lines)
+
+
+def _read_line(fd: int) -> str:
+    line = b""
+    while (byte := os.read(fd, 1)) not in (b"", b"\n"):
+        line += byte
+    return line.decode()
