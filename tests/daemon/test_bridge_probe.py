@@ -252,6 +252,17 @@ def test_a_failed_removal_does_not_replace_the_results(watched, folders, removal
     assert [folder.exists() for folder in folders] == [False]
 
 
+def test_an_interrupt_during_the_first_removal_leaves_no_folder(watched, folders, removals):
+    def interrupt(rmdir, path):
+        raise KeyboardInterrupt
+
+    removals.append(interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        probe(wait=lambda seconds: None)
+    assert removals == []
+    assert [folder.exists() for folder in folders] == [False]
+
+
 def test_a_folder_that_cannot_be_removed_is_left_after_two_seconds(watched, folders, removals):
     waits = []
     removals.extend([add_a_file_first] * 1000)
@@ -276,6 +287,41 @@ def test_a_new_folder_of_the_same_name_is_not_removed(watched, folders, removals
     assert removals == []
     [folder] = folders
     folder.rmdir()  # fails if it isn't there
+
+
+def test_a_folder_that_takes_the_name_during_a_pause_is_not_removed(watched, folders, removals):
+    def replace(seconds):
+        [folder] = folders
+        folder.rename(f"{folder}-moved")
+        folder.mkdir()
+        (folder / "note.txt").write_text("fictitious text")
+
+    removals.append(add_a_file_first)
+    assert probe(wait=replace) == {FINISH: None, HEARTBEAT: None}
+    [folder] = folders
+    shutil.rmtree(f"{folder}-moved")
+    assert (folder / "note.txt").read_text() == "fictitious text"
+    shutil.rmtree(folder)
+
+
+def test_no_descriptor_of_the_folder_stays_open(watched, folders, monkeypatch):
+    real_open, real_close = os.open, os.close
+    still_open = set()
+
+    def open_(path, *args, **options):
+        fd = real_open(path, *args, **options)
+        if isinstance(path, str) and Path(path) in folders:
+            still_open.add(fd)
+        return fd
+
+    def close(fd):
+        still_open.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", open_)
+    monkeypatch.setattr(os, "close", close)
+    assert probe() == {FINISH: None, HEARTBEAT: None}
+    assert still_open == set()
 
 
 def snapshot(home):

@@ -42,7 +42,8 @@ _METHODS = {
 _START_LIMIT_S = 5
 _CALL_LIMIT_S = 5
 _STOP_LIMIT_S = 5
-# Together, the pauses between the tries to remove the home take 2 seconds.
+# Together, the pauses between the tries to remove the home take 2 seconds. The tries' own time
+# comes on top.
 _REMOVE_PAUSE_S = 0.05
 _REMOVE_TRIES = 40
 
@@ -63,8 +64,15 @@ def probe_bridge_token(
 
     The daemon, its thread and its home are gone when this returns or raises, with two exceptions.
     A thread that is stuck is left behind after a few seconds: it can't keep the process alive. And
-    the home's folder can stay behind in ``/tmp`` if it still can't be removed after 2 more seconds.
-    That replaces neither the results nor an exception. An error while the home is set up is raised.
+    the home's folder can stay behind in ``/tmp``:
+
+    - if the first removal fails and a fixed number of further tries do too. The pauses before them
+      add up to 2 seconds, and the time that the tries themselves take comes on top. That replaces
+      neither the results nor an exception.
+    - if a Ctrl-C comes during the further tries or their pauses, also a second one. The probe then
+      ends at once with ``KeyboardInterrupt``. After one during the first removal, it still tries.
+
+    An error while the home is set up is raised.
 
     ``wait`` gets the seconds between two tries to remove the folder.
 
@@ -102,7 +110,8 @@ def _temporary_home(wait: Callable[[float], object]) -> Iterator[Path]:
                 if not _is_folder_at(fd, folder.name):
                     break
                 wait(_REMOVE_PAUSE_S)
-                folder.cleanup()
+                if _is_folder_at(fd, folder.name):  # another folder can have the name by now
+                    folder.cleanup()
         finally:
             os.close(fd)
 
