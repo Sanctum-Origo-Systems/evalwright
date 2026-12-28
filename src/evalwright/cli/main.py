@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
@@ -185,30 +186,75 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     all_passed = True
     # Opened first: a self-test costs money, so there must be a place for its result.
     with closing(_open_database(config.db_path())) as conn:
-        store = SqliteStore(conn, SystemClock())
+        store = SqliteStore(conn, args.clock)
         for tools, names in classes.items():
             sandbox = needs_sandbox(tools)
             version = _version(harness)  # before: the harness may update itself during the test
             policy_hash = harness.policy_hash(tools, sandbox)
             report = harness.self_test(args.home, tools, sandbox)
+            # Before anything is printed: that may block, and a failure may be stored meanwhile.
+            after = _newest_id(store) if report.passed else None  # a failure is always stored
             if isinstance(report, EndedReport):
                 # Before the row: what ended the self-test, a full disk say, may stop that too.
-                # A closed pipe or a full disk under stderr must not stop the row either.
-                with suppress(OSError):
+                # Whatever is wrong with stderr must not stop the row either.
+                with suppress(Exception):
                     _print_cause(report, debug=args.debug)
-            selftests.record(
-                store,
-                endpoint["id"],
-                version,
-                policy_hash,
-                endpoint["auth"],
-                report,
-                report.cost_usd,
-                home=args.home,
-            )
-            _print_probes(", ".join(names), report)
+            key = selftests.SelfTestKey(endpoint["id"], version, policy_hash, endpoint["auth"])
+            try:
+                # Before the row too: the runs are paid, so their result must be seen.
+                _print_probes(", ".join(names), report)
+            finally:
+                _store_result(store, key, report, after=after, home=args.home, wait=args.wait)
             all_passed = all_passed and report.passed
     return 0 if all_passed else 1
+
+
+def _newest_id(store: SqliteStore) -> int | Exception:
+    """``selftests.newest_id``, or its error, for ``_store_result`` to raise."""
+    try:
+        return selftests.newest_id(store)
+    except Exception as error:
+        return error
+
+
+def _store_result(
+    store: SqliteStore,
+    key: selftests.SelfTestKey,
+    report: SelfTestReport,
+    *,
+    after: int | Exception | None,
+    home: Path,
+    wait: Callable[[float], object],
+) -> None:
+    """Add the self-test's row, if need be once the database is no longer locked.
+
+    ``after`` is the ``_newest_id`` from the end of the self-test, or None if it failed. Raises
+    ``SelfTestError`` if the row can't be added, if ``after`` is an error, or if the self-test
+    passed and a failure for the same key was stored since: the older pass would hide it.
+    """
+
+    def on_locked() -> None:
+        line = (
+            "evalwright: the database is locked: trying to store the result for up to "
+            f"{selftests.RETRY_SECONDS} more seconds"
+        )
+        with suppress(Exception):  # as for the cause: the row matters more
+            print(line, file=sys.stderr, flush=True)
+
+    try:
+        if isinstance(after, Exception):
+            raise after
+        write = partial(
+            selftests.record, store, *key, report, report.cost_usd, home=home, after=after
+        )
+        selftests.retry_while_locked(store, write, wait=wait, on_locked=on_locked)
+    except Exception as error:
+        problem = "the result of the self-test was not stored"
+        hint = "run it again, with --debug to see why"
+        if not report.passed:
+            problem += ", and an older pass may still count"
+            hint = "run it again before the next task, with --debug to see why"
+        raise SelfTestError(f"{problem}: {hint}") from error
 
 
 def _harness(home: Path, endpoint: Mapping[str, object]) -> Harness:
@@ -456,14 +502,16 @@ def main(
     clock: Clock | None = None,
     harness: Harness | None = None,
     rand: Callable[[int], bytes] = os.urandom,
+    wait: Callable[[float], object] = time.sleep,
 ) -> int:
     """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
-    real one. ``clock`` is what ``status`` and ``show`` measure ages with and what dates a signed
-    decision, by default the machine's. ``harness`` is what ``doctor`` tests and what ``daemon``
-    asks for its version and policy, by default the one that the config names. ``rand(n)`` returns
-    n random bytes, for a decision's nonce.
+    real one. ``clock`` is what ``status`` and ``show`` measure ages with, and what dates a signed
+    decision and the results that ``doctor`` stores, by default the machine's. ``harness`` is what
+    ``doctor`` tests and what ``daemon`` asks for its version and policy, by default the one that
+    the config names. ``rand(n)`` returns n random bytes, for a decision's nonce. ``wait`` is how
+    ``doctor`` waits, in seconds, for a locked database.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
@@ -471,6 +519,7 @@ def main(
     args.clock = SystemClock() if clock is None else clock
     args.harness = harness
     args.rand = rand
+    args.wait = wait
     try:
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.
