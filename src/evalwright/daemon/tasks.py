@@ -165,7 +165,10 @@ def _source(
         raise InvalidParamsError("source is not a string")
     driver = next((driver for driver in drivers if driver.handles(source)), None)
     if driver is None:
-        raise InvalidParamsError("no driver handles the source")
+        # The message doesn't repeat the source, which may be any text.
+        raise InvalidParamsError(
+            "no driver handles the source: use a URL of the form fixture://<name>"
+        )
     return source, driver
 
 
