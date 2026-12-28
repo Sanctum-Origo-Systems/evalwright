@@ -339,7 +339,7 @@ def test_a_matching_host_rule_decides_and_the_driver_is_not_asked(short_tmp, lab
     [
         ("other-host", {"host": "*.test"}, "work_confidential"),
         ("public-label", {"host": "*"}, "public"),
-        ("with-a-path", {"host": "*", "path": "**"}, "work_confidential"),
+        ("with-a-path", {"path": "**"}, "work_confidential"),
     ],
     ids=lambda unused: unused[0],
 )

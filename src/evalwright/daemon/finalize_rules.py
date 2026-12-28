@@ -123,7 +123,7 @@ def _fail_reason(reason: TerminalReason, code: str | None, caps_hit: str | None)
         return FailReason.EVIDENCE_MISSING
     if code == ErrorCode.SANDBOX_OFF.name:
         return FailReason.SANDBOX_OFF
-    if code == ErrorCode.SELFTEST_REQUIRED.name:  # the runner refused the harness's version
+    if code == ErrorCode.SELFTEST_REQUIRED.name:  # the runner refused the version or the policy
         return FailReason.PREFLIGHT_FAILED
     if reason is TerminalReason.CANCELLED:  # only the runner says so: the task isn't cancelled
         return FailReason.CANCELLED

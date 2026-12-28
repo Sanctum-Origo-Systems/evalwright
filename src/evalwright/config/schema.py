@@ -1,7 +1,8 @@
 """The shape of a complete config document (SPEC.md#config), and ``validate``, which checks it.
 
 A message names the path that is wrong but not its value: an endpoint's ``env`` may be private.
-The exceptions are a repeated ``id`` and the numbers of two fields that contradict each other.
+The exceptions are a rule's or an endpoint's ``id`` and the numbers of two fields that contradict
+each other.
 """
 
 import re
@@ -115,13 +116,65 @@ def _string_map(value: object, path: str) -> None:
         _string(element, _join(path, key))
 
 
-def _match(value: object, path: str) -> None:
-    _mapping({}, {"path": _string, "host": _string})(value, path)
+# What a bare host can't have, each with what the message says. The first one found is reported.
+_NOT_IN_A_HOST = (
+    (r"\s", "must have no white space"),
+    (r"[^\x00-\x7f]", "must be ASCII, so use the xn-- form of the name"),
+    (r"://", "must have no scheme"),
+    (r"@", "must have no user part"),
+    (r"/", "must have no slash"),
+    # In an IPv6 address, a glob would read the brackets as a set of characters.
+    (r":", "must have no colon, so no port and no IPv6 address"),
+    (r"\.\Z", "must not end with a dot"),
+)
+
+
+def _bare_host(value: object, path: str, *, glob: bool = False) -> None:
+    """A host as a source has it, or with ``glob`` a pattern for one. Another form never matches."""
+    right = "write a bare host such as code.example.test" + (" or *.example.test" if glob else "")
+    if not isinstance(value, str):
+        raise _refuse(path, f"must be a string: {right}")
     if not value:
-        raise _refuse(path, "must have a path or a host")
+        raise _refuse(path, f"must not be empty: {right}")
+    for wrong, problem in _NOT_IN_A_HOST:
+        if re.search(wrong, value):
+            raise _refuse(path, f"{problem}: {right}")
+    if not glob and re.search(r"[*?\[\]!]", value):
+        raise _refuse(path, f"must have no glob character: {right}")
+    if not re.fullmatch(r"[A-Za-z0-9._*?\[\]!-]+", value):
+        also = " and the glob characters * ? [ ] !" if glob else ""
+        raise _refuse(path, f"must have only letters, digits, '.', '-', '_'{also}: {right}")
+
+
+def _any(value: object, path: str) -> None:
+    """Any value, for a key that is checked elsewhere."""
 
 
 _label = _one_of(TaskLabel)
+
+_rule_shape = _mapping(
+    {
+        "id": _string,
+        "match": _mapping({}, {"path": _string, "host": _any}),  # _rule checks the host
+        "label": _label,
+    }
+)
+
+
+def _rule(value: object, path: str) -> None:
+    """A label rule. A message about its host also names the rule's ``id``."""
+    _rule_shape(value, path)
+    match, path = value["match"], f"{path}.match"
+    if not match:
+        raise _refuse(path, "must have a path or a host")
+    if "host" not in match:
+        return
+    named = f"(id '{_one_line(value['id'])}')"
+    # A source on a host has no path on this disk, so the two together never match.
+    if "path" in match:
+        raise _refuse(f"{path} {named}", "must have a path or a host, not both: write two rules")
+    _bare_host(match["host"], f"{path}.host {named}", glob=True)
+
 
 _document = _mapping(
     {
@@ -151,7 +204,7 @@ _document = _mapping(
             {
                 "unknown": _string,  # its one allowed value is _refuse_unsafe's check
                 "public_requires_proof": _boolean,
-                "rules": _list_of(_mapping({"id": _string, "match": _match, "label": _label})),
+                "rules": _list_of(_rule),
             }
         ),
         "endpoints": _list_of(
@@ -175,7 +228,7 @@ _document = _mapping(
         "drivers": _mapping(
             {
                 "github": _mapping({"cli": _string, "hosts": _list_of(_string)}),
-                "gitlab": _mapping({"cli": _string, "hosts": _list_of(_string)}),
+                "gitlab": _mapping({"cli": _string, "hosts": _list_of(_bare_host)}),
             }
         ),
         "signing": _mapping({"key_store": _string, "key_id": _string, "public_key": _string}),

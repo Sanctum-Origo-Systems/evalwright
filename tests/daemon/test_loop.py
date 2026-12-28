@@ -9,16 +9,20 @@ import sys
 import threading
 from contextlib import closing, contextmanager
 from functools import partial
+from importlib import resources
 
 import loop_processes
 import pytest
-from loop_processes import ReviewHarness, pass_self_test
+from loop_processes import PASSING, ReviewHarness, pass_self_test
 from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
 
+from evalwright.adapters import claude_settings
+from evalwright.adapters.claude_code import policy_hash
+from evalwright.classes.loader import class_spec
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import TaskLabel
-from evalwright.daemon import server
+from evalwright.daemon import selftests, server
 from evalwright.daemon.context import build_context
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import SchedulerLoop, open_scheduler
@@ -413,6 +417,44 @@ def test_a_harness_updated_during_the_fetch_is_refused(make_home):
     assert home.driver.fetched == [FIXTURE_URL]
     assert home.rows("SELECT * FROM attempts") == home.rows("SELECT * FROM leases") == []
     assert home.spawner.spawns == []
+
+
+def test_the_worker_is_never_told_a_policy_that_changed_during_the_fetch(
+    make_home, tmp_path, monkeypatch
+):
+    installed = resources.files("evalwright.adapters").joinpath("claude_settings.json.tmpl")
+    text = installed.read_text(encoding="utf-8")
+    assert text.count('"Bash(wget:*)"') == 1
+    template = tmp_path / "claude_settings.json.tmpl"
+    template.write_text(text, encoding="utf-8")
+    # An absolute path replaces the package folder it's joined to.
+    monkeypatch.setattr(claude_settings, "_TEMPLATE", str(template))
+    home = make_home()
+    home.harness.policy_hash = policy_hash  # the real one
+    tested = policy_hash(class_spec("mr_review").allowed_tools, False)
+    [endpoint] = home.config.data["endpoints"]
+    settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
+    key = (endpoint["id"], "1.2.3", tested, endpoint["auth"], settings)
+    selftests.record(home.store, *key, PASSING, None, home=home.config.home)
+
+    def update():
+        template.write_text(text.replace('"Bash(wget:*)"', '"Bash(rsync:*)"'), encoding="utf-8")
+
+    home.driver = RecordingDriver(update)
+    told = []
+    spawn = home.spawner.spawn
+
+    def spawn_with_context(*args):
+        ctx = build_context(*args, config=home.config, harness=home.harness)
+        told.append(ctx.policy_hash)
+        return spawn(*args)
+
+    monkeypatch.setattr(home.spawner, "spawn", spawn_with_context)
+    home.add_task()
+    home.run()
+    assert home.driver.fetched == [FIXTURE_URL]
+    # Refused, or started with the tested hash, which the worker then finds isn't its own.
+    assert told in ([], [tested])
 
 
 def test_each_attempt_records_the_version_at_its_dispatch(make_home):

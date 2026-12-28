@@ -484,6 +484,7 @@ def test_the_worker_rebuilds_the_context_from_the_captured_bytes(
             self_test=SelfTestReport(passed=True, report="{}", cost_usd=None),
         )
     )
+    monkeypatch.setattr(harness, "policy_hash", lambda tools, sandbox: ctx.policy_hash)
     client = FakeClient()
     with monkeypatch.context() as mp:
         # The entry point replaces the environment and two signal handlers for good.
