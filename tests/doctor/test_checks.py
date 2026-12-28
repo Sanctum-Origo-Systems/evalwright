@@ -2,13 +2,16 @@
 
 import os
 import socket
+import subprocess
 from pathlib import Path
 
 import pytest
 from fake_tokens import FAKE_TOKENS
+from task_daemon import serve
 
 from evalwright.config.load import Config, load
 from evalwright.core.clock import FakeClock
+from evalwright.daemon.doctor import DaemonContext
 from evalwright.doctor import checks
 from evalwright.doctor.checks import CHECKS, CheckResult, DoctorContext, Status
 from evalwright.security.keystore import KeyStoreError
@@ -81,13 +84,25 @@ def test_the_checks_are_listed_in_order():
         "socket_path",
         "config",
         "signing_key",
+        "daemon",
+        "db_schema",
+        "no_inet_listener",
+        "lease_stuck",
         "sweep_job",
     ]
 
 
 def test_a_healthy_home_passes_every_check_but_the_skipped_one(short_tmp):
     ctx = _ctx(short_tmp)
-    results = [check(ctx) for check in CHECKS.values()]
+    no_match = subprocess.CompletedProcess([], 1, b"", b"")
+    inside = DaemonContext(
+        db_path=short_tmp / "evalwright.db",
+        pid=4321,
+        platform="darwin",
+        run=lambda argv, stdin: no_match,
+    )
+    with serve(short_tmp, doctor=inside):
+        results = [check(ctx) for check in CHECKS.values()]
     assert [result.name for result in results] == list(CHECKS)
     assert results[:-1] == [CheckResult(name, Status.PASS, "") for name in list(CHECKS)[:-1]]
 
@@ -178,6 +193,21 @@ def test_a_folder_in_the_place_of_the_socket_gets_no_chmod(short_tmp):
     (home / "config.yaml").write_text(f"socket: {folder}")
     hint = _not_passed(checks.home_mode(_ctx(home)), "home_mode")
     assert f"{folder} exists and is not a socket" in hint
+    assert "chmod" not in hint
+
+
+@pytest.mark.parametrize("place", ["file", "link to a socket", "dangling link"])
+def test_what_is_not_a_socket_fails_whatever_its_mode(short_tmp, place):
+    path = short_tmp / "evalwright.sock"
+    if place == "file":
+        path.touch()
+        path.chmod(0o600)
+    else:
+        path.symlink_to(short_tmp / "real.sock")
+    if place == "link to a socket":
+        _bind(short_tmp / "real.sock", 0o600)
+    hint = _not_passed(checks.home_mode(_ctx(short_tmp)), "home_mode")
+    assert f"{path} exists and is not a socket" in hint
     assert "chmod" not in hint
 
 
