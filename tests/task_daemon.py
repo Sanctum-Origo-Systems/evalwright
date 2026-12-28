@@ -16,6 +16,7 @@ from unittest import mock
 from evalwright.config.load import Config, load
 from evalwright.core.clock import FakeClock
 from evalwright.daemon import rpc
+from evalwright.daemon.doctor import DaemonContext
 from evalwright.daemon.server import Daemon
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.fixture import FixtureDriver
@@ -73,6 +74,7 @@ def serve(
     *,
     drivers: Sequence[SourceDriver] | None = None,
     after_call: Callable[[str], None] | None = None,
+    doctor: DaemonContext | None = None,
 ) -> Iterator[TaskDaemon]:
     """Serve on ``home`` until the block ends, by default with only the fixture driver.
 
@@ -92,6 +94,7 @@ def serve(
             clock,
             drivers=(fixture_driver(),) if drivers is None else drivers,
             after_call=after_call,
+            doctor=doctor,
         )
         ready = threading.Event()
         thread = threading.Thread(

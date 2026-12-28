@@ -5,7 +5,8 @@ protocol. This module joins them, looks up tokens and writes the ``refused`` aud
 ``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
 What ``worker.finish`` does is in ``finalize.py``, and what ``task.add`` and ``task.cancel`` do in
 ``tasks.py``. What ``task.list`` and ``task.show`` return is in ``task_views.py``, and what
-``gate.list`` and ``gate.decide`` do in ``gates.py``.
+``gate.list`` and ``gate.decide`` do in ``gates.py``. The checks of ``doctor.daemon`` are in
+``doctor.py``.
 """
 
 import contextlib
@@ -23,6 +24,7 @@ from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode
 from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
+from evalwright.daemon.doctor import DaemonContext, run_checks
 from evalwright.daemon.finalize import finalize
 from evalwright.daemon.gates import decide_gate, list_gates, verify_decided
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
@@ -72,6 +74,8 @@ class Daemon:
     ``after_call`` is called with the method's name after each request that gets a ``result``, just
     before that is sent. It runs in the connection's thread, so it must not block or raise.
 
+    ``doctor`` is what the checks of ``doctor.daemon`` look at, by default this process.
+
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID and
     exactly as sent. It is kept nowhere else, and only until ``drop_ended_statuses`` finds that the
     attempt has ended.
@@ -86,6 +90,7 @@ class Daemon:
         peer_uid: Callable[[socket.socket], int] = peer.peer_uid,
         drivers: Sequence[SourceDriver] = DRIVERS,
         after_call: Callable[[str], None] | None = None,
+        doctor: DaemonContext | None = None,
     ) -> None:
         self._config = config
         self._store = store
@@ -93,6 +98,7 @@ class Daemon:
         self._peer_uid = peer_uid
         self._drivers = drivers
         self._after_call = after_call
+        self._doctor = doctor or DaemonContext(db_path=config.db_path(), pid=os.getpid())
         self.statuses: dict[int, str] = {}
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
@@ -122,6 +128,7 @@ class Daemon:
                 # Not in __init__: the registry is shared by the whole process, so only a daemon
                 # that got the socket may put its own handlers there.
                 for method, handler in (
+                    ("doctor.daemon", self._run_doctor),
                     ("gate.decide", self._decide_gate),
                     ("gate.list", self._list_gates),
                     ("task.add", self._add_task),
@@ -279,6 +286,9 @@ class Daemon:
     def _public_key(self) -> str:
         """The owner's key in the config, or the empty string, which verifies nothing."""
         return self._config.data["signing"]["public_key"]
+
+    def _run_doctor(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        return run_checks(self._doctor)
 
     def _decide_gate(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
