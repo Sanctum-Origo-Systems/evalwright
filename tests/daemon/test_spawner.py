@@ -88,6 +88,7 @@ def ctx(tmp_path: Path) -> AttemptContext:
         attempt_uid="01FICTITIOUSATTEMPTUID0001",
         n=1,
         home=home,
+        db_path=home / "evalwright.db",
         run_spec=RunSpec(
             task_dir=task_dir,
             prompt="Review the merge request.",
@@ -100,6 +101,8 @@ def ctx(tmp_path: Path) -> AttemptContext:
         ),
         fixture=True,
         class_outputs=("review.md",),
+        endpoint="claude-max",
+        auth_path="subscription_login",
         policy_hash="b" * 64,
         runner_token=RUNNER_TOKEN,
         bridge_token=BRIDGE_TOKEN,

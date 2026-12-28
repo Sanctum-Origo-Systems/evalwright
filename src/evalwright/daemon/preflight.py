@@ -1,19 +1,25 @@
 """The preflight pipeline: the checks a task must pass before it gets an attempt.
 
 ``Preflight`` only runs the checks it is given. Moving the task to its next state, the audit rows,
-the attempt and the lease are the scheduler's job. ``no_git_in_work`` checks what ``fetch_source``
-wrote, so it goes after it.
+the attempt and the lease are the scheduler's job. ``selftest_present`` goes before
+``fetch_source``, so that nothing is fetched for a task that can't run. ``no_git_in_work`` checks
+what ``fetch_source`` wrote, so it goes after it.
 """
 
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from evalwright.adapters.base import Harness
+from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.classes.loader import class_spec
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Check, Task
+from evalwright.daemon.selftests import SelfTestKey, latest_passed
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.store.repo import SqliteStore
 from evalwright.worker.folders import empty_work_folder
 
 # The fixtures aren't part of the package, so they are only found in a source checkout.
@@ -25,7 +31,8 @@ DRIVERS: tuple[SourceDriver, ...] = (
 PreflightCheck = Callable[[Task, Path], Check]
 """Takes the arguments of ``Preflight.run``; returns whether the task may go on."""
 
-_FETCH_SOURCE = "fetch_source"  # data.check of each check below
+_SELFTEST_PRESENT = "selftest_present"  # data.check of each check below
+_FETCH_SOURCE = "fetch_source"
 _NO_GIT_IN_WORK = "no_git_in_work"
 
 _CHECK_NAME = re.compile(r"[a-z0-9_]{1,64}")  # what a driver may name its check
@@ -51,6 +58,32 @@ class Preflight:
                     "a preflight check failed",
                     {"check": result.name, "hint": result.hint},
                 )
+
+
+def selftest_present(
+    task: Task,
+    path: Path,
+    *,
+    store: SqliteStore,
+    endpoint: Mapping[str, object],
+    harness: Harness,
+) -> Check:
+    """Check that the newest self-test passed for what the task would run with.
+
+    ``endpoint`` is the config's entry of the endpoint that the task would use. Raises
+    ``SELFTEST_REQUIRED``, and not the ``PREFLIGHT_FAILED`` of a failed check, if that self-test
+    didn't pass or if there is none.
+    """
+    tools = class_spec(task.class_).allowed_tools
+    policy_hash = harness.policy_hash(tools, needs_sandbox(tools))
+    key = SelfTestKey(endpoint["id"], harness.version(), policy_hash, endpoint["auth"])
+    if not latest_passed(store, key):
+        raise EvalwrightError(
+            ErrorCode.SELFTEST_REQUIRED,
+            "no passing self-test for this endpoint, harness version and policy",
+            {"check": _SELFTEST_PRESENT, "hint": "run evalwright doctor --live"},
+        )
+    return Check(True, _SELFTEST_PRESENT, "")
 
 
 def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DRIVERS) -> Check:

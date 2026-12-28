@@ -13,6 +13,7 @@ import os
 import subprocess
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -34,7 +35,10 @@ from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TerminalReason
 from evalwright.daemon.leases import _read_pgid_file
+from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
 from evalwright.mcp.worker_server import ATTEMPT_VARIABLE, TOKEN_VARIABLE
+from evalwright.store import db
+from evalwright.store.repo import SqliteStore
 from evalwright.worker.folders import (
     add_runner_file,
     prepare_harness_folders,
@@ -90,9 +94,12 @@ class AttemptContext:
     attempt_uid: str
     n: int  # which attempt of the task it is, from 1
     home: Path  # the evalwright home, not the user's
+    db_path: Path  # the daemon's database, used only to record a run without its sandbox
     run_spec: RunSpec = field(repr=False)  # its endpoint_env may be private
     fixture: bool  # a fixture task: graded, and never opens a gate
     class_outputs: tuple[str, ...]  # the files the class writes to artifacts/
+    endpoint: str  # its ID in the config
+    auth_path: str  # the endpoint's ``auth``
     policy_hash: str
     runner_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
@@ -121,12 +128,15 @@ def run_attempt(
     or if the run isn't over at the wall-clock cap. An ``ok`` run becomes an ``error`` if its
     class outputs can't be staged safely.
 
+    If the sandbox wasn't confirmed, a failing self-test row is added for the run's key before the
+    finish, so that no other task is dispatched with that key in between.
+
     If the lease is lost while the harness runs, the harness is stopped, and there is no evidence
     and no finish. An error or an interrupt while the harness runs stops the harness as well, even
     if more interrupts follow, and is then raised. If the sandbox wasn't confirmed and the
     harness's ``collect`` or ``trajectory`` fails, the finish has an empty usage and trajectory.
-    Any other error from the daemon or the harness is raised, and so is one that leaves no valid
-    evidence to send. Then the lease runs out.
+    Any other error from the daemon, its database or the harness is raised, and so is one that
+    leaves no valid evidence to send. Then the lease runs out.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
@@ -168,6 +178,8 @@ def run_attempt(
     except BaseException:  # an interrupt too: nobody else would stop the harness
         _stop(harness, handle)
         raise
+    if end.sandbox_off:
+        _record_sandbox_off(ctx, version, clock)
     scope = None
     if ctx.fixture:
         after = snapshot_scope(ctx.run_spec.task_dir)
@@ -196,6 +208,13 @@ def run_attempt(
         error_code=error_code,
         started=True,
     )
+
+
+def _record_sandbox_off(ctx: AttemptContext, version: str, clock: Clock) -> None:
+    """Add the failing self-test row, so that the next dispatch with the run's key is refused."""
+    key = SelfTestKey(ctx.endpoint, version, ctx.policy_hash, ctx.auth_path)
+    with closing(db.connect(ctx.db_path)) as conn:
+        record_sandbox_off(SqliteStore(conn, clock), key, ctx.attempt_id)
 
 
 def _stop(harness: Harness, handle: RunHandle) -> None:

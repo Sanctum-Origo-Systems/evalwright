@@ -21,6 +21,12 @@ def is_parsed_only(tools: tuple[str, ...]) -> bool:
     return not any(tool == "Bash" or tool.startswith("Bash(") for tool in tools)
 
 
+def needs_sandbox(tools: tuple[str, ...]) -> bool:
+    """``RunSpec.sandbox`` for a class with these tools: whether it lists any ``Bash`` entry."""
+    # Only commands that run no code may do without it, and no class has such a list yet.
+    return not is_parsed_only(tools)
+
+
 def render_settings(task_dir: Path, home: Path, tools: tuple[str, ...], sandbox: bool) -> bytes:
     """The settings file as JSON, the same bytes for the same arguments.
 
