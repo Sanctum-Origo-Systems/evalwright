@@ -1,5 +1,5 @@
 version: 1
-scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 10,
+scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 1,
              lease_ttl_minutes: 25, retries: 3, backoff_minutes: [1, 5, 25] }
 bounds: { wall_clock_minutes: 45, turn_cap: 40 }   # a class may lower these, not raise them
 retention:

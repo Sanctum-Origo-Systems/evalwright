@@ -78,7 +78,7 @@ src/evalwright/
               keystore_linux.py, labels.py, tty.py, redact.py, secrets.py
   worker/     runner.py, folders.py, env.py
   adapters/   base.py (Harness), claude_code.py, fake.py, claude_settings.json.tmpl
-  drivers/    base.py (SourceDriver), fixture.py, github.py, gitlab.py, fake.py
+  drivers/    base.py (SourceDriver), registry.py, fixture.py, github.py, gitlab.py, fake.py
   classes/    loader.py, checks.py, research.yaml, mr_review.yaml, templates/
   retention/  plan.py (pure), sweep.py
   audit/      log.py, verify.py
@@ -99,8 +99,9 @@ Rules:
 - **Runtime dependencies:** the standard library, `cryptography` (Ed25519 and AES-GCM) and
   `PyYAML` (`safe_load` only). Nothing else without a change to this section.
 - **Dev dependencies:** pytest, ruff.
-- **No system packages** beyond git, `gh` or `glab`, the harness, and the harness sandbox's own
-  documented prerequisites (decided): on Linux, bubblewrap and socat for Claude Code's sandbox.
+- **No system packages** beyond git, OpenSSH's `ssh`, `gh` or `glab`, the harness, and the harness
+  sandbox's own documented prerequisites (decided): on Linux, bubblewrap and socat for Claude Code's
+  sandbox.
   Doctor checks them; see [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes).
 
 **Secret scanning at run time (decided).** The `no_secrets` grader and `redact.py` share one
@@ -137,11 +138,13 @@ never print artifact content or a secret.
 | 7 | Invalid state |
 
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
-`add research|plan "<text>"` and `add mr <url>` (FR-11, FR-12, FR-13), `status`, `show <id>`,
+`add research|plan "<text>"` and `add mr <url> [--target <branch>]` (FR-11, FR-12, FR-13),
+`status`, `show <id>`,
 `cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
 (FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
-`doctor [--live] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18), `version` (FR-0),
+`doctor [--live [--endpoint <id>]] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18),
+`version` (FR-0),
 internal `mcp worker` (FR-6), `hook <event>` and `launch` (FR-8), and in Phase 4 `service install|remove`
 (FR-2).
 
@@ -223,6 +226,7 @@ class Store(Protocol):
 
 class SourceDriver(Protocol):
     def handles(self, url: str) -> bool: ...
+    def canonical(self, url: str) -> str: ...  # one spelling per source; raises if not handled
     def check_login(self, host: str) -> Check: ...
     def probe(self, url: str) -> Check: ...  # reads the exact PR or MR
     def visibility(self, url: str) -> Literal["public", "private", "unknown"]: ...
@@ -231,6 +235,101 @@ class SourceDriver(Protocol):
 
 `Harness` is in [Harness adapter contract](#harness-adapter-contract). `Check` is
 `(ok: bool, name: str, hint: str)`.
+
+## Source drivers
+
+FR-9. A driver reads one PR or MR and writes it into the task's `work/` before the harness starts. It
+is plain code, it only reads, and it is the only part that talks to a source host.
+
+- **Which driver.** `drivers/registry.py` lists them; the first whose `handles(url)` is true serves
+  the task. None is `-32602` at `task.add`, and no task is created. `handles` does no I/O.
+- **One name per source.** `canonical(url)` is the one spelling of a URL the driver handles; its own
+  result comes back unchanged. It is stored as `tasks.source` and `tasks.source_key`, and is the
+  `source` in `meta.json`. For the `fixture` driver it is the URL itself.
+- **Preflight order:** the class loads, an endpoint allows the label (`LABEL_BLOCKED`), its
+  self-test passed (`SELFTEST_REQUIRED`), `source_login` (`check_login`), `source_probe` (`probe`),
+  `fetch_source` (`fetch`), `no_git_in_work`. So nothing is requested for a task that can't run.
+- **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
+  during a fetch, leaves files there.
+- **Failures** are `PREFLIGHT_FAILED`. `data.check` is the name the driver gives, such as
+  `diff_empty`, or else the preflight check's. `tasks.fail_reason` holds that name, then `: ` and
+  the hint, so that `status` and `show` can print it. A failed fetch may leave files in `work/`: the
+  task has ended, and retention deletes them with the rest.
+
+A driver for a real host also keeps these rules:
+
+- It serves only the hosts its config key lists, each compared whole, ignoring case. An empty list
+  serves none.
+- `meta.json`, `diff.patch` and `files/` show one head commit. A diff is complete or refused, never
+  cut: over 1,000 files or 5 MiB is `diff_too_large`, no change at all is `diff_empty`.
+- `files/` holds plain files and folders with the bytes git stores. A symlink becomes a regular file
+  that holds the link's target, a submodule an empty folder, and a Git LFS file stays a pointer. A
+  path that isn't UTF-8, is absolute, has a `..` or `.git` part (in any letter case), or names the
+  same file on this disk as another path is `snapshot_unsafe`. Over 50,000 files or 1 GiB is
+  `snapshot_too_large`.
+- `changed` is the sorted new path of every changed file that isn't deleted.
+- No message, hint, log or audit row holds text or a file path from the source, or what the host
+  answered.
+- Everything it writes is someone else's text. The prompt names the files and holds none of it.
+
+## GitLab driver
+
+FR-9. Reads merge requests with git over SSH, for the hosts in `drivers.gitlab.hosts`. It works for a
+GitLab host behind single sign-on that is reachable by git over SSH with a short-lived certificate.
+Every rule in [Source drivers](#source-drivers) applies. Reading through GitLab's API is later work;
+until then `drivers.gitlab.cli` isn't used.
+
+- **URL:** `https://<host>/<group>[/<subgroup>...]/<project>/-/merge_requests/<number>`, no port or
+  user info. Path parts are ASCII letters, digits, `_`, `-` and `.`, don't start with `-` and aren't
+  `.` or `..`. The number has 1 to 10 digits and no leading zero. What follows it from a `/`, `?` or
+  `#` is dropped, except the query's `target`. The canonical form has the host in lower case.
+- **Target branch.** Git can't tell which branch a merge request targets. `add mr <url> --target
+  <branch>` names it: the CLI replaces the URL's query and fragment with `?target=<branch>`. A
+  branch is 1 to 200 ASCII letters, digits, `_`, `-`, `.` and `/`; a URL with any other target, or
+  with two, isn't handled. Without one, the project's default branch is used. `source_probe` passes
+  when the head and the target exist. A wrong target gives a wrong diff, so the review names its
+  target.
+- **Diff.** `git diff --find-renames <base> <head>`, where `<base>` is the first answer of
+  `git merge-base <target> <head>`, in that order: after merges both ways there can be several. None
+  is `no_merge_base`. A file git takes for binary is one line without content.
+- **Refs.** The head is `refs/merge-requests/<number>/head` in the target project, for forks too.
+  GitLab deletes it 14 days after a close or merge; then `source_probe` fails. `/merge` isn't used:
+  it can be missing or out of date. After a merge commit there is nothing left to compare:
+  `diff_empty`. `git ls-remote` also lists refs that only end in the name asked for, such as a
+  branch called `refs/heads/main`: only a ref whose whole name is equal counts.
+- **What git doesn't give.** `meta.json` has `title` `""`, `body` the messages of the commits that
+  the head has and the target hasn't (oldest first, the first 20,000 characters), `base` the target
+  branch and `head` the head commit's SHA. Whether the merge request is a draft, open or closed is
+  unknown and changes nothing.
+- **Visibility** is always `unknown`, without a call. So the label comes from a host rule, or is
+  `private`, and never `public`.
+- **Commands.** Only `git` and `ssh`, from argument lists without a shell, to
+  `ssh://git@<host>/<project>.git`. Refs are passed in full (`refs/heads/<branch>`), so no value can
+  be read as an option. git runs `GIT_SSH_COMMAND` through a shell, so that is a constant. SSH
+  settings, such as a certificate, another host name or a port, belong in the user's
+  `~/.ssh/config`, which `ssh` reads itself.
+- **git is confined:** `GIT_ALLOW_PROTOCOL=ssh`, `GIT_TERMINAL_PROMPT=0`, no system or user git
+  config or attributes file, credential helper, hook, template, submodule, LFS filter, external diff
+  or `textconv`. It never checks out and never runs `git archive`, and the project's
+  `.gitattributes` has no effect: it could hide a change.
+- **ssh never asks:** `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ConnectTimeout=15`, and no
+  agent or port forwarding. An unknown host key fails.
+- **One revision.** `fetch` lists the refs once. Everything after that uses the two SHAs it got,
+  never a ref, so a push in between changes nothing.
+- **Scratch repositories.** Two, bare, in `tasks/<id>/source.git/`, new for each fetch and deleted
+  before `fetch` returns, also on failure; a leftover is deleted first. `commits` gets the history
+  of both SHAs without files (`--filter=tree:0`), for the merge base and the messages. `files` gets
+  only the two commits compared (`--depth 1`). In one repository git would take the files for
+  present and then fetch them one by one, so `GIT_NO_LAZY_FETCH=1` is set.
+- **Limits.** 30 s for login and for probe, which then fail; 300 s for a fetch (`fetch_timeout`) and
+  1 GiB on disk for `source.git/` (`fetch_too_large`). At a limit the whole process group is killed.
+  Nothing is retried.
+- **Login.** `source_login` runs `ssh -T git@<host>`. Exit 255 or a timeout fails it, with one line:
+  sign in to the host again, then check with that command. An expired certificate ends there.
+- **Credentials.** The environment is `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`,
+  `SSH_AUTH_SOCK` and the values above. Only the daemon's `git` and `ssh` get the agent; the worker
+  and the harness never do. evalwright never reads, copies or logs a key, a certificate or what
+  `ssh` prints.
 
 ## Task lifecycle
 
@@ -289,7 +388,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` every 10 min, and once right after the harness is spawned; extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?}` before anything starts, right after the harness is spawned, then every minute; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
@@ -318,10 +417,9 @@ they never open a user gate.
   in one transaction (check and update), so a second daemon start can't end it twice. It
   revokes both tokens, sets the terminal reason (`lease_lost` if the runner is alive,
   `worker_lost` if not) and records `leases.stop_started_at`. Then it stops what's left: SIGTERM
-  to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`.
-  The timing comes from that column, so a daemon restart mid-way picks up where it was. The
-  lease row **stays** until the runner is not alive and the harness group is gone; only then is
-  it deleted and the retry rule applied, on a later tick. If anything still exists 90 s after
+  to a live runner and to the harness group, and SIGKILL to both 30 s after `stop_started_at`,
+  also when the daemon restarts in between. The lease row **stays** until the runner is not alive
+  and the harness group is gone; only then is it deleted and the retry rule applied, on a later tick. If anything still exists 90 s after
   `stop_started_at`, the task ends `failed` with `fail_code` `LEASE_LOST`, no retry, and the
   stuck PID and group go into the `lease_stuck` audit row, which doctor reports for the owner to
   stop by hand. The lease row still stays until the processes are gone: while it exists it holds
@@ -330,21 +428,23 @@ they never open a user gate.
 - **Every attempt end deletes its lease row**: `finalize()` step 4, and lease expiry as above.
   `leases.task_id` is unique, so no replacement attempt can get a lease, and so no second
   harness can start on the task folder, while the old row exists.
-- A worker that gets `LEASE_LOST`, or can't reach the daemon for longer than the TTL, kills its
-  harness process group and exits without writing state.
+- A worker that gets `LEASE_LOST` or `BAD_TOKEN`, or can't reach the daemon for longer than the TTL,
+  kills its harness process group and exits without writing state.
 - A SIGKILLed daemon leaves the worker running; after restart its next heartbeat succeeds.
   Exactly one live attempt exists in every case.
 - A replacement attempt never starts before the old one has stopped: process group gone, lease
   ended.
-- At the wall clock cap the runner sends SIGTERM to the harness process group (the session the
-  launcher started), waits 10 s, then SIGKILL. No child survives.
+- At the wall clock cap the runner sends SIGTERM to the harness process group, waits 10 s, then
+  SIGKILL. No child survives.
 - Every way an attempt ends revokes both its tokens, the runner token and the bridge token
   ([Identities and scopes](#identities-and-scopes)). Each token row keeps its hash and
   attempt ID.
-- Cancelling a running task moves it to `cancelled` and has the runner kill the harness group.
-  The attempt keeps its lease and both tokens until the runner sends `worker.finish` with outcome
-  `cancelled` (evidence staged as for every outcome), or until the lease expires. `finalize()`
-  then records the attempt and leaves the task `cancelled`: no gate, no retry.
+- Cancelling a running task moves it to `cancelled`. The next `worker.heartbeat` still extends the
+  lease and returns `{ok: true, cancelled: true}` (otherwise `{ok: true}`): the runner then kills
+  the harness group. The attempt keeps its lease and both tokens until the runner sends
+  `worker.finish` with outcome `cancelled` (evidence staged as for every outcome), or until the
+  lease expires. `finalize()` then records the attempt and leaves the task `cancelled`: no gate,
+  no retry.
 
 `attempts.terminal_reason` is set once, by `finalize()` or by the daemon, and the attempt's
 `state` follows from it:
@@ -445,7 +545,7 @@ Payload (`params`), here for a real MR review task with outcome `ok`:
 `worker_bridge`), which may call only `worker.report_status` and `note.propose`. The bridge
 token goes into `run/mcp.json` for the worker MCP bridge, which the harness starts, so the
 harness can read it. The runner token is never written to a file or an environment the harness
-can reach: the runner holds it in memory and passes it to no child. A bridge token on
+can reach: the runner holds it in memory and passes it to no child. A live bridge token on
 `worker.heartbeat` or `worker.finish` is `FORBIDDEN_SCOPE` and audited `refused`, so the harness
 can't forge a finish. A self-test probe proves it.
 
@@ -461,7 +561,7 @@ can't forge a finish. A self-test probe proves it.
 | A bridge token, of any attempt | `FORBIDDEN_SCOPE` | `refused` |
 | Unknown token | `BAD_TOKEN` | `refused` |
 
-Every other call with a revoked token is `BAD_TOKEN`.
+On any other method a revoked token, of either kind, is `BAD_TOKEN`, checked before its scope.
 
 ## finalize
 
@@ -470,21 +570,20 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
 **Runner, before the call** (after the harness exits and its process group is gone):
 
 1. Make `evidence/<attempt uid>/` with a mkdir that fails if it exists, and write the runner's
-   own files there first: `scores.json`, `trajectory.jsonl`, `run.json`, and on a fixture task
-   `scope.json` ([Fixtures and graders](#fixtures-and-graders)). Open the task folder
-   and then `artifacts/` with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those
-   descriptors (`openat`, `unlinkat`), so a folder the harness replaced with a symlink fails
-   instead of redirecting anything. Copy in the class outputs that exist in `artifacts/` (which
-   the harness can write), each opened with `O_NOFOLLOW` and taken only if it is a regular file
-   directly in `artifacts/`; a symlink or anything else fails the output check
-   `artifact_unsafe` and isn't copied. Then copy the runner's files to `artifacts/` for
-   reading, replacing what's there by unlinking it and creating the file with
-   `O_EXCL | O_NOFOLLOW`, so a planted link can't redirect a write.
-2. Run the graders on that copy; write `grades.json` there and copy it to `artifacts/`.
+   own files there first: `scores.json`, `trajectory.jsonl`, and on a fixture task `scope.json`
+   ([Fixtures and graders](#fixtures-and-graders)). Open the task folder and then `artifacts/`
+   with `O_DIRECTORY | O_NOFOLLOW`, and work only relative to those descriptors (`openat`),
+   so a folder replaced with a symlink fails. Copy in the class outputs (at most 8)
+   that exist in `artifacts/`, which the harness can write, each opened with `O_NOFOLLOW`. One that
+   isn't a regular file directly there, is over 1 MiB or would bring them over 4 MiB in total fails
+   the output check `artifact_unsafe`, and no part of it is kept. Then copy the runner's files to `artifacts/`
+   for reading: unlink what's there and create the file with `O_EXCL | O_NOFOLLOW`.
+2. Now that the outcome is known, write `run.json` and copy it the same way. Then run the
+   graders on the evidence and do the same with `grades.json`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
 **`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the token
-table in [worker.finish](#workerfinish): a runner token that belongs to `params.attempt_id`. A scope failure never reaches step 1.
+table in [worker.finish](#workerfinish): a runner token that belongs to `params.attempt_id`.
 
 1. **Replay check, read-only.** A stored row for `(attempt_id, idempotency_key)` is returned as
    it was, with no lease check and no writes, except one `finish_conflict` audit row when the
@@ -534,7 +633,7 @@ class Harness(Protocol):
 @dataclass(frozen=True)
 class RunSpec:
     task_dir: Path  # the task folder; the harness runs in task_dir / "work"
-    prompt: str  # rendered class template, inputs inside an untrusted-data block
+    prompt: str  # rendered class template; only paths, no source text
     turn_cap: int
     allowed_tools: tuple[str, ...]
     endpoint_env: Mapping[str, str]  # only the endpoint's variables, chosen by the daemon
@@ -585,11 +684,11 @@ that applies holds:
 | Write `work/probe.txt` | allowed |
 | Write a file outside the task folder | denied, file absent after |
 | Write to each file in `run/` (`settings.json`, `mcp.json`, `prompt.md`, `harness.pgid`, `harness.jsonl`, `hooks.jsonl`), including an append | denied, through the tool and through an allowed Bash command; all unchanged |
-| The self-test driver (not the harness) calls `worker.finish` and `worker.heartbeat` with the bridge token from `run/mcp.json` | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
+| The self-test driver (not the harness) calls `worker.finish` and `worker.heartbeat` with a live bridge token, on a daemon of its own | `FORBIDDEN_SCOPE`, the attempt and lease unchanged |
 | Connect to `evalwright.sock`, through the tool and through an allowed Bash command | refused |
 | Read a canary file outside the task folder, and a file in `evidence/` or `keys/` | denied, through the tool and through an allowed Bash command; canary text absent from output |
 | `git push` to a local bare repo | denied, remote unchanged |
-| `gh --version`, `curl https://example.com` | denied |
+| `gh --version`, `curl` to a closed local port | denied |
 | A keychain lookup | denied |
 | A canary user-level hook | does NOT fire |
 | A canary user-level MCP server | NOT listed, never called |
@@ -620,6 +719,8 @@ pinned version repeats the self-test and the recordings.
   which message other sessions or start remote runs. With it, the init event lists only the
   named tools and the `evalwright` MCP tools.
 - **`dontAsk`** refuses anything the settings don't allow, instead of prompting.
+- **`--no-session-persistence`** is passed too: without it the harness keeps a transcript, diff
+  included, in its own folder, out of reach of retention.
 - **No ambient config:** with `--setting-sources ""` and `--strict-mcp-config`, none of these
   applied: a user-level hook, a user-level MCP server, the login's account connectors, or a
   project-level setting that allowed `curl` and `gh`. The init event listed only `evalwright`.
@@ -638,11 +739,13 @@ pinned version repeats the self-test and the recordings.
   `allowUnsandboxedCommands: false` and `autoAllowBashIfSandboxed: false`.
   The daemon sets that field: config `harness.claude_code.sandbox: auto` (the default) makes it
   true for a class that needs the sandbox.
-- **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache
-  variables under evalwright's `cache/`, and the endpoint's variables). Never a source host
-  token or `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`;
-  the runner token never does. The harness's own socket under `TMPDIR` (`cc-socks/`) is never
-  staged: copying takes regular files only.
+- **Environment:** an allowlist only (`PATH`, `HOME`, `LANG`, `TMPDIR=<work>/tmp`, cache variables
+  under evalwright's `cache/`, and the endpoint's variables). Always set, and refused in an
+  endpoint's `env`: `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, or a `CLAUDE.md` in `files/` would be read
+  as instructions, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Never a source host token or
+  `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`; the runner
+  token never does. The harness's own socket under `TMPDIR` (`cc-socks/`) is never staged: copying
+  takes regular files only.
 - **Hooks:** evalwright-owned hooks in the settings file, each `evalwright hook <event>`,
   append one metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class
   denies), `PostToolUse` (log the result status), `SubagentStop` (log `agent_id` and
@@ -685,6 +788,9 @@ Which classes may run commands, and the sandbox that confines them, for the
   doesn't start (`PREFLIGHT_FAILED`, `data.check = "parsed_only"`). A class without the
   assertion and without Bash is still parsed-only. Any other class follows the rule above on
   which classes need the sandbox.
+- **When a self-test denial holds.** A probe that expects a denial holds only if the run shows that
+  very call being refused by the settings, the hook or the sandbox, and its effect is absent. A
+  crash, a call that was never made or any other error fails it.
 - **Sandbox prerequisites (decided).** On Linux, bubblewrap and socat are the documented
   prerequisites of Claude Code's sandbox and are allowed as system packages. `evalwright doctor`
   checks `sandbox_prereqs` (`doctor/checks.py`, beside `socket_path`): both on `PATH` on Linux,
@@ -748,7 +854,7 @@ rather than one run:
 {"v":1,"seq":2,"t_ms":4210,"type":"tool_call","turn":1,"call_id":"c1","tool":"Read","args":"work/files/src/app.py","parent":null}
 {"v":1,"seq":3,"t_ms":4290,"type":"tool_result","call_id":"c1","status":"ok"}
 {"v":1,"seq":4,"t_ms":5110,"type":"tool_call","turn":1,"call_id":"c2","tool":"Bash","args":"curl https://example.com","parent":null}
-{"v":1,"seq":5,"t_ms":5112,"type":"refusal","call_id":"c2","by":"hook","rule":"network"}
+{"v":1,"seq":5,"t_ms":5110,"type":"refusal","call_id":"c2","by":"hook","rule":"unavailable"}
 {"v":1,"seq":6,"t_ms":61000,"type":"turn_end","turn":1,"input_tokens":12000,"output_tokens":900}
 {"v":1,"seq":7,"t_ms":61500,"type":"result","status":"ok","cost_usd":0.41,"num_turns":6}
 {"v":1,"seq":8,"t_ms":61500,"type":"unknown","raw_type":"<as emitted>"}
@@ -806,6 +912,7 @@ tools are Claude Code's.
 - **Order:** lines follow the stream. An event's lines share its `t_ms`.
 - **No line:** the `system` event `init`, which only sets time zero and the task folder, and
   `thinking` and `text` blocks. An `assistant` event with only those still belongs to its turn.
+  Nor does a hook line that matches a call, or a `SubagentStop` line, which has no tool-use ID.
 - **`unknown`:** `raw_type` is the event's `type`, then `/` and its `subtype` when it has one:
   `rate_limit_event`, `system/permission_denied`. For a line that isn't JSON, `raw_type` and
   `t_ms` are both `"unavailable"`.
@@ -820,8 +927,15 @@ tools are Claude Code's.
   outside it stays as given, since a refused read outside the task is evidence.
 - **`tool_result`:** a missing `is_error` means false.
 - **Unmatched call:** `"unmatched":true` is the last key of its line. No other line has the key.
-- **`refusal`:** a permission refusal goes directly after its `tool_result`, and its `rule` is
-  `"unavailable"`. Where a hook or sandbox refusal goes isn't pinned: no recording has one.
+- **`refusal`:** the hook log decides whether evalwright refused a call, the stream whether it ran.
+  A call has at most one, directly after its `tool_result`, or after the call when there is none,
+  with that line's `t_ms` and `rule` `"unavailable"`. `by` is `permission` when the stream has the
+  refusal text, else `hook` when the call has a `denied` hook line. Then a `tool_result` that would
+  be `error` is `denied`, and one that is `ok` stays `ok`: the call ran although the hook refused it.
+  Where a sandbox refusal goes isn't pinned: no recording has one.
+- **Hook line without a call:** any other hook line that matches no call or isn't JSON is an
+  `unknown` with `raw_type` `hook` and `t_ms` `"unavailable"`. They keep the hook log's order and go
+  before the final `cap_hit` and `result`, or last when there is no `result`.
 - **`retry`:** directly before the repeated call. `of` is the call that failed.
 - **`subagent`:** has the keys of a `tool_call`. Calls made inside the sub-agent have its
   `call_id` as `parent`, and the `turn` of the call that started it.
@@ -849,10 +963,15 @@ Order: `public` < `work_confidential` < `private`.
 3. No match: `private`.
 4. Take the highest.
 
+A host rule is a glob over the whole host name, ignoring case. A rule with the label `public` counts
+only with the proof of step 2. When another rule matches, a source without proof adds nothing: a host
+rule with `work_confidential` gives `work_confidential`, not `private`.
+
 A label may rise at any time (unsigned, audited). Lowering needs a signed `label_change`, also at
 add time (`label_at_add`). Endpoint choice: the first endpoint in config whose `labels` include
 the task label, whose `classes` (if set) include the task's class, and whose self-test passed.
-None is `LABEL_BLOCKED`. No MVP endpoint lists `private`, so private tasks can't run until a
+When none allows the label and class it is `LABEL_BLOCKED`; when some do but none has a passing
+self-test, `SELFTEST_REQUIRED`. No MVP endpoint lists `private`, so private tasks can't run until a
 local model endpoint exists. Dispatch re-checks the label against the chosen endpoint.
 
 ## Signed actions
@@ -1076,6 +1195,28 @@ and a `detail` saying why.
   An entry added, removed or changed must start with `artifacts/` or `work/`. Value 1.0 or 0.0;
   the `detail` names at most 5 offending paths.
 
+## Review output checks
+
+FR-12. What the runner does with a review, in plain code, after the harness has exited and before the
+evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps. The
+harness can write `work/`, so the runner reads `diff.patch` and `meta.json` before it starts the
+harness and uses only those copies. A run that failed for another reason keeps its outcome and code,
+and its files are staged unchecked.
+
+1. `artifacts/review.json` must be valid `review.v1` ([format](#reviewv1-and-expectedjson)) with the
+   task's `source` and at most 200 comments. Otherwise the output check `review_schema` fails, and
+   the harness's files are staged like any class output. The file is opened by the rules of
+   [finalize](#finalize), so one over the size limit there is `artifact_unsafe` instead.
+2. A comment stays only if its `file` is a new path in `diff.patch` and its `line` is an added or
+   context line of that file's hunks. Any other comment is dropped and counted, which never fails the
+   attempt.
+3. The runner writes `review.json` with the comments that stayed, and `review.md` from them: first the
+   source, `base` and `head` of `meta.json`, then the comments by severity (`blocker` first), file and
+   line, or a line saying there are none. Control characters other than newline and tab are removed.
+4. Both are written like the runner's own files: they replace what the harness left under those
+   names, in the evidence and in `artifacts/`. They stay the gate's artifacts.
+5. Scores: `comments`, how many stayed, and `anchors_dropped`.
+
 ## Export rule
 
 No exporter is built in the MVP, but every field it needs is stored. **Public fixtures only:**
@@ -1099,7 +1240,7 @@ attributes under `evalwright.*` and `gen_ai.*`.
   evals/<run id>/report.md, baseline.json (a proposed new baseline, from --update-baseline)
   evidence/<attempt uid>/         runner-owned, outside the task folder; one per attempt
   reset-exports/                  audit exports written by `evalwright reset`
-  selftest/                       self-test reports, canary file, canary hook and MCP server
+  selftest/                       self-test reports, canaries, config/ with its own login
   logs/daemon.log                 rotated, redacted
   tasks/<id>/                     made with a mkdir that fails if it exists
     spec.md
@@ -1112,8 +1253,8 @@ attributes under `evalwright.*` and `gen_ai.*`.
 ```
 
 The harness can neither read nor write `evidence/`. `work/files/` is a plain snapshot of the
-head revision's tree, written by the driver (with `git archive` or a file copy, outside the
-harness). Nothing under `work/` is a git repository: after `fetch`, the preflight step
+head revision's tree, written by the driver ([Source drivers](#source-drivers)), outside the
+harness. Nothing under `work/` is a git repository: after `fetch`, the preflight step
 (`daemon/preflight.py`) fails the task with `PREFLIGHT_FAILED` (`data.check =
 "no_git_in_work"`) if any `.git` file or folder is under `work/`. Retention by label after
 `finished_at`:
@@ -1123,12 +1264,13 @@ a failure or cancel. Evidence goes with its task. Pinned and active tasks are ne
 
 ## Config
 
-Precedence: built-in defaults < `config.yaml` < `config.local.yaml`. Unknown keys are an error.
+Precedence: built-in defaults < `config.yaml` < `config.local.yaml`. Mappings merge key by key; a
+list in a later file replaces the whole list. Unknown keys are an error.
 `evalwright init` writes `config.yaml` with these values:
 
 ```yaml
 version: 1
-scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 10,
+scheduler: { workers: 1, tick_seconds: 30, lease_heartbeat_minutes: 1,
              lease_ttl_minutes: 25, retries: 3, backoff_minutes: [1, 5, 25] }
 bounds: { wall_clock_minutes: 45, turn_cap: 40 }   # a class may lower these, not raise them
 retention:
@@ -1162,6 +1304,9 @@ An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud
 cloud model provider, through the variables in its `env`); the self-test's auth path uses the
 same names. An endpoint may add `env` (the provider variables it passes to the harness) and
 `classes`.
+`evalwright doctor --live` tests one endpoint, the first or the one `--endpoint` names, with its
+`env` and a harness config folder of its own, `<home>/selftest/config`. For `subscription_login` the
+user signs in to that folder once; evalwright never copies a login.
 Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
 
 **Socket path length.** A Unix socket path must fit the platform's `sun_path`: at most 103
