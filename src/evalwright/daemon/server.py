@@ -3,8 +3,8 @@
 ``listener.py`` binds the socket, ``peer.py`` reads the caller's UID and ``rpc.py`` holds the
 protocol. This module joins them, looks up tokens and writes the ``refused`` audit rows for
 ``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
-What ``task.add`` does is in ``tasks.py``. What ``task.list`` and ``task.show`` return is in
-``task_views.py``.
+What ``worker.finish`` does is in ``finalize.py`` and what ``task.add`` does in ``tasks.py``. What
+``task.list`` and ``task.show`` return is in ``task_views.py``.
 """
 
 import contextlib
@@ -23,6 +23,7 @@ from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode
 from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
+from evalwright.daemon.finalize import finalize
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
@@ -41,7 +42,7 @@ STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})
 # What a heartbeat may name as the harness process group, which the daemon may later signal. To
 # killpg(), 0 is the daemon's own group and 1 can be every process the user has.
 _PGIDS = range(2, 2**31)
-_START_TIMES = range(2**63)  # what fits in the column
+_STORABLE = range(2**63)  # the start times and attempt IDs that fit in an INTEGER column
 
 # The error codes that get a ``refused`` audit row, with the row's ``reason``.
 _REFUSALS = {
@@ -60,14 +61,15 @@ class Daemon:
     A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so tokens are looked up, tasks added and read, leases extended and audit rows
-    written through connections of their own to ``config.db_path()``, whose schema must already be
-    migrated.
+    opened it, so tokens are looked up, tasks added and read, leases extended, attempts finished
+    and audit rows written through connections of their own to ``config.db_path()``, whose schema
+    must already be migrated.
 
     ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID and
-    exactly as sent. It is kept nowhere else.
+    exactly as sent. It is kept nowhere else, and only until ``drop_ended_statuses`` finds that the
+    attempt has ended.
     """
 
     def __init__(
@@ -116,6 +118,7 @@ class Daemon:
                     ("task.add", self._add_task),
                     ("task.list", self._list_tasks),
                     ("task.show", self._show_task),
+                    ("worker.finish", self._finish),
                     ("worker.heartbeat", self._heartbeat),
                     ("worker.report_status", self._report_status),
                 ):
@@ -136,6 +139,18 @@ class Daemon:
         """
         with contextlib.suppress(OSError):  # already shut down
             self._wake_sender.send(b"x")
+
+    def drop_ended_statuses(self) -> None:
+        """Forget the status text of every attempt whose tokens are revoked.
+
+        Safe to call from any thread.
+        """
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            ended = conn.execute(
+                "SELECT DISTINCT attempt_id FROM identities WHERE revoked_at IS NOT NULL"
+            ).fetchall()
+        for (attempt_id,) in ended:
+            self.statuses.pop(attempt_id, None)
 
     def _accept_until_shutdown(
         self, listener: socket.socket, signals: socket.socket | None
@@ -266,10 +281,16 @@ class Daemon:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
             return show_task(conn, params, self.statuses)
 
+    def _finish(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            result = finalize(conn, self._clock, self._config, identity, params)
+        self.drop_ended_statuses()
+        return result
+
     def _heartbeat(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         pgid, started_at = params.get("harness_pgid"), params.get("harness_started_at")
         if (pgid, started_at) != (None, None) and not (
-            _is_int_in(pgid, _PGIDS) and _is_int_in(started_at, _START_TIMES)
+            _is_int_in(pgid, _PGIDS) and _is_int_in(started_at, _STORABLE)
         ):
             message = "harness_pgid and harness_started_at are not a process group and its start"
             raise rpc.InvalidParamsError(message)
@@ -320,7 +341,8 @@ def _call_meta(line: bytes) -> dict[str, object]:
     """What the audit row of a refused request says about the call.
 
     Such a request parsed, but its method's name and its params may be any text. Only a name in
-    the scope table and an integer ``attempt_id`` are safe to keep.
+    the scope table and an ``attempt_id`` that could be one are safe to keep: an integer of any
+    size could carry thousands of digits of the caller's choice.
     """
     request = json.loads(line.decode("utf-8"))
     meta = {}
@@ -328,7 +350,7 @@ def _call_meta(line: bytes) -> dict[str, object]:
         meta["method"] = request["method"]
     params = request.get("params")
     attempt_id = params.get("attempt_id") if isinstance(params, dict) else None
-    if type(attempt_id) is int:  # True is an instance of int too
+    if _is_int_in(attempt_id, _STORABLE):
         meta["attempt_id"] = attempt_id
     return meta
 
