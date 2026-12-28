@@ -416,7 +416,12 @@ def _sizes_from_proc(pgid: int) -> Iterator[int]:
     for pid in filter(str.isdecimal, os.listdir(_PROC)):
         # What ends during the look takes no memory.
         with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-            stat = Path(_PROC, pid, "stat").read_bytes()
+            try:
+                stat = Path(_PROC, pid, "stat").read_bytes()
+            except PermissionError:  # ``hidepid=1`` does this for the processes of other users
+                if os.getpgid(int(pid)) == pgid:
+                    raise
+                continue
             # Field 5 is the group. Field 2, the name in parentheses, may itself hold ``)``.
             if int(stat.rpartition(b")")[2].split()[2]) == pgid:
                 yield int(Path(_PROC, pid, "statm").read_bytes().split()[1]) * page

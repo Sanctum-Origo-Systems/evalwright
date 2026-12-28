@@ -545,14 +545,20 @@ def test_a_command_that_ends_while_its_memory_is_read_has_not_failed(
 ):
     _stand_in_for_git(host, "import sys; sys.stdin.read(); print('done')")
     read_end, write_end = os.pipe()
+    watchers, looked = [], threading.Event()
 
     def group_memory(pgid, env):
+        watchers.append(threading.current_thread())
+        looked.set()
         os.close(write_end)
         os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT)
         raise LookupError
 
     monkeypatch.setattr(commands_module, "_group_memory", group_memory)
     with open(read_end, "rb") as stdin, commands.git_stream([], small, stdin=stdin) as stream:
+        assert looked.wait(4)
+        watchers[0].join(4)  # its verdict comes before the end of the stream is read
+        assert not watchers[0].is_alive()
         assert stream.read() == b"done\n"
 
 
@@ -636,6 +642,33 @@ def test_the_memory_of_a_group_is_added_up_from_proc(tmp_path, monkeypatch):
         patch.setattr(commands_module, "_PROC", str(tmp_path / "gone"))
         with pytest.raises(FileNotFoundError):
             commands_module._group_memory(10, {})
+
+
+def test_a_process_of_another_group_that_cannot_be_read_does_not_count(tmp_path, monkeypatch):
+    """Linux can hide the processes of other users (``hidepid=1``): listed, not readable."""
+    own = os.getpgid(0)
+    with subprocess.Popen(["sleep", "60"], process_group=0) as other:
+        try:
+            for pid, stat in ((os.getpid(), f"1 (git) S 1 {own} 1"), (other.pid, "")):
+                (tmp_path / str(pid)).mkdir()
+                (tmp_path / str(pid) / "stat").write_text(stat)
+                (tmp_path / str(pid) / "statm").write_text("900 30 20 1 0 5 0")
+            real = Path.read_bytes
+
+            def read_bytes(path):
+                if path.parent.name == str(other.pid):
+                    raise PermissionError
+                return real(path)
+
+            with monkeypatch.context() as patch:
+                patch.setattr("sys.platform", "linux")
+                patch.setattr(commands_module, "_PROC", str(tmp_path))
+                patch.setattr(Path, "read_bytes", read_bytes)
+                assert commands_module._group_memory(own, {}) == 30 * os.sysconf("SC_PAGE_SIZE")
+                with pytest.raises(PermissionError):  # one of the group itself does count
+                    commands_module._group_memory(other.pid, {})
+        finally:
+            other.kill()
 
 
 def _stand_in_for_ps(folder: Path, monkeypatch, script: str) -> None:
