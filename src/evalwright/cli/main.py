@@ -149,7 +149,12 @@ def _check_command_on_path() -> None:
     """
     hint = "add the folder of the evalwright command to PATH, then start again"
     if path := os.environ.get("PATH"):
-        os.environ["PATH"] = os.pathsep.join(map(os.path.abspath, path.split(os.pathsep)))
+        # Joined, not normalized: after a link, ".." isn't the folder that the text says.
+        entries = [
+            entry if os.path.isabs(entry) else os.path.join(os.getcwd(), entry)
+            for entry in path.split(os.pathsep)
+        ]
+        os.environ["PATH"] = os.pathsep.join(entries)
     found = shutil.which("evalwright")
     if found is None:
         raise DaemonStartError(f"evalwright isn't on PATH: {hint}")

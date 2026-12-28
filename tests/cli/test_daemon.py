@@ -427,6 +427,20 @@ def test_a_relative_entry_of_path_leads_the_run_to_the_same_command(folders, mon
     assert os.path.samefile(shutil.which("evalwright"), COMMAND)
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_dots_after_a_link_in_path_lead_where_the_system_goes(folders, monkeypatch, relative):
+    home, folder = folders
+    (home / "inner").mkdir()
+    (home / "evalwright").symlink_to(COMMAND)
+    (folder / "link").symlink_to(home / "inner")
+    monkeypatch.chdir(folder)
+    entry = "link/.." if relative else f"{folder}/link/.."
+    monkeypatch.setenv("PATH", f"{entry}:{os.defpath}")
+    main_module._check_command_on_path()
+    monkeypatch.chdir(home / "inner")
+    assert os.path.samefile(shutil.which("evalwright"), COMMAND)
+
+
 def test_status_works_without_the_command_on_path(folders, spawn, spawn_ready):
     home, folder = folders
     spawn_ready(home)
