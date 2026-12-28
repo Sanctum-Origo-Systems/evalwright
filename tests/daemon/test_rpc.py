@@ -169,7 +169,7 @@ def test_a_method_outside_the_users_scope_is_forbidden_without_a_handler(method)
     _assert_error(rpc.dispatch(_request(method), USER), 1001)
 
 
-@pytest.mark.parametrize("method", ["no.such", "", "task.add"])
+@pytest.mark.parametrize("method", ["no.such", "", "task.list"])
 def test_an_unknown_or_unhandled_method_is_not_found(method):
     _assert_error(rpc.dispatch(_request(method), USER), -32601)
 

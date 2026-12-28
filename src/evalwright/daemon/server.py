@@ -3,6 +3,7 @@
 ``listener.py`` binds the socket, ``peer.py`` reads the caller's UID and ``rpc.py`` holds the
 protocol. This module joins them, looks up tokens and writes the ``refused`` audit rows for
 ``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
+What ``task.add`` does is in ``tasks.py``.
 """
 
 import contextlib
@@ -14,7 +15,7 @@ import signal
 import socket
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
@@ -24,6 +25,9 @@ from evalwright.daemon import peer, rpc
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
+from evalwright.daemon.preflight import DRIVERS
+from evalwright.daemon.tasks import add_task
+from evalwright.drivers.base import SourceDriver
 from evalwright.store import db
 from evalwright.store.base import Store
 from evalwright.store.repo import SqliteStore, append_audit, transaction
@@ -54,8 +58,10 @@ class Daemon:
     A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so tokens are looked up, leases extended and audit rows written through connections
-    of their own to ``config.db_path()``, whose schema must already be migrated.
+    opened it, so tokens are looked up, tasks added, leases extended and audit rows written through
+    connections of their own to ``config.db_path()``, whose schema must already be migrated.
+
+    ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID. It is
     kept nowhere else.
@@ -68,11 +74,13 @@ class Daemon:
         clock: Clock,
         *,
         peer_uid: Callable[[socket.socket], int] = peer.peer_uid,
+        drivers: Sequence[SourceDriver] = DRIVERS,
     ) -> None:
         self._config = config
         self._store = store
         self._clock = clock
         self._peer_uid = peer_uid
+        self._drivers = drivers
         self.statuses: dict[int, str] = {}
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
@@ -102,6 +110,7 @@ class Daemon:
                 # Not in __init__: the registry is shared by the whole process, so only a daemon
                 # that got the socket may put its own handlers there.
                 for method, handler in (
+                    ("task.add", self._add_task),
                     ("worker.heartbeat", self._heartbeat),
                     ("worker.report_status", self._report_status),
                 ):
@@ -232,6 +241,17 @@ class Daemon:
             # Neither the message nor the params, which may be private.
             _log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
             return None
+
+    def _add_task(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            return add_task(
+                conn,
+                self._clock,
+                self._config.home,
+                params,
+                owner=identity.owner,
+                drivers=self._drivers,
+            )
 
     def _heartbeat(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         pgid, started_at = params.get("harness_pgid"), params.get("harness_started_at")
