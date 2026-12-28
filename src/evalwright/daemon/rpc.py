@@ -120,19 +120,19 @@ def _check_caller(identity: Identity, name: str, params: dict[str, object]) -> N
     """Return if ``identity`` may make this call, else raise ``BAD_TOKEN`` or ``FORBIDDEN_SCOPE``.
 
     A revoked token is a bad one whatever its scope, except on ``worker.finish``: there the table
-    in SPEC.md#workerfinish refuses a bridge token and another attempt's token by scope first.
+    in SPEC.md#workerfinish decides by scope first. That refuses a bridge token and another
+    attempt's token. The attempt's own runner token passes with ``revoked_at`` set, and it is up
+    to the handler to answer it with the stored result or ``BAD_TOKEN``.
     """
-    revoked = identity.revoked_at is not None
-    if not revoked or name == "worker.finish":
-        method = _methods.get(name)
-        if method is not None and name not in METHOD_SCOPES:
-            if identity.kind not in method.scopes:
-                message = "this identity may not call this method"
-                raise EvalwrightError(ErrorCode.FORBIDDEN_SCOPE, message)
-        elif name in METHOD_SCOPES or identity.token_hash is not None:
-            authorize(identity, name, params)  # it refuses a token on an unknown name too
-    if revoked:
+    if identity.revoked_at is not None and name != "worker.finish":
         raise EvalwrightError(ErrorCode.BAD_TOKEN, "the token was revoked")
+    method = _methods.get(name)
+    if method is not None and name not in METHOD_SCOPES:
+        if identity.kind not in method.scopes:
+            message = "this identity may not call this method"
+            raise EvalwrightError(ErrorCode.FORBIDDEN_SCOPE, message)
+    elif name in METHOD_SCOPES or identity.token_hash is not None:
+        authorize(identity, name, params)  # it refuses a token on an unknown name too
 
 
 def read_line(stream: BinaryIO) -> bytes | None:
