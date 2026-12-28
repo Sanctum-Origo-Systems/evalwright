@@ -1,5 +1,6 @@
 """``parse_patch`` on written-out patches, on a fixture and on what git itself writes."""
 
+import hashlib
 import os
 import subprocess
 from io import BytesIO
@@ -88,7 +89,7 @@ def test_a_changed_file_with_two_hunks():
             _patch(
                 b"diff --git a/x b/x",
                 b"new file mode 100644",
-                b"index 0000000..1111111",
+                b"index 0000000..e69de29",
             ),
             FilePatch(None, "x", False, {}),
             id="added-empty",
@@ -97,7 +98,7 @@ def test_a_changed_file_with_two_hunks():
             _patch(
                 b"diff --git a/x b/x",
                 b"deleted file mode 100644",
-                b"index 1111111..0000000",
+                b"index e69de29..0000000",
             ),
             FilePatch("x", None, False, {}),
             id="deleted-empty",
@@ -285,6 +286,35 @@ def test_hunks_without_context_count_from_the_line_before():
     assert parse_patch(data)[0].new_lines == {3: b"e", 4: b"f"}
 
 
+@pytest.mark.parametrize("algorithm", ["sha1", "sha256"])
+@pytest.mark.parametrize("length", [4, 7, None])
+def test_an_empty_file_is_known_by_its_id(algorithm, length):
+    blob = hashlib.new(algorithm, b"blob 0\0", usedforsecurity=False).hexdigest()[:length].encode()
+    none = b"0" * len(blob)
+    start = b"diff --git a/x b/x"
+    added = _patch(start, b"new file mode 100644", b"index %b..%b" % (none, blob))
+    deleted = _patch(start, b"deleted file mode 100644", b"index %b..%b" % (blob, none))
+    assert parse_patch(added) == (FilePatch(None, "x", False, {}),)
+    assert parse_patch(deleted) == (FilePatch("x", None, False, {}),)
+
+
+def test_a_renamed_file_whose_lines_only_changed_places():
+    data = _patch(
+        b"diff --git a/x b/y",
+        b"similarity index 100%",
+        b"rename from x",
+        b"rename to y",
+        b"index 1111111..2222222 100644",
+        b"--- a/x",
+        b"+++ b/y",
+        b"@@ -1,2 +1,2 @@",
+        b"-one",
+        b" two",
+        b"+one",
+    )
+    assert parse_patch(data) == (FilePatch("x", "y", False, {1: b"two", 2: b"one"}),)
+
+
 # Paths
 
 
@@ -316,7 +346,7 @@ def test_a_path_is_read_wherever_it_stands(written, path):
     assert parse_patch(binary) == (FilePatch(path, path, True, {}),)
     mode = _patch(start, b"old mode 100644", b"new mode 100755")
     assert parse_patch(mode) == (FilePatch(path, path, False, {}),)
-    empty = _patch(start, b"new file mode 100644", b"index 0000000..1111111")
+    empty = _patch(start, b"new file mode 100644", b"index 0000000..e69de29")
     assert parse_patch(empty) == (FilePatch(None, path, False, {}),)
     renamed = _patch(
         b"diff --git a/x y " + new,
@@ -334,6 +364,15 @@ _HEAD = (_START, b"--- a/brown-fox", b"+++ b/brown-fox")
 _MODES = (b"old mode 100644", b"new mode 100755")
 _RENAME = (b"similarity index 100%", b"rename from brown-fox", b"rename to y")
 _EOF = b"\\ No newline at end of file"
+_ADDED = (_START, b"new file mode 100644", b"index 0000000..1111111")
+_DELETED = (_START, b"deleted file mode 100644", b"index 1111111..0000000")
+_NEXT = (b"diff --git a/brown-cat b/brown-cat", *_MODES)
+_ALTERED = (
+    b"diff --git a/brown-fox b/y",
+    b"similarity index 57%",
+    b"rename from brown-fox",
+    b"rename to y",
+)
 
 
 @pytest.mark.parametrize(
@@ -373,6 +412,41 @@ _EOF = b"\\ No newline at end of file"
         ),
         pytest.param(
             6, _patch(*_HEAD, b"@@ -5 +5 @@", b" a", b"@@ -5 +6 @@", b" b"), id="old-overlap"
+        ),
+        pytest.param(4, _patch(*_HEAD, b"@@ -1 +500 @@", b"-a", b"+brown-fox"), id="first-gap"),
+        pytest.param(
+            7,
+            _patch(*_HEAD, b"@@ -1 +1 @@", b"-a", b"+b", b"@@ -10 +90 @@", b"-a", b"+brown-fox"),
+            id="longer-new-gap",
+        ),
+        pytest.param(
+            7,
+            _patch(*_HEAD, b"@@ -1 +1 @@", b"-a", b"+b", b"@@ -90 +10 @@", b"-a", b"+brown-fox"),
+            id="longer-old-gap",
+        ),
+        pytest.param(
+            6,
+            _patch(*_HEAD, b"@@ -2 +1,0 @@", b"-a", b"@@ -4,0 +5 @@", b"+brown-fox"),
+            id="gap-without-context",
+        ),
+        pytest.param(
+            6,
+            _patch(*_ADDED, b"--- /dev/null", _HEAD[2], b"@@ -0,0 +7 @@", b"+brown-fox"),
+            id="added-after-a-gap",
+        ),
+        pytest.param(
+            8,
+            _patch(
+                *_HEAD, b"@@ -1 +1 @@", b"-a", b"+b", _EOF, b"@@ -9 +9 @@", b"-a", b"+brown-fox"
+            ),
+            id="hunk-after-the-new-end",
+        ),
+        pytest.param(
+            8,
+            _patch(
+                *_HEAD, b"@@ -1 +1 @@", b"-a", _EOF, b"+b", b"@@ -9 +9 @@", b"-a", b"+brown-fox"
+            ),
+            id="hunk-after-the-old-end",
         ),
         pytest.param(
             5,
@@ -414,6 +488,34 @@ _EOF = b"\\ No newline at end of file"
         pytest.param(2, _patch(_START), id="nothing"),
         pytest.param(3, _patch(_START, b"index 1111111..2222222 100644"), id="only-index"),
         pytest.param(5, _patch(_START, *_MODES, b"index 1111111..2222222"), id="mode-and-index"),
+        pytest.param(4, _patch(*_ADDED), id="added-without-lines"),
+        pytest.param(4, _patch(*_ADDED, *_NEXT), id="added-without-lines-before-a-file"),
+        pytest.param(4, _patch(*_DELETED), id="deleted-without-lines"),
+        pytest.param(4, _patch(*_DELETED, *_NEXT), id="deleted-without-lines-before-a-file"),
+        pytest.param(3, _patch(*_ADDED[:2]), id="added-without-index"),
+        pytest.param(3, _patch(*_DELETED[:2], *_NEXT), id="deleted-without-index"),
+        pytest.param(
+            3,
+            _patch(*_ADDED[:2], b"--- /dev/null", _HEAD[2], b"@@ -0,0 +1 @@", b"+brown-fox"),
+            id="added-lines-without-index",
+        ),
+        pytest.param(
+            3,
+            _patch(*_ADDED[:2], b"Binary files /dev/null and b/brown-fox differ"),
+            id="added-binary-without-index",
+        ),
+        pytest.param(5, _patch(*_ALTERED), id="altered-rename-without-index"),
+        pytest.param(5, _patch(*_ALTERED, *_NEXT), id="altered-rename-before-a-file"),
+        pytest.param(
+            5,
+            _patch(*_ALTERED, _HEAD[1], b"+++ b/y", b"@@ -1 +1 @@", b"-a", b"+brown-fox"),
+            id="altered-rename-lines-without-index",
+        ),
+        pytest.param(
+            6,
+            _patch(*_ALTERED, b"index 1111111..2222222 100644", *_NEXT),
+            id="altered-rename-without-lines",
+        ),
         pytest.param(3, _patch(_START, b"old mode 100644"), id="one-mode"),
         pytest.param(3, _patch(_START, b"similarity index 100%"), id="no-rename"),
         pytest.param(
@@ -487,8 +589,36 @@ def test_anything_unexpected_is_refused_by_line_number_alone(line, data):
         assert "brown" not in text and "fox" not in text
 
 
+NAMES = b"diff --git a/x b/x\n"
+CHANGED = NAMES + b"index 1111111..2222222 100644\n--- a/x\n+++ b/x\n"
+ADDED = NAMES + b"new file mode 100644\nindex 0000000..1111111\n"
+DELETED = NAMES + b"deleted file mode 100644\nindex 1111111..0000000\n"
+NEXT = b"diff --git a/y b/y\nold mode 100644\nnew mode 100755\n"
+RENAMED = b"diff --git a/x b/z\nsimilarity index 57%\nrename from x\nrename to z\n"
+EOF = b"\\ No newline at end of file\n"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        CHANGED + b"@@ -1 +500 @@\n-a\n+b\n",
+        CHANGED + b"@@ -1 +1 @@\n-a\n+b\n@@ -10 +90 @@\n-a\n+b\n",
+        CHANGED + b"@@ -1 +1 @@\n-a\n+b\n" + EOF + b"@@ -9 +9 @@\n-a\n+b\n",
+        ADDED + b"--- /dev/null\n+++ b/x\n@@ -0,0 +7 @@\n+a\n",
+        ADDED,
+        ADDED + NEXT,
+        DELETED + NEXT,
+        NAMES + b"new file mode 100644\n",
+        RENAMED + NEXT,
+    ],
+)
+def test_what_git_never_writes_is_refused(data):
+    with pytest.raises(PatchError):
+        parse_patch(data)
+
+
 def test_the_new_path_of_a_deleted_file_may_come_back():
-    deleted = _patch(b"diff --git a/x b/x", b"deleted file mode 100644", b"index 1111111..0000000")
+    deleted = _patch(b"diff --git a/x b/x", b"deleted file mode 100644", b"index e69de29..0000000")
     renamed = _patch(
         b"diff --git a/y b/x", b"similarity index 100%", b"rename from y", b"rename to x"
     )
@@ -596,6 +726,7 @@ OLD_TREE = {
     "mode b/mode.sh": (FILE, b"echo dog\n"),
     "moved.txt": (FILE, _text((3, b"moved"))),
     "moved and changed.txt": (FILE, _text((3, b"moved and changed"))),
+    "reordered.txt": (FILE, b"quick\nbrown\nfox\nlazy\ndog\n"),
     "noise b/noise.bin": (FILE, b"\0old"),
     "noise-gone.bin": (FILE, b"\0gone"),
     "same.txt": (FILE, b"same\n"),
@@ -616,6 +747,7 @@ NEW_TREE = {
     "mode b/mode.sh": (PROGRAM, b"echo dog\n"),
     "new/moved.txt": (FILE, _text((3, b"moved"))),
     "new/moved \u00fc.txt": (PROGRAM, _text((3, b"moved and changed"), (20, b"zwanzig"))),
+    "new/reordered.txt": (FILE, b"brown\nfox\nlazy\ndog\nquick\n"),
     "noise b/noise.bin": (FILE, b"\0new"),
     "noise-new.bin": (FILE, b"\0a new one"),
     "same.txt": (FILE, b"same\n"),
@@ -656,13 +788,16 @@ def test_what_git_writes_is_read(tmp_path, options):
     repo = _Repo(tmp_path)
     commits = repo.commit(OLD_TREE), repo.commit(NEW_TREE)
     diff = ["diff", "--find-renames", *options]
-    files = parse_patch(repo.git(*diff, *commits))
+    data = repo.git(*diff, *commits)
+    files = parse_patch(data)
     status = repo.git(*diff, "--name-status", "-z", *commits)
 
     assert [(file.old_path, file.new_path) for file in files] == _name_status(status)
     kinds = {field[:1] for field in status.split(b"\0") if field[:1].isupper()}  # no path is
     renames = set() if "--no-renames" in options else {b"R"}
     assert kinds == {b"A", b"D", b"M", b"T"} | renames
+    reordered = b"100%\nrename from reordered.txt\nrename to new/reordered.txt\nindex "
+    assert (reordered in data) == bool(renames)
     assert {file.new_path or file.old_path for file in files if file.binary} == {
         "noise b/noise.bin",
         "noise-gone.bin",
@@ -685,4 +820,5 @@ def test_what_git_writes_is_read(tmp_path, options):
     if options == []:
         assert shown["changed.txt"] == {*range(1, 6), *range(12, 20), *range(28, 32)}
         assert shown["new/moved.txt"] == set()
+        assert shown["new/reordered.txt"] == {*range(1, 6)}
         assert shown["new/moved \u00fc.txt"] == {*range(17, 24)}
