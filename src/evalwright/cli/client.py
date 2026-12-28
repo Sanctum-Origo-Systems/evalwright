@@ -20,14 +20,34 @@ MAX_ANSWER_BYTES = 16 * 1_048_576
 _PIECE_BYTES = 65_536  # how much of an answer is read at a time
 _RETRY_SECONDS = 0.05  # the wait before connecting again to a daemon whose backlog is full
 
+_CHECK_AND_RETRY = "check the daemon's output, then try again"
+_NOT_A_RESPONSE = "the daemon's answer is not a JSON-RPC response"
+
 
 class ClientError(Exception):
     """A call failed for a reason that has no ``ErrorCode``.
 
-    The message says what failed, then how to fix it.
+    The text says what failed, then how to fix it. If the daemon answered with a JSON-RPC error,
+    ``code`` and ``message`` are the ones it sent. Otherwise both are None.
     """
 
     exit_code = 1
+
+    def __init__(self, text: str, *, code: int | None = None, message: str | None = None) -> None:
+        super().__init__(text)
+        self.code = code
+        self.message = message
+
+
+class NoUsableAnswerError(ClientError):
+    """The daemon gave no answer, or one that can't be used. It may have done what was asked.
+
+    ``what`` is the first part of the text: what failed, without the hint.
+    """
+
+    def __init__(self, what: str, hint: str) -> None:
+        super().__init__(f"{what}: {hint}")
+        self.what = what
 
 
 class DaemonNotRunningError(ClientError):
@@ -67,7 +87,8 @@ def call(
 
     Raises ``EvalwrightError`` if the daemon answers with one of the package's error codes,
     ``DaemonNotRunningError`` if there is no daemon, ``ConfigError`` if the config is wrong or
-    its socket path too long, and ``ClientError`` for any other failure.
+    its socket path too long, ``NoUsableAnswerError`` if no usable answer came in time, and
+    ``ClientError`` for any other failure.
     """
     if config is None:
         config = load_config(Path(DEFAULT_HOME).expanduser() if home is None else home)
@@ -108,14 +129,12 @@ def _exchange(path: Path, request: bytes, timeout: float | None) -> bytes:
         except TimeoutError as error:
             raise _out_of_time() from error
         except OSError as error:
-            raise ClientError(
-                f"lost the connection to the daemon: {error.strerror}: "
-                "check the daemon's output, then try again"
+            raise NoUsableAnswerError(
+                f"lost the connection to the daemon: {error.strerror}", _CHECK_AND_RETRY
             ) from error
     if not line:
-        raise ClientError(
-            "the daemon closed the connection without an answer: "
-            "check the daemon's output, then try again"
+        raise NoUsableAnswerError(
+            "the daemon closed the connection without an answer", _CHECK_AND_RETRY
         )
     return line
 
@@ -143,7 +162,10 @@ def _read_answer(sock: socket.socket, deadline: float | None) -> bytes:
         line += piece[:end] if end else piece
         if end or not piece:
             return bytes(line)
-    raise _not_a_response()
+    raise NoUsableAnswerError(
+        f"{_NOT_A_RESPONSE}: it is longer than {MAX_ANSWER_BYTES // 1_048_576} MiB",
+        "this home holds too much for one answer, so use a new one",
+    )
 
 
 def _remaining(deadline: float | None) -> float | None:
@@ -156,17 +178,8 @@ def _remaining(deadline: float | None) -> float | None:
     return seconds
 
 
-def _out_of_time() -> ClientError:
-    return ClientError(
-        "the daemon did not answer in time: check the daemon's output, then try again"
-    )
-
-
-def _not_a_response() -> ClientError:
-    return ClientError(
-        "the daemon's answer is not a JSON-RPC response: "
-        "it may be another version of evalwright, so restart it"
-    )
+def _out_of_time() -> NoUsableAnswerError:
+    return NoUsableAnswerError("the daemon did not answer in time", _CHECK_AND_RETRY)
 
 
 def _result(line: bytes) -> dict[str, object]:
@@ -183,7 +196,9 @@ def _result(line: bytes) -> dict[str, object]:
             raise _error(code, message, rest.get("data"))
         case {"result": dict(result)}:
             return result
-    raise _not_a_response()
+    raise NoUsableAnswerError(
+        _NOT_A_RESPONSE, "it may be another version of evalwright, so restart it"
+    )
 
 
 def _error(code: int, message: str, data: object) -> Exception:
@@ -192,6 +207,8 @@ def _error(code: int, message: str, data: object) -> Exception:
     except ValueError:  # JSON-RPC's own, or from a newer daemon
         return ClientError(
             f"the daemon refused the call: {message} ({code}): "
-            "it may be another version of evalwright, so restart it"
+            "it may be another version of evalwright, so restart it",
+            code=code,
+            message=message,
         )
     return EvalwrightError(known, message, data if isinstance(data, dict) else None)

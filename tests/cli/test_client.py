@@ -166,6 +166,24 @@ def test_a_package_error_keeps_its_code_and_data(short_tmp, serve):
     assert caught.value.data == data
 
 
+def test_a_json_rpc_error_has_its_code_and_message(short_tmp, serve):
+    serve(_error(-32602))
+    with pytest.raises(ClientError) as caught:
+        call("task.add", {}, home=short_tmp)
+    assert (caught.value.code, caught.value.message) == (-32602, "it was refused")
+    assert caught.value.exit_code == 1
+    assert str(caught.value) == (
+        "the daemon refused the call: it was refused (-32602): "
+        "it may be another version of evalwright, so restart it"
+    )
+
+
+def test_a_failure_without_an_answer_has_no_code(short_tmp):
+    with pytest.raises(DaemonNotRunningError) as caught:
+        call("task.add", {}, home=short_tmp)
+    assert (caught.value.code, caught.value.message) == (None, None)
+
+
 def test_the_hint_of_an_error_is_printed(serve, run_main, capsys):
     serve(_error(1010, data={"hint": "free some space"}))
     assert run_main() == 1
@@ -231,9 +249,12 @@ def test_an_answer_of_16_mib_is_read_and_a_longer_one_refused(short_tmp):
 
 def test_the_rest_of_a_too_long_answer_is_not_read(short_tmp):
     with fake_daemon(short_tmp / "evalwright.sock", endless) as daemon:
-        with pytest.raises(ClientError, match="is not a JSON-RPC response"):
+        with pytest.raises(ClientError, match="is not a JSON-RPC response") as caught:
             call("daemon.ping", {}, home=short_tmp)
     assert daemon.sent < 32 * MIB  # more than was read: some of it is in the socket's buffer
+    text = str(caught.value)
+    assert "the daemon's answer is not a JSON-RPC response: it is longer than 16 MiB" in text
+    assert "restart" not in text
 
 
 @pytest.mark.parametrize("answer", [silent, dripping])
