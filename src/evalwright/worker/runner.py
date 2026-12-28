@@ -112,6 +112,7 @@ class AttemptContext:
     class_outputs: tuple[str, ...]  # the files the class writes to artifacts/
     endpoint: str  # its ID in the config
     auth_path: str  # the endpoint's ``auth``
+    endpoint_sha256: str  # of its settings, as in the ``SelfTestKey`` that dispatch looked up
     policy_hash: str
     harness_version: str  # the one in the attempt's row; no other version is started
     runner_token: str = field(repr=False)
@@ -239,7 +240,7 @@ def run_attempt(
 
 def _record_sandbox_off(ctx: AttemptContext, version: str, clock: Clock) -> None:
     """Add the failing self-test row, so that the next dispatch with the run's key is refused."""
-    key = SelfTestKey(ctx.endpoint, version, ctx.policy_hash, ctx.auth_path)
+    key = SelfTestKey(ctx.endpoint, version, ctx.policy_hash, ctx.auth_path, ctx.endpoint_sha256)
     with closing(db.connect(ctx.db_path)) as conn:
         record_sandbox_off(SqliteStore(conn, clock), key, ctx.attempt_id)
 

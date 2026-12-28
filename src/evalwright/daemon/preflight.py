@@ -17,7 +17,7 @@ from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.classes.loader import class_spec
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Check, Task
-from evalwright.daemon.selftests import SelfTestKey, latest_passed
+from evalwright.daemon.selftests import SelfTestKey, endpoint_sha256, latest_passed
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.registry import DRIVERS, find
 from evalwright.store.repo import SqliteStore
@@ -84,11 +84,12 @@ def selftest_present(
     tools = class_spec(task.class_).allowed_tools
     policy_hash = harness.policy_hash(tools, needs_sandbox(tools))
     version = harness.version()
-    key = SelfTestKey(endpoint["id"], version, policy_hash, endpoint["auth"])
+    settings = endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
+    key = SelfTestKey(endpoint["id"], version, policy_hash, endpoint["auth"], settings)
     if not latest_passed(store, key):
         raise EvalwrightError(
             ErrorCode.SELFTEST_REQUIRED,
-            "no passing self-test for this endpoint, harness version and policy",
+            "no passing self-test for this endpoint, its settings, harness version and policy",
             {"check": _SELFTEST_PRESENT, "hint": "run evalwright doctor --live"},
         )
     return SelfTestCheck(True, _SELFTEST_PRESENT, "", version)

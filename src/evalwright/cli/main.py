@@ -181,6 +181,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if not classes:
         raise ConfigError("config: endpoints[0].classes is empty: name a class to test")
     harness = args.harness or _harness(args.home, endpoint)
+    settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
     _check_command_on_path()
 
     all_passed = True
@@ -199,7 +200,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 # Whatever is wrong with stderr must not stop the row either.
                 with suppress(Exception):
                     _print_cause(report, debug=args.debug)
-            key = selftests.SelfTestKey(endpoint["id"], version, policy_hash, endpoint["auth"])
+            key = selftests.SelfTestKey(
+                endpoint["id"], version, policy_hash, endpoint["auth"], settings
+            )
             try:
                 # Before the row too: the runs are paid, so their result must be seen.
                 _print_probes(", ".join(names), report)

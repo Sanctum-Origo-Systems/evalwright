@@ -1,6 +1,7 @@
 """The context the daemon builds for a worker, field by field, and what it must never hold."""
 
 import dataclasses
+import hashlib
 import json
 from functools import partial
 from pathlib import Path
@@ -111,6 +112,10 @@ def test_every_field_of_a_review(home, monkeypatch):
 
     task_dir = home / "tasks" / "7"
     names = ("work/meta.json", "work/diff.patch", "work/files", "artifacts/review.json")
+    settings = (
+        b'{"env":{"EXAMPLE_BASE_URL":"http://endpoint.invalid","EXAMPLE_REGION":"fictitious-1"},'
+        b'"harness":"claude_code"}'
+    )
     assert ctx == AttemptContext(
         attempt_id=41,
         attempt_uid="01FICTITIOUSATTEMPTUID0001",
@@ -131,6 +136,7 @@ def test_every_field_of_a_review(home, monkeypatch):
         class_outputs=("review.md", "review.json"),
         endpoint="cloud",
         auth_path="cloud_profile",
+        endpoint_sha256=hashlib.sha256(settings).hexdigest(),
         policy_hash=HARNESS.policy_hash(FILE_TOOLS, False),
         harness_version="1.2.4",
         runner_token=RUNNER_TOKEN,

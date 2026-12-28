@@ -37,6 +37,7 @@ CTX = AttemptContext(
     class_outputs=("review.md", "review.json"),
     endpoint="claude-max",
     auth_path="subscription_login",
+    endpoint_sha256="c" * 64,
     policy_hash="b" * 64,
     harness_version="1.2.3",
     runner_token=TOKEN,

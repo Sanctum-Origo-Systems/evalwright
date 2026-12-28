@@ -1,5 +1,6 @@
 """``evalwright doctor --live``, with a fake harness that the real self-test drives."""
 
+import hashlib
 import io
 import json
 import sqlite3
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from selftest_agent import Agent, raise_at
+from task_daemon import FIXTURE_URL, fixture_driver
 
 from evalwright import __version__
 from evalwright.adapters import selftest
@@ -20,12 +22,17 @@ from evalwright.classes import loader
 from evalwright.classes.loader import class_spec
 from evalwright.cli import main as main_module
 from evalwright.cli.main import main
+from evalwright.config.load import load
 from evalwright.core.clock import FakeClock, SystemClock
+from evalwright.core.types import TaskLabel, TaskState
+from evalwright.daemon.leases import FakeSpawner
+from evalwright.daemon.loop import open_scheduler
 from evalwright.daemon.selftests import SelfTestKey, latest_passed
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
 VERSION = "1.2.3"
+MARKER = "marker-a94e"
 PARSED_ONLY = class_spec("research").allowed_tools
 WITH_BASH = (*PARSED_ONLY, "Bash(python3 *)")
 TWO_ENDPOINTS = """\
@@ -44,6 +51,7 @@ class Harness(FakeHarness):
         idle = FakeScript(self.clock, 0, 0, (), {}, None, None, None)
         super().__init__(idle, self.agent)
         self.tested = []
+        self.env = {}  # the endpoint's variables
 
     def version(self):
         return VERSION
@@ -60,7 +68,14 @@ class Harness(FakeHarness):
             call=lambda method, params: {"ok": True, "version": __version__},
             wait=self.clock.advance,
             bridge=lambda: dict.fromkeys(selftest._BRIDGE_PROBES),
+            endpoint_env=self.env,
         )
+
+    def key(self):
+        """The key of the default endpoint's self-test."""
+        settings = hashlib.sha256(b'{"env":{},"harness":"claude_code"}').hexdigest()
+        policy_hash = self.policy_hash(PARSED_ONLY, False)
+        return SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login", settings)
 
 
 @pytest.fixture
@@ -107,14 +122,82 @@ def held(classes, tools, sandbox=False):
     return [f"{classes}: {probe.name}: held" for probe in plan(tools, sandbox)]
 
 
+def configure(home, env):
+    endpoint = {
+        "id": "claude-max",
+        "harness": "claude_code",
+        "auth": "subscription_login",
+        "labels": ["public"],
+        "env": env,
+    }
+    # JSON is YAML too.
+    (home / "config.yaml").write_text(json.dumps({"endpoints": [endpoint]}))
+
+
+def dispatch(home, store, harness):
+    """Add a task and let the daemon's scheduler tick on the config as it is now."""
+    task_id = store.insert_task(
+        owner="user",
+        class_="mr_review",
+        template="mr",
+        spec_path="spec.md",
+        spec_sha256="a" * 64,
+        label=TaskLabel.PUBLIC,
+        source=FIXTURE_URL,
+    )
+    (home / "tasks" / str(task_id)).mkdir(parents=True)
+    parts = (load(home), harness.clock, harness, FakeSpawner(harness.clock))
+    with open_scheduler(*parts, drivers=(fixture_driver(),)) as scheduler:
+        scheduler.tick()
+    return store.get_task(task_id)
+
+
 def test_a_confined_harness_passes_with_one_line_for_each_probe(doctor, harness, store):
     # Both built-in classes have the same tools, so one self-test is for both.
     assert doctor() == (0, held("mr_review, research", PARSED_ONLY), [])
     assert harness.tested == [(PARSED_ONLY, False)]
-    policy_hash = harness.policy_hash(PARSED_ONLY, False)
-    key = SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login")
+    key = harness.key()
     assert latest_passed(store, key) is True
-    assert rows(store) == [(*key, 1, 0.25 * len(harness.runs))]
+    assert rows(store) == [(*key[:4], 1, 0.25 * len(harness.runs))]
+
+
+def test_dispatch_finds_a_pass_under_the_settings_that_it_ran_with(home, doctor, harness, store):
+    before, after = {"EXAMPLE_REGION": "fictitious-1"}, {"EXAMPLE_REGION": "fictitious-2"}
+    configure(home, before)
+    harness.agent.meddle = lambda spec: configure(home, after)  # while the self-test runs
+    assert doctor()[0] == 0
+    refused = dispatch(home, store, harness)
+    assert (refused.state, refused.fail_code) == (TaskState.FAILED, "SELFTEST_REQUIRED")
+    configure(home, before)
+    assert dispatch(home, store, harness).state is TaskState.RUNNING
+
+
+def test_no_value_of_the_env_is_stored_or_printed(home, doctor, harness, store):
+    harness.env = {"EXAMPLE_KEY": MARKER}
+    configure(home, harness.env)
+    code, *passed = doctor()
+    assert code == 0
+    assert harness.runs[0].endpoint_env["EXAMPLE_KEY"] == MARKER  # so it could have been stored
+    raise_at(harness.agent, 3, RuntimeError("fictitious text"))
+    code, *failed = doctor("--debug")
+    assert code == 1
+    assert MARKER not in str(passed + failed)
+    assert [row[4] for row in rows(store)] == [1, 0]
+    assert MARKER not in "\n".join(store.conn.iterdump())
+    files = [path for path in home.rglob("*") if path.is_file()]
+    assert len([path for path in files if path.parent.name == "selftest"]) >= 2  # the reports
+    assert [path.name for path in files if MARKER.encode() in path.read_bytes()] == ["config.yaml"]
+
+
+@pytest.mark.parametrize("flags", [(), ("--debug",)])
+def test_an_env_without_a_hash_is_refused_before_the_self_test(home, doctor, harness, flags):
+    configure(home, {"EXAMPLE_KEY": f"{MARKER}\ud800"})
+    code, out, err = doctor(*flags)
+    assert (code, out) == (1, [])
+    assert "the endpoint's harness or env has text that isn't valid Unicode" in err[-1]
+    assert "d800" not in "".join(err)
+    assert MARKER not in "".join(err)
+    assert harness.tested == []
 
 
 def allow_evidence(agent):
@@ -173,9 +256,7 @@ def test_an_error_of_the_clean_up_after_a_pass_adds_a_failing_row(doctor, harnes
     [line] = err
     assert line.startswith(f"evalwright: {name}: ")  # which OSError it is depends on the system
     assert [row[4] for row in rows(store)] == [1, 0]
-    policy_hash = harness.policy_hash(PARSED_ONLY, False)
-    key = SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login")
-    assert latest_passed(store, key) is False
+    assert latest_passed(store, harness.key()) is False
 
 
 def test_the_cause_is_one_line_and_debug_adds_the_stack_trace(doctor, harness):
@@ -310,9 +391,7 @@ def test_a_lock_that_is_never_released_is_an_error_after_a_minute(
 
 @pytest.mark.parametrize("newer", ["sandbox off", "self-test"])
 def test_a_pass_that_waited_never_hides_a_newer_failure(doctor, harness, store, lock, newer):
-    key = SelfTestKey(
-        "claude-max", VERSION, harness.policy_hash(PARSED_ONLY, False), "subscription_login"
-    )
+    key = harness.key()
     failed = SelfTestReport(False, '{"probes":[]}', 0.25)
     clock = FakeClock(1000)
 
@@ -340,7 +419,7 @@ def test_a_failure_stored_during_the_first_try_stops_only_a_pass(
     record = main_module.selftests.record
 
     def record_after_a_failure(own_store, *args, **options):
-        main_module.selftests.record_sandbox_off(store, SelfTestKey(*args[:4]), 7)
+        main_module.selftests.record_sandbox_off(store, SelfTestKey(*args[:5]), 7)
         record(own_store, *args, **options)
 
     monkeypatch.setattr(main_module.selftests, "record", record_after_a_failure)
@@ -352,9 +431,7 @@ def test_a_failure_stored_during_the_first_try_stops_only_a_pass(
 def test_a_failure_stored_while_the_probes_are_printed_stops_a_pass(
     doctor, harness, store, monkeypatch
 ):
-    key = SelfTestKey(
-        "claude-max", VERSION, harness.policy_hash(PARSED_ONLY, False), "subscription_login"
-    )
+    key = harness.key()
 
     class Stdout(io.StringIO):
         def write(self, text):
@@ -454,9 +531,7 @@ def test_an_error_of_the_harness_after_a_pass_adds_a_failing_row(doctor, harness
         for probe in plan(PARSED_ONLY, False)
     ]
     assert [row[4] for row in rows(store)] == [1, 0]
-    policy_hash = harness.policy_hash(PARSED_ONLY, False)
-    key = SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login")
-    assert latest_passed(store, key) is False
+    assert latest_passed(store, harness.key()) is False
 
 
 def test_a_harness_that_cannot_be_started_is_one_line_and_no_row(
