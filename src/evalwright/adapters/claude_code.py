@@ -250,7 +250,8 @@ class ClaudeCode:
         if self._recording is not None:
             return self._recording.version
         env = build_env(self._parent_env, self._home, self._home / "cache", {})
-        del env["TMPDIR"]  # a run's own folder, and this is no run
+        for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+            del env[name]  # a run's own folder, and this is no run
         try:
             done = subprocess.run(
                 ["claude", "--version"],

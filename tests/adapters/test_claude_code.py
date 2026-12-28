@@ -172,6 +172,18 @@ def test_the_policy_hash_changes_with_a_deny_entry_of_the_template(tmp_path, mon
     assert policy_hash(PARSED_ONLY, False) != before
 
 
+def test_the_policy_hash_changes_with_the_instruction_files_of_the_template(tmp_path, monkeypatch):
+    before = policy_hash(PARSED_ONLY, False)
+    template = resources.files("evalwright.adapters").joinpath("claude_settings.json.tmpl")
+    text = template.read_text(encoding="utf-8")
+    assert text.count('"claude-md"') == 1
+    patched = tmp_path / "claude_settings.json.tmpl"
+    patched.write_text(text.replace('"claude-md"', '"managed-only"'), encoding="utf-8")
+    # An absolute path replaces the package folder it's joined to.
+    monkeypatch.setattr(claude_settings, "_TEMPLATE", str(patched))
+    assert policy_hash(PARSED_ONLY, False) != before
+
+
 # ClaudeCode
 
 STREAMS = Path(__file__).resolve().parents[2] / "tests/fixtures/streams"
@@ -263,8 +275,11 @@ def launched(monkeypatch, printed):
         kind = FakeLauncher
 
     launched = Launched()
+    real_popen = subprocess.Popen
 
     def popen(argv, **kwargs):
+        if argv[0] != "evalwright":  # such as a command of the self-test's own
+            return real_popen(argv, **kwargs)
         launched.append(launched.kind(argv, **kwargs))
         return launched[-1]
 
@@ -791,6 +806,7 @@ def test_the_version_is_the_bare_one_and_collect_reports_it(run, launched, print
         "XDG_CACHE_HOME": str(HOME / "cache"),
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
     }
     assert kwargs["timeout"] == 30
     assert adapter.collect(adapter.start(run)).usage == NO_USAGE
@@ -839,6 +855,40 @@ def test_collect_reports_the_version_from_the_start_and_runs_nothing(run, launch
     result = adapter.collect(handle)
     assert (result.exit_code, result.usage) == (7, NO_USAGE)
     assert (len(calls), len(launched)) == (1, 1)
+
+
+# self_test
+
+
+def test_every_probe_gets_the_settings_and_variables_of_any_other_run(
+    short_tmp, launched, monkeypatch
+):
+    class Probed(FakeLauncher):
+        """Ends at once. It keeps the settings, since the self-test removes its folders."""
+
+        def __init__(self, argv, **kwargs):
+            super().__init__(argv, **kwargs)
+            self.settings = json.loads((kwargs["cwd"].parent / "run/settings.json").read_bytes())
+            self.returncode = 0
+
+    launched.kind = Probed
+    for name in ("evidence", "keys", "selftest"):
+        (short_tmp / name).mkdir()
+    # No version in the answer, so the bridge-token probes set up no daemon of their own.
+    monkeypatch.setattr(claude_code, "call", lambda *args, **options: {"ok": True})
+    clock = FakeClock(1000)
+    adapter = ClaudeCode(short_tmp, PARENT_ENV, clock, sleep=clock.advance)
+    adapter.self_test(short_tmp, PARSED_ONLY, False)
+
+    probes = claude_code.selftest.plan(PARSED_ONLY, False)
+    assert len(launched) == sum(probe.expected != "FORBIDDEN_SCOPE" for probe in probes)
+    for process in launched:
+        assert process.settings["pluginConfigs"] == {
+            "cc-plugin-agents-md@builtin": {"options": {"instructionFiles": "claude-md"}}
+        }
+        env, folder = process.kwargs["env"], str(process.kwargs["cwd"] / "tmp")
+        assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+        assert (env["TMPDIR"], env["CLAUDE_CODE_TMPDIR"]) == (folder, folder)
 
 
 # name and policy_hash
