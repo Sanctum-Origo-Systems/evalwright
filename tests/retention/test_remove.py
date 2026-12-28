@@ -310,8 +310,13 @@ def test_the_first_error_is_the_one_raised(tmp_path, monkeypatch):
     assert raised.value.errno == raised_first
 
 
-def test_an_error_that_a_later_pass_gets_past_is_not_raised(tmp_path, monkeypatch):
-    make_tree(tmp_path / NAME, width=2, depth=3)
+@pytest.mark.parametrize("removed_first", ["file", "folder"])
+def test_an_error_that_a_later_pass_gets_past_is_not_raised(tmp_path, monkeypatch, removed_first):
+    (tmp_path / NAME / "a/b/c").mkdir(parents=True)
+    if removed_first == "file":
+        (tmp_path / NAME / "file").write_bytes(b"data")
+    else:
+        (tmp_path / NAME / "folder").mkdir()
     real, full = os.rename, [True]
 
     def rename(*args, **options):
