@@ -1,0 +1,208 @@
+"""The check on a review and the two files written from it (SPEC.md#review-output-checks).
+
+Whoever wrote the change may have steered the harness, so nothing in a review is trusted: not its
+form, not the places it names and not its text, which could load an image where it's shown.
+"""
+
+import json
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from evalwright.core.patch import FilePatch
+
+_CHECK = "review_schema"  # the output check's name in SPEC.md
+_SCHEMA = "review.v1"
+_SEVERITIES = ("blocker", "major", "minor", "nit")  # in the order of review.md
+_MAX_COMMENTS = 200
+
+
+class OutputCheckError(Exception):
+    """An output of the harness failed ``check``. It holds nothing of that output."""
+
+    def __init__(self, check: str) -> None:
+        super().__init__(check)
+        self.check = check
+
+
+@dataclass(frozen=True)
+class CheckedReview:
+    """The files to write in place of the harness's, and the review's scores."""
+
+    review_json: bytes
+    review_md: bytes
+    comments: int  # how many stayed
+    anchors_dropped: int
+
+
+class _Comment(NamedTuple):
+    """A comment with the keys of ``review.v1``, in the order they are written in."""
+
+    file: str
+    line: int
+    severity: str
+    comment: str
+    evidence: str
+
+
+def check_review(
+    raw: bytes | None, patch: Sequence[FilePatch], meta: Mapping[str, object]
+) -> CheckedReview:
+    """Check ``raw``, the harness's ``review.json``, and write both files from what stays of it.
+
+    ``raw`` is None if there is no such file. ``patch`` and ``meta`` must be from before the
+    harness started. Raises ``OutputCheckError`` if ``raw`` isn't a valid review of the source.
+    """
+    comments = _read_comments(raw, meta["source"])
+    if comments is None:
+        # Raised out here: an error of the JSON parser holds the whole review.
+        raise OutputCheckError(_CHECK)
+    lines = {file.new_path: file.new_lines for file in patch if file.new_path is not None}
+    cleaned = [
+        comment._replace(comment=_clean(comment.comment), evidence=_clean(comment.evidence))
+        for comment in comments
+        if comment.line in lines.get(comment.file, ())
+    ]
+    kept = [comment for comment in cleaned if comment.comment]
+    return CheckedReview(
+        review_json=_review_json(kept, meta),
+        review_md=_review_md(kept, patch, meta),
+        comments=len(kept),
+        anchors_dropped=len(comments) - len(kept),
+    )
+
+
+# Reading
+
+
+def _read_comments(raw: bytes | None, source: object) -> list[_Comment] | None:
+    """The comments of ``raw``, or None if it isn't a valid review of ``source``."""
+    if raw is None:
+        return None
+    try:
+        # Decoded here because json.loads() would also take UTF-16 and UTF-32 bytes.
+        review = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_refuse_constant
+        )
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply
+        return None
+    if (
+        not isinstance(review, dict)
+        or review.keys() != {"schema", "source", "comments"}
+        or review["schema"] != _SCHEMA
+        or not isinstance(review["source"], str)
+        or review["source"] != source
+        or not isinstance(review["comments"], list)
+        or len(review["comments"]) > _MAX_COMMENTS
+        or not all(_is_comment(comment) for comment in review["comments"])
+    ):
+        return None
+    return [_Comment(**comment) for comment in review["comments"]]
+
+
+def _is_comment(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.keys() == set(_Comment._fields)
+        and _is_relative_path(value["file"])
+        and type(value["line"]) is int  # not isinstance(): in Python True is an int
+        and value["line"] >= 1
+        and value["severity"] in _SEVERITIES
+        and isinstance(value["comment"], str)
+        and value["comment"] != ""
+        and isinstance(value["evidence"], str)
+    )
+
+
+def _is_relative_path(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value != ""
+        and not value.startswith("/")
+        and ".." not in value.split("/")
+    )
+
+
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value = dict(pairs)
+    if len(value) != len(pairs):  # Python would keep the last of them
+        raise ValueError("a key is repeated")
+    return value
+
+
+def _refuse_constant(name: str) -> None:
+    # Python reads NaN, Infinity and -Infinity, which JSON doesn't have.
+    raise ValueError(f"{name} is not JSON")
+
+
+# Writing
+
+
+def _clean(text: str) -> str:
+    """``text`` with ``\\n`` as its line break, and without control and other invisible characters.
+
+    Those are Unicode's C categories, which also hold what turns the direction of text around.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(
+        char for char in text if char in "\n\t" or not unicodedata.category(char).startswith("C")
+    )
+
+
+def _review_json(comments: list[_Comment], meta: Mapping[str, object]) -> bytes:
+    review = {
+        "schema": _SCHEMA,
+        "source": meta["source"],
+        "comments": [comment._asdict() for comment in comments],
+    }
+    # In ASCII, so an invisible character in the source or a path, which stay as they are, shows.
+    return (json.dumps(review, indent=2) + "\n").encode("ascii")
+
+
+def _review_md(
+    comments: list[_Comment], patch: Sequence[FilePatch], meta: Mapping[str, object]
+) -> bytes:
+    """The review for a reader. Text that isn't from this code is only in indented code blocks.
+
+    There is no list in it: four spaces would continue an item instead of starting a code block.
+    """
+    parts = [
+        "# Review",
+        _value("Source", meta["source"]),
+        _value("Base", meta["base"]),
+        _value("Head", meta["head"]),
+        "## Comments",
+    ]
+    if not comments:
+        parts.append("There are no comments.")
+    ordered = sorted(
+        comments,
+        key=lambda comment: (_SEVERITIES.index(comment.severity), comment.file, comment.line),
+    )
+    for number, comment in enumerate(ordered, start=1):
+        parts += [
+            f"### Comment {number}: {comment.severity}",
+            _value("File", comment.file),
+            f"Line: {comment.line}",
+            _value("Comment", comment.comment),
+            _value("Evidence", comment.evidence),
+        ]
+    # A deleted file has only its old path.
+    unseen = [file.new_path or file.old_path for file in patch if file.binary]
+    if unseen:
+        parts.append("## Changed files that the diff shows without lines")
+        parts.append("\n".join(_code_block(path) for path in unseen))
+    return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+def _value(label: str, text: str) -> str:
+    """``text`` in a code block of its own under ``label``."""
+    block = _code_block(text)
+    return f"{label}:\n\n{block}" if block else f"{label}: none"
+
+
+def _code_block(text: str) -> str:
+    """The lines of ``text``, cleaned and indented. It needs an empty line before it."""
+    # splitlines() also splits at U+2028 and U+2029, which some viewers show as line breaks.
+    return "\n".join("    " + line for line in _clean(text).splitlines())
