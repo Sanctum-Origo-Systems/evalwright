@@ -53,6 +53,8 @@ class Daemon:
         self.spawner = Spawner(self.clock)
         self.checked = []  # the (task, path) of each check
         self.check = lambda task, path: Check(True, "fake", "")
+        self.version_calls = 0
+        self.version = lambda: "1.2.3"
         self.configure("")
 
     def configure(self, text):
@@ -66,9 +68,14 @@ class Daemon:
             self.spawner,
             endpoint="fake-endpoint",
             harness="fake-harness",
-            harness_version="1.2.3",
+            harness_version=self._read_version,
             rng=_rng(),
         )
+
+    def _read_version(self):
+        assert not self.conn.in_transaction  # it starts a process
+        self.version_calls += 1
+        return self.version()
 
     def _run_check(self, task, path):
         assert not self.conn.in_transaction  # a check may be slow
@@ -419,6 +426,70 @@ def test_a_dispatch_creates_the_attempt(daemon):
     assert spawned.attempt == attempt
     assert type(spawned.attempt.state) is AttemptState
     assert spawned.task == daemon.store.get_task(task_id)
+
+
+def test_the_harness_version_is_read_once_for_each_dispatch(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    daemon.tick()
+    assert daemon.version_calls == 0  # the queue is empty
+
+    failing = daemon.add_task()
+    daemon.check = lambda task, path: Check(False, "fake", "")
+    daemon.tick()
+    assert daemon.states(failing) == ["failed"]
+    assert daemon.version_calls == 0
+
+    daemon.check = lambda task, path: Check(True, "fake", "")
+    daemon.version = lambda: f"1.2.{daemon.version_calls}"
+    daemon.add_task(), daemon.add_task()
+    daemon.tick()
+    assert daemon.version_calls == 2
+    assert [attempt.harness_version for attempt in daemon.attempts()] == ["1.2.1", "1.2.2"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError(MARKER), EvalwrightError(ErrorCode.SELFTEST_REQUIRED, MARKER, {"check": MARKER})],
+    ids=["runtime-error", "own-type"],
+)
+def test_a_version_that_cannot_be_read_fails_the_task(daemon, capfd, caplog, error):
+    first, second = daemon.add_task(), daemon.add_task()
+
+    def fail():
+        raise error
+
+    daemon.version = fail
+    daemon.tick()
+
+    name = type(error).__name__
+    task = daemon.store.get_task(first)
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "PREFLIGHT_FAILED", name)
+    assert daemon.audit(first) == [
+        ("preflight_started", {}),
+        ("preflight_failed", {"check": name, "code": "PREFLIGHT_FAILED"}),
+    ]
+    daemon.assert_nothing_started()
+    assert daemon.spawner.spawns == []
+    assert MARKER not in "\n".join(daemon.conn.iterdump())
+    assert MARKER not in "".join(capfd.readouterr()) + caplog.text
+
+    daemon.version = lambda: "1.2.3"
+    daemon.tick()
+    assert daemon.states(first, second) == ["failed", "running"]
+
+
+def test_a_task_cancelled_while_the_version_is_read_stays_cancelled(daemon):
+    task_id = daemon.add_task()
+
+    def fail():
+        daemon.cancel(task_id)
+        raise RuntimeError(MARKER)
+
+    daemon.version = fail
+    daemon.tick()
+    assert daemon.states(task_id) == ["cancelled"]
+    assert daemon.store.get_task(task_id).fail_code is None
+    daemon.assert_nothing_started()
 
 
 def test_a_retry_is_a_new_attempt(daemon):

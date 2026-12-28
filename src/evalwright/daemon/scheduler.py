@@ -43,12 +43,23 @@ class _Failure(NamedTuple):
     check: str | None  # None if the error doesn't name its check
 
 
+def _bug(error: Exception) -> _Failure:
+    """The failure for an error that isn't a check's own refusal.
+
+    If it were raised, the task would be requeued, picked first again and block every other one.
+    Its message is dropped, because it may hold a path.
+    """
+    return _Failure(ErrorCode.PREFLIGHT_FAILED, type(error).__name__)
+
+
 class Scheduler:
     """Starts attempts, on a connection from ``db.connect``, already migrated.
 
     It works only while ``tick`` runs. The number of worker slots, the lease TTL and the home
-    folder are those of ``config``. ``rng(n)`` returns ``n`` random bytes. It makes the tokens as
-    well as the attempt's ``uid``, so outside tests it must be ``secrets.token_bytes``.
+    folder are those of ``config``. ``harness_version`` is called once for each dispatch, because
+    the harness may be updated between two of them. ``rng(n)`` returns ``n`` random bytes. It makes
+    the tokens as well as the attempt's ``uid``, so outside tests it must be
+    ``secrets.token_bytes``.
     """
 
     def __init__(
@@ -61,7 +72,7 @@ class Scheduler:
         *,
         endpoint: str,
         harness: str,
-        harness_version: str,
+        harness_version: Callable[[], str],
         rng: Callable[[int], bytes],
     ) -> None:
         scheduler = config.data["scheduler"]
@@ -87,12 +98,12 @@ class Scheduler:
         A tick ends early after a task that fails its checks or whose runner can't be started.
         The next one goes on with the next task.
 
-        Call it outside a transaction. What a check raises fails the task and is not raised here.
-        Nor is what the spawner raises when it starts a runner: one that can't be started is a
-        lost worker, so its attempt has ended and the retry rule applies. What it raises while a
-        lease is handled is logged. An error from the database is raised. One while an attempt is
-        being started leaves no attempt, and the task stays in ``preflight`` until the next daemon
-        start.
+        Call it outside a transaction. What a check or ``harness_version`` raises fails the task
+        and is not raised here. Nor is what the spawner raises when it starts a runner: one that
+        can't be started is a lost worker, so its attempt has ended and the retry rule applies.
+        What it raises while a lease is handled is logged. An error from the database is raised.
+        One while an attempt is being started leaves no attempt, and the task stays in
+        ``preflight`` until the first tick of a new ``Scheduler``.
         """
         if not self._preflight_reset:
             self._reset_preflight()
@@ -126,10 +137,16 @@ class Scheduler:
 
         Returns whether the tick goes on: the attempt has started, or the task was cancelled.
         """
-        failure = self._run_preflight(task)
+        version, failure = "", self._run_preflight(task)
         if failure is None:
-            return self._start_attempt(task.id)
-        return self._fail(task.id, failure)
+            try:
+                version = self._harness_version()  # outside a transaction: it starts a process
+            except Exception as error:
+                failure = _bug(error)
+        # Not in the handler: an error raised there would carry the dropped one with it.
+        if failure is not None:
+            return self._fail(task.id, failure)
+        return self._start_attempt(task.id, version)
 
     def _pick(self) -> Task | None:
         """Move the first runnable task to ``preflight``. None if there is none, or no free slot.
@@ -172,9 +189,7 @@ class Scheduler:
             check = (error.data or {}).get("check")
             return _Failure(error.code, check if isinstance(check, str) else None)
         except Exception as error:
-            # A bug in a check. If it were raised, the task would be requeued, picked first again
-            # and block every other one. Its message is dropped, because it may hold a path.
-            return _Failure(ErrorCode.PREFLIGHT_FAILED, type(error).__name__)
+            return _bug(error)
         return None
 
     def _fail(self, task_id: int, failure: _Failure) -> bool:
@@ -198,7 +213,7 @@ class Scheduler:
             )
         return False
 
-    def _start_attempt(self, task_id: int) -> bool:
+    def _start_attempt(self, task_id: int, harness_version: str) -> bool:
         """Add the attempt with its tokens and lease, and spawn its runner.
 
         Returns False if the runner can't be started, and True if it has been or if the task was
@@ -220,7 +235,7 @@ class Scheduler:
                 if self._cancelled(task_id):
                     return True
                 now = self._clock.now()
-                attempt = self._add_attempt(task_id, now)
+                attempt = self._add_attempt(task_id, harness_version, now)
                 runner_token, bridge_token = issue_tokens_in(
                     self._conn, task_id, attempt.id, at=now, rng=self._rng
                 )
@@ -287,7 +302,7 @@ class Scheduler:
         """Whether the user cancelled the task while its checks ran."""
         return self._store.get_task(task_id).state is TaskState.CANCELLED
 
-    def _add_attempt(self, task_id: int, now: int) -> Attempt:
+    def _add_attempt(self, task_id: int, harness_version: str, now: int) -> Attempt:
         uid = new_ulid(now * 1000, self._rng)
         [row] = self._conn.execute(
             "INSERT INTO attempts (uid, task_id, n, endpoint, harness, harness_version, state, "
@@ -300,7 +315,7 @@ class Scheduler:
                 "task_id": task_id,
                 "endpoint": self._endpoint,
                 "harness": self._harness,
-                "harness_version": self._harness_version,
+                "harness_version": harness_version,
                 "state": AttemptState.RUNNING,
                 "started_at": now,
                 "evidence_dir": str(self._home / "evidence" / uid),

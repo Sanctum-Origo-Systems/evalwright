@@ -86,7 +86,7 @@ class Served:
             self.spawner,
             endpoint="fake",
             harness="fake",
-            harness_version="1.2.3",
+            harness_version=lambda: "1.2.3",
             rng=lambda size: hashlib.shake_256(str(next(calls)).encode()).digest(size),
         )
 

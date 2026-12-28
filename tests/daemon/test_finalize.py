@@ -145,7 +145,7 @@ class Queue:
             self.spawner,
             endpoint="fake",
             harness="fake",
-            harness_version="1.2.3",
+            harness_version=lambda: "1.2.3",
             rng=self.rng,
         )
 

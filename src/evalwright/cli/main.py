@@ -8,6 +8,7 @@ import signal
 import socket
 import sqlite3
 import sys
+import threading
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -27,18 +28,26 @@ from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
 from evalwright.cli.launch import launch
 from evalwright.cli.text import one_line as _one_line
+from evalwright.config.load import Config
 from evalwright.config.schema import ConfigError
 from evalwright.core.clock import Clock, SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.daemon import selftests
+from evalwright.daemon.context import build_context
 from evalwright.daemon.finalize_guards import revoke_finished_attempts
 from evalwright.daemon.listener import DaemonStartError
+from evalwright.daemon.loop import SchedulerLoop, open_scheduler
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
+from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.mcp.worker_server import BridgeError, server_from_env
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
+from evalwright.worker.env import build_env
+
+# The calls after which a task may be ready to start: a new one, or one that waited for a slot.
+_WAKING_METHODS = frozenset({"task.add", "worker.finish"})
 
 # What follows the :// of a URL in a usage error. The URL ends at a space, or at the quote that
 # argparse puts around it. A quote with more behind it is still part of the URL.
@@ -68,19 +77,66 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
+    """Serve the API and run the scheduler until SIGINT or SIGTERM."""
     config = load_config(args.home)
+    endpoint = _endpoint_for_tasks(config)
+    harness = args.harness or _harness(args.home, endpoint)
     with closing(_open_database(config.db_path())) as conn:
         clock = SystemClock()
-        daemon = Daemon(config, SqliteStore(conn, clock), clock)
+
+        def after_call(method: str) -> None:
+            if method in _WAKING_METHODS:
+                loop.wake()
+
+        daemon = Daemon(config, SqliteStore(conn, clock), clock, after_call=after_call)
+        spawner = ProcessSpawner(
+            partial(build_context, config=config, harness=harness), config.socket_path()
+        )
+        loop = SchedulerLoop(
+            partial(open_scheduler, config, clock, harness, spawner),
+            config.data["scheduler"]["tick_seconds"],
+            db_path=config.db_path(),
+            after_tick=daemon.drop_ended_statuses,
+        )
+        # A daemon thread, so that a check in progress can't keep the process alive.
+        thread = threading.Thread(target=loop.run, name="evalwright-scheduler", daemon=True)
 
         def on_ready() -> None:
             # No request is answered until this returns, and no other daemon has this home.
             revoke_finished_attempts(conn, clock)
+            thread.start()
             print("evalwright daemon ready", flush=True)
 
         with _on_stop_signals(daemon.shutdown) as signals:
-            daemon.serve_forever(on_ready=on_ready, signals=signals)
+            try:
+                daemon.serve_forever(on_ready=on_ready, signals=signals)
+            finally:
+                loop.stop()
     return 0
+
+
+def _endpoint_for_tasks(config: Config) -> Mapping[str, object]:
+    """The config's entry of the endpoint that tasks run on: the first.
+
+    Raises ``DaemonStartError`` or ``ConfigError`` for what would make every attempt fail: a
+    built-in class that doesn't load, no endpoint, or an endpoint ``env`` that a run refuses.
+    """
+    for name in class_names():
+        try:
+            class_spec(name)
+        except EvalwrightError as error:
+            raise DaemonStartError(
+                f"cannot load the class {name}: {error.message}: install evalwright again"
+            ) from error
+    endpoints = config.data["endpoints"]
+    if not endpoints:
+        raise ConfigError("config: endpoints is empty: add the endpoint to run tasks on")
+    endpoint = endpoints[0]
+    try:
+        build_env({}, Path(), Path(), endpoint.get("env", {}))  # only to have the names checked
+    except ValueError as error:
+        raise ConfigError(f"config: endpoints[0].env: {error}: remove it") from error
+    return endpoint
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -344,7 +400,8 @@ def main(
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
     real one. ``clock`` is what ``status`` and ``show`` measure ages with, by default the
-    machine's. ``harness`` is what ``doctor`` tests, by default the one that the config names.
+    machine's. ``harness`` is what ``doctor`` tests and what ``daemon`` asks for its version and
+    policy, by default the one that the config names.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform

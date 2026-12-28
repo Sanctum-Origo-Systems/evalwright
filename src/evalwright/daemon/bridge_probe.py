@@ -207,7 +207,7 @@ def _start_attempt(conn: sqlite3.Connection, clock: Clock, config: Config) -> _A
         spawner,
         endpoint="selftest",
         harness="selftest",
-        harness_version="0",
+        harness_version=lambda: "0",
         rng=secrets.token_bytes,
     )
     scheduler.tick()
