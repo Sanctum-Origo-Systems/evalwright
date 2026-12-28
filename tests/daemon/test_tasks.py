@@ -2,6 +2,7 @@
 
 import hashlib
 import inspect
+import json
 import os
 import shutil
 import sqlite3
@@ -33,6 +34,7 @@ MARKER = "marker-51c9"
 TEXT = f"{MARKER} Größe\r\nsecond line"
 MR = {"class": "mr_review", "template": "mr", "source": FIXTURE_URL}
 OTHER_URL = "https://example.com/x/y/pull/1"
+HOST_MATCH = {"host": "EXAMPLE.*"}  # matches the host of OTHER_URL
 
 
 @pytest.fixture
@@ -116,7 +118,7 @@ def test_the_spec_is_a_file_that_the_row_points_to(daemon):
 def test_only_the_owner_can_read_the_spec_whatever_the_umask(short_tmp, conn):
     before = os.umask(0)
     try:
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user", rules=())
     finally:
         os.umask(before)
     folder = short_tmp / "tasks" / "1"
@@ -133,7 +135,7 @@ def test_the_spec_and_its_folders_are_synced_before_the_commit(short_tmp, conn, 
         synced.append((status.st_ino, size, conn.in_transaction))
 
     monkeypatch.setattr(tasks.os, "fsync", fsync)
-    tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": TEXT}, owner="user")
+    tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": TEXT}, owner="user", rules=())
 
     folder = short_tmp / "tasks" / "1"
     assert synced == [
@@ -296,6 +298,73 @@ def test_the_preflight_still_checks_a_fixture_that_was_fine_when_added(short_tmp
             daemon.store.get_task(task_id), daemon.task_dir(task_id), drivers=[driver]
         )
     assert (check.ok, check.name) == (False, "fixture_manifest")
+
+
+def _write_rules(home, *rules):
+    """Write a config with these label rules, each an ID, a ``match`` and a label."""
+    rules = [{"id": id_, "match": match, "label": label} for id_, match, label in rules]
+    # JSON is YAML too.
+    (home / "config.yaml").write_text(json.dumps({"labels": {"rules": rules}}), encoding="utf-8")
+
+
+def _recording_driver(visibility):
+    return _TwoSpellings({OTHER_URL: FakeSource("t", "b", "main", "topic", (), "", {}, visibility)})
+
+
+def _assert_labelled(daemon, result, label, rule):
+    """The answer, the task, its label row and its audit row all say the same."""
+    task_id = result["task_id"]
+    assert result["label"] == label
+    assert _rows(daemon, "SELECT id, label FROM tasks") == [(task_id, label)]
+    assert _rows(daemon, "SELECT task_id, to_label, rule FROM labels") == [(task_id, label, rule)]
+    assert daemon.audit()[-1] == (NOW, task_id, "user", "label_set", {"label": label, "rule": rule})
+
+
+@pytest.mark.parametrize("label", ["work_confidential", "private"])
+def test_a_matching_host_rule_decides_and_the_driver_is_not_asked(short_tmp, label):
+    _write_rules(short_tmp, ("other", {"host": "*.test"}, "private"), ("ours", HOST_MATCH, label))
+    driver = _recording_driver("public")
+    with serve(short_tmp, drivers=[driver]) as daemon:
+        result = daemon.call("task.add", **MR | {"source": OTHER_URL})["result"]
+        _assert_labelled(daemon, result, label, "ours")
+    assert driver.asked == []
+
+
+@pytest.mark.parametrize(
+    ("visibility", "label", "rule"),
+    [("public", "public", "proof:public"), ("private", "private", "unknown")],
+)
+@pytest.mark.parametrize(
+    "unused",
+    [
+        ("other-host", {"host": "*.test"}, "work_confidential"),
+        ("public-label", {"host": "*"}, "public"),
+        ("with-a-path", {"host": "*", "path": "**"}, "work_confidential"),
+    ],
+    ids=lambda unused: unused[0],
+)
+def test_without_a_match_the_driver_is_asked_once(short_tmp, unused, visibility, label, rule):
+    _write_rules(short_tmp, unused)
+    driver = _recording_driver(visibility)
+    with serve(short_tmp, drivers=[driver]) as daemon:
+        result = daemon.call("task.add", **MR | {"source": OTHER_URL})["result"]
+        _assert_labelled(daemon, result, label, rule)
+    assert driver.asked == [OTHER_URL]
+
+
+def test_a_fixture_has_no_host_for_a_rule_to_match(short_tmp):
+    _write_rules(short_tmp, ("every-host", {"host": "*"}, "private"))
+    with serve(short_tmp) as daemon:
+        result = daemon.call("task.add", **MR)["result"]
+        _assert_labelled(daemon, result, "public", "proof:public")
+
+
+def test_the_rules_are_those_the_daemon_started_with(short_tmp):
+    _write_rules(short_tmp, ("before", HOST_MATCH, "work_confidential"))
+    with serve(short_tmp, drivers=[_fake_driver("public")]) as daemon:
+        _write_rules(short_tmp, ("after", HOST_MATCH, "private"))
+        result = daemon.call("task.add", **MR | {"source": OTHER_URL})["result"]
+        _assert_labelled(daemon, result, "work_confidential", "before")
 
 
 @pytest.mark.parametrize("function", [tasks.add_task, Daemon])
@@ -492,12 +561,12 @@ def test_a_failed_write_leaves_neither_rows_nor_a_folder(short_tmp, conn, table)
         f"CREATE TRIGGER fail BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'planted'); END"
     )
     with pytest.raises(sqlite3.IntegrityError, match="planted"):
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user", rules=())
     assert conn.execute("SELECT * FROM tasks").fetchall() == []
     assert _folders(short_tmp) == []
 
     conn.execute("DROP TRIGGER fail")
-    added = tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+    added = tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user", rules=())
     assert _folders(short_tmp) == [str(added["task_id"])]
 
 
@@ -514,7 +583,7 @@ def test_the_clean_up_after_a_failure_holds_the_write_lock(short_tmp, conn, monk
 
     monkeypatch.setattr(tasks, "_remove_leftover", recording_remove_leftover)
     with pytest.raises(sqlite3.IntegrityError, match="planted"):
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user", rules=())
     assert in_transaction == [True, True]  # before the folder is made, and after the failure
     assert _folders(short_tmp) == []
 
@@ -528,7 +597,7 @@ def test_the_clean_up_after_a_failure_keeps_a_file_of_something_else(short_tmp, 
 
     monkeypatch.setattr(tasks.os, "fsync", failing_fsync)
     with pytest.raises(OSError, match="planted"):
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": TEXT}, owner="user")
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": TEXT}, owner="user", rules=())
     assert conn.execute("SELECT * FROM tasks").fetchall() == []
     assert _entries(folder) == {"spec.md": TEXT.encode(), "notes.md": b"notes"}
 
@@ -539,12 +608,14 @@ def test_without_the_write_lock_the_folder_stays_for_the_next_task(short_tmp, co
         "CREATE TRIGGER fail BEFORE INSERT ON labels BEGIN SELECT RAISE(ROLLBACK, 'planted'); END"
     )
     with pytest.raises(sqlite3.IntegrityError, match="planted"):
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "first"}, owner="user")
+        tasks.add_task(
+            conn, FakeClock(NOW), short_tmp, MR | {"text": "first"}, owner="user", rules=()
+        )
     assert conn.execute("SELECT * FROM tasks").fetchall() == []
     assert _entries(short_tmp / "tasks") == {"1": {"spec.md": b"first"}}
 
     conn.execute("DROP TRIGGER fail")
-    tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "second"}, owner="user")
+    tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "second"}, owner="user", rules=())
     assert _entries(short_tmp / "tasks") == {"1": {"spec.md": b"second"}}
 
 
@@ -555,10 +626,14 @@ def test_after_a_failed_commit_no_row_is_left_and_the_next_task_is_added(short_t
         "CREATE TRIGGER fail AFTER INSERT ON labels BEGIN INSERT INTO late VALUES (99); END"
     )
     with pytest.raises(sqlite3.IntegrityError):
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "first"}, owner="user")
+        tasks.add_task(
+            conn, FakeClock(NOW), short_tmp, MR | {"text": "first"}, owner="user", rules=()
+        )
     assert conn.execute("SELECT * FROM tasks").fetchall() == []
 
     conn.execute("DROP TRIGGER fail")
-    added = tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "second"}, owner="user")
+    added = tasks.add_task(
+        conn, FakeClock(NOW), short_tmp, MR | {"text": "second"}, owner="user", rules=()
+    )
     assert conn.execute("SELECT id FROM tasks").fetchall() == [(added["task_id"],)]
     assert _entries(short_tmp / "tasks") == {str(added["task_id"]): {"spec.md": b"second"}}

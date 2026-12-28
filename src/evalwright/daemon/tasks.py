@@ -11,14 +11,16 @@ import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import GateStatus, LabelReason, TaskLabel, TaskState
+from evalwright.core.types import GateStatus, LabelReason, TaskState
 from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.drivers.base import SourceDriver, Visibility
 from evalwright.drivers.fixture import FixtureDriver
 from evalwright.drivers.registry import DRIVERS, find
+from evalwright.security.labels import derive, host_label
 from evalwright.store.repo import append_audit, apply_transition, insert_task_row, transaction
 
 _CLASS = "mr_review"  # the only class and template so far
@@ -36,9 +38,13 @@ def add_task(
     params: Mapping[str, object],
     *,
     owner: str,
+    rules: Sequence[Mapping[str, object]],
     drivers: Sequence[SourceDriver] = DRIVERS,
 ) -> dict[str, object]:
     """Queue a task and return its ``task_id`` and ``label``.
+
+    ``rules`` are the config's ``labels.rules``. The driver is asked for the source's visibility
+    only when no host rule decides the label.
 
     ``spec.md`` is exactly the ``text`` in UTF-8, so it is empty without one. After an error no
     row is left. The folder may be, for example after a failed commit or when the daemon was
@@ -57,10 +63,10 @@ def add_task(
         check = driver.probe(source)
         if not check.ok:
             raise InvalidParamsError(f"the fixture can't be served: {check.hint}")
+    matched = host_label(_host(source), rules)
     # Asked before the transaction, because a driver may take a while to answer.
-    is_public = _visibility(driver, source) == "public"
-    label = TaskLabel.PUBLIC if is_public else TaskLabel.PRIVATE
-    rule = "proof:public" if is_public else "unknown"
+    derived = derive(matched, "unknown" if matched else _visibility(driver, source))
+    label, rule = derived.label, derived.rule
     with transaction(conn):
         now = clock.now()  # read under the write lock, which may take a while to get
         task_id = insert_task_row(
@@ -178,6 +184,12 @@ def _source(
             "no driver handles the source: use a URL of the form fixture://<name>"
         )
     return driver.canonical(source), driver
+
+
+def _host(source: str) -> str | None:
+    """The host of a canonical source, or None if it isn't on one, like a fixture."""
+    url = urlsplit(source)
+    return url.hostname if url.scheme == "https" else None
 
 
 def _visibility(driver: SourceDriver, source: str) -> Visibility:
