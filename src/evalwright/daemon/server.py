@@ -3,8 +3,8 @@
 ``listener.py`` binds the socket, ``peer.py`` reads the caller's UID and ``rpc.py`` holds the
 protocol. This module joins them, looks up tokens and writes the ``refused`` audit rows for
 ``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
-What ``worker.finish`` does is in ``finalize.py`` and what ``task.add`` does in ``tasks.py``. What
-``task.list`` and ``task.show`` return is in ``task_views.py``.
+What ``worker.finish`` does is in ``finalize.py``, and what ``task.add`` and ``task.cancel`` do in
+``tasks.py``. What ``task.list`` and ``task.show`` return is in ``task_views.py``.
 """
 
 import contextlib
@@ -29,7 +29,7 @@ from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.task_views import list_tasks, show_task
-from evalwright.daemon.tasks import add_task
+from evalwright.daemon.tasks import add_task, cancel_task
 from evalwright.drivers.base import SourceDriver
 from evalwright.store import db
 from evalwright.store.base import Store
@@ -61,9 +61,9 @@ class Daemon:
     A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so tokens are looked up, tasks added and read, leases extended, attempts finished
-    and audit rows written through connections of their own to ``config.db_path()``, whose schema
-    must already be migrated.
+    opened it, so tokens are looked up, tasks added, read and cancelled, leases extended, attempts
+    finished and audit rows written through connections of their own to ``config.db_path()``, whose
+    schema must already be migrated.
 
     ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
@@ -116,6 +116,7 @@ class Daemon:
                 # that got the socket may put its own handlers there.
                 for method, handler in (
                     ("task.add", self._add_task),
+                    ("task.cancel", self._cancel_task),
                     ("task.list", self._list_tasks),
                     ("task.show", self._show_task),
                     ("worker.finish", self._finish),
@@ -273,6 +274,10 @@ class Daemon:
                 drivers=self._drivers,
             )
 
+    def _cancel_task(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            return cancel_task(conn, self._clock, params)
+
     def _list_tasks(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
             return list_tasks(conn, params)
@@ -296,8 +301,9 @@ class Daemon:
             raise rpc.InvalidParamsError(message)
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
             leases = Leases(conn, self._clock, self._config)
-            leases.heartbeat(identity.attempt_id, pgid, started_at)
-        return {"ok": True}
+            cancelled = leases.heartbeat(identity.attempt_id, pgid, started_at)
+        # Not an error: the runner still has to stop the harness and send its worker.finish.
+        return {"ok": True, "cancelled": True} if cancelled else {"ok": True}
 
     def _report_status(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         text = params.get("text")

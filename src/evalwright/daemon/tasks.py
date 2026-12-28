@@ -1,7 +1,7 @@
-"""Adding a task: what ``task.add`` checks, writes to the store and puts in the task folder.
+"""Adding and cancelling a task: what ``task.add`` and ``task.cancel`` check and write.
 
 SPEC.md#task-lifecycle and SPEC.md#labels-and-endpoints. The spec's text is only ever in
-``spec.md``. The store holds that file's path and sha256.
+``spec.md`` in the task folder. The store holds that file's path and sha256.
 """
 
 import hashlib
@@ -14,16 +14,18 @@ from pathlib import Path
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import LabelReason, TaskLabel
+from evalwright.core.types import GateStatus, LabelReason, TaskLabel, TaskState
 from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.drivers.base import SourceDriver, Visibility
-from evalwright.store.repo import append_audit, insert_task_row, transaction
+from evalwright.store.repo import append_audit, apply_transition, insert_task_row, transaction
 
 _CLASS = "mr_review"  # the only class and template so far
 _TEMPLATE = "mr"
 _ACTOR = "user"
 _PARAMS = frozenset({"class", "template", "source", "text", "auth"})
+_CANCEL_PARAMS = frozenset({"task_id", "auth"})
+_MAX_ID = 2**63 - 1  # SQLite's largest integer
 
 
 def add_task(
@@ -88,6 +90,66 @@ def add_task(
                 _remove_leftover(folder)
             raise
     return {"task_id": task_id, "label": label}
+
+
+def cancel_task(
+    conn: sqlite3.Connection, clock: Clock, params: Mapping[str, object]
+) -> dict[str, object]:
+    """Cancel a task, close its gate if it waits at one, and return its ``task_id`` and ``state``.
+
+    A running attempt keeps its lease and both tokens: its runner learns of the cancel at its next
+    heartbeat, and needs them to finish the attempt.
+
+    Raises, writing nothing, ``InvalidParamsError`` for params it can't use, ``NOT_FOUND`` for an
+    unknown task and ``INVALID_STATE`` for one in a terminal state.
+    """
+    if params.keys() - _CANCEL_PARAMS:
+        raise InvalidParamsError("a param is not one of task_id and auth")
+    task_id = params.get("task_id")
+    if type(task_id) is not int:  # True is an instance of int too
+        raise InvalidParamsError("task_id is not a whole number")
+    with transaction(conn):
+        now = clock.now()  # read under the write lock, which may take a while to get
+        state = _state(conn, task_id)
+        apply_transition(
+            conn,
+            at=now,
+            task_id=task_id,
+            expected=state,
+            new=TaskState.CANCELLED,
+            actor=_ACTOR,
+            action="cancelled",
+            meta={},
+        )
+        if state is TaskState.WAITING_GATE:
+            _close_gate(conn, task_id, now)
+    return {"task_id": task_id, "state": TaskState.CANCELLED}
+
+
+def _state(conn: sqlite3.Connection, task_id: int) -> TaskState:
+    row = None
+    if 0 < task_id <= _MAX_ID:  # Python can't pass SQLite a larger one
+        row = conn.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise EvalwrightError(ErrorCode.NOT_FOUND, "there is no such task")
+    return TaskState(row[0])
+
+
+def _close_gate(conn: sqlite3.Connection, task_id: int, now: int) -> None:
+    """Close the gate that the task waits at, whether it is ``open`` or ``tampered``."""
+    closed = conn.execute(
+        "UPDATE gates SET status = ? WHERE task_id = ? AND status IN (?, ?) RETURNING id",
+        (GateStatus.CLOSED, task_id, GateStatus.OPEN, GateStatus.TAMPERED),
+    ).fetchall()
+    for (gate_id,) in closed:
+        append_audit(
+            conn,
+            at=now,
+            task_id=task_id,
+            actor=_ACTOR,
+            action="gate_closed",
+            meta={"gate_id": gate_id},
+        )
 
 
 def _source(
