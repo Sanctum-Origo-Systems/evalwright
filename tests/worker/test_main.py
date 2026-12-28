@@ -1,0 +1,539 @@
+"""The worker process: its environment, its default parts, its time limit and its signals.
+
+Most tests call ``main`` in this process, with the context on a replaced stdin.
+"""
+
+import contextlib
+import copy
+import dataclasses
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import types
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+from fake_daemon import fake_daemon, saying, silent, silent_until_left
+
+from evalwright import API_VERSION
+from evalwright.adapters import claude_config
+from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
+from evalwright.adapters.claude_code import ClaudeCode
+from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.cli.client import ClientError
+from evalwright.core.clock import FakeClock, SystemClock
+from evalwright.core.errors import ErrorCode
+from evalwright.worker import __main__ as entry
+from evalwright.worker.context import write_context
+from evalwright.worker.env import build_env
+from evalwright.worker.runner import AttemptContext
+
+START = 1_000_000
+RUNNER_TOKEN = "distinctive-" + "ab" * 16
+LEASE_TTL_S = 12
+SHORT_S = 0.05  # a small CALL_SECONDS
+ANSWERED_S = 4.0  # for the one call that is answered: a busy machine may need over SHORT_S
+FOREVER = 1_000_000
+UNLISTED = ("SSH_AUTH_SOCK", "GH_TOKEN", "EVALWRIGHT_TEST_ONLY")
+BIN = Path(sys.executable).parent
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def response(**result_or_error) -> bytes:
+    """A line that the daemon answers with."""
+    return (
+        json.dumps({"rpc": "2.0", "api": API_VERSION, "id": 1, **result_or_error}).encode() + b"\n"
+    )
+
+
+OK_LINE = response(result={"ok": True})
+
+
+@contextlib.contextmanager
+def process_state_kept() -> Iterator[None]:
+    """Put back what the entry point replaces for good: the environment and two handlers."""
+    env = dict(os.environ)
+    handlers = {signum: signal.getsignal(signum) for signum in STOP_SIGNALS}
+    try:
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        os.environ.clear()
+        os.environ.update(env)
+
+
+@pytest.fixture(autouse=True)
+def _process_state_kept() -> Iterator[None]:
+    with process_state_kept():
+        yield
+
+
+class FakeClient:
+    """A daemon that accepts everything."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, method, params):
+        self.calls.append((method, params))
+        return {"ok": True}
+
+
+class SpyHarness(FakeHarness):
+    """A fake harness that records the environment it's started in."""
+
+    def __init__(self, clock: FakeClock, duration_s: int = 0) -> None:
+        summary = {"schema": 1, "source": "claude_stream", "complete": 1}
+        super().__init__(
+            FakeScript(
+                clock=clock,
+                duration_s=duration_s,
+                exit_code=0,
+                lines=('{"type":"result"}',),
+                artifacts={},
+                usage=Usage(None, None, None, None, None, None, harness_version="1.2.3"),
+                trajectory=Trajectory((), summary=summary),
+                self_test=SelfTestReport(passed=True, report="{}", cost_usd=None),
+            )
+        )
+        self.envs: list[dict[str, str]] = []
+        self.on_start: Callable[[RunSpec], object] = lambda run: None
+
+    def start(self, run):
+        self.envs.append(dict(os.environ))
+        self.on_start(run)
+        return super().start(run)
+
+
+@pytest.fixture
+def ctx(tmp_path: Path) -> AttemptContext:
+    """An attempt whose task folder is ready."""
+    home = tmp_path / "home"
+    task_dir = home / "tasks/7"
+    for folder in ["artifacts", "work/files", "run"]:
+        (task_dir / folder).mkdir(parents=True)
+    (task_dir / "work/files/app.py").write_text("x = 1\n")
+    (home / "evidence").mkdir()
+    return AttemptContext(
+        attempt_id=41,
+        attempt_uid="01FICTITIOUSATTEMPTUID0001",
+        n=1,
+        home=home,
+        run_spec=RunSpec(
+            task_dir=task_dir,
+            prompt="Review the merge request.",
+            turn_cap=5,
+            allowed_tools=("Read", "Write"),
+            endpoint_env={"EXAMPLE_BASE_URL": "http://endpoint.invalid"},
+            mcp_config=task_dir / "run/mcp.json",
+            sandbox=False,
+            evidence_dir=home / "evidence/uid-1",
+        ),
+        fixture=True,
+        class_outputs=("review.md",),
+        policy_hash="b" * 64,
+        runner_token=RUNNER_TOKEN,
+        bridge_token="fictitious-bridge-token",
+        wall_clock_s=900,
+        lease_ttl_s=LEASE_TTL_S,
+        heartbeat_s=3,
+    )
+
+
+@pytest.fixture
+def run_main(monkeypatch) -> Callable[..., None]:
+    """Run the entry point with a context on stdin."""
+
+    def run(ctx: AttemptContext, socket_path: Path = Path("/example/none.sock"), **parts) -> None:
+        data = write_context(ctx, socket_path)
+        monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data)))
+        entry.main(**parts)
+
+    return run
+
+
+def with_fakes(clock: FakeClock, harness: FakeHarness) -> dict:
+    """The parts that every test with a fake harness replaces."""
+    return {"harness": harness, "clock": clock, "wait": clock.advance}
+
+
+def tree(folder: Path) -> dict[str, bytes | None]:
+    """Every entry below a folder, with a file's bytes."""
+    return {
+        str(path.relative_to(folder)): path.read_bytes() if path.is_file() else None
+        for path in folder.rglob("*")
+    }
+
+
+def test_these_tests_put_back_the_environment_and_the_handlers():
+    env, handlers = dict(os.environ), [signal.getsignal(signum) for signum in STOP_SIGNALS]
+    with process_state_kept():
+        os.environ.clear()
+        os.environ["EVALWRIGHT_TEST_ONLY"] = "x"
+        for signum in STOP_SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
+    assert dict(os.environ) == env
+    assert [signal.getsignal(signum) for signum in STOP_SIGNALS] == handlers
+
+
+# The environment and the context
+
+
+def test_the_harness_starts_in_exactly_the_allowlisted_environment(ctx, run_main, monkeypatch):
+    for name in UNLISTED:
+        monkeypatch.setenv(name, "fake")
+    monkeypatch.setenv("LANG", "C.UTF-8")
+    parent = dict(os.environ)
+    clock = FakeClock(START)
+    harness, client = SpyHarness(clock), FakeClient()
+    run_main(ctx, client=client, **with_fakes(clock, harness))
+
+    run = ctx.run_spec
+    expected = build_env(parent, run.task_dir / "work", ctx.home / "cache", run.endpoint_env)
+    assert harness.envs == [expected]
+    assert expected["EXAMPLE_BASE_URL"] == "http://endpoint.invalid"
+    assert not set(UNLISTED) & set(harness.envs[0])
+    assert harness.runs == [run]
+    assert [method for method, _ in client.calls] == ["worker.heartbeat", "worker.finish"]
+
+
+@pytest.mark.parametrize("fixture", [True, False])
+def test_the_context_comes_back_with_its_types(ctx, run_main, monkeypatch, fixture):
+    ctx = dataclasses.replace(ctx, fixture=fixture)
+    received = []
+    monkeypatch.setattr(entry, "run_attempt", lambda *args: received.append(args[0]))
+    run_main(ctx)
+    [got] = received
+    assert got == ctx
+    assert got.fixture is fixture
+    assert type(got.run_spec) is RunSpec
+    paths = [got.home, got.run_spec.task_dir, got.run_spec.mcp_config, got.run_spec.evidence_dir]
+    assert all(isinstance(path, Path) for path in paths)
+    assert type(got.run_spec.allowed_tools) is tuple
+    assert got.run_spec.endpoint_env == {"EXAMPLE_BASE_URL": "http://endpoint.invalid"}
+
+
+def test_a_refused_endpoint_variable_ends_it_before_the_first_call(ctx, run_main):
+    run_spec = dataclasses.replace(ctx.run_spec, endpoint_env={"GH_TOKEN": "fake"})
+    client = FakeClient()
+    with pytest.raises(ValueError, match="GH_TOKEN"):
+        run_main(dataclasses.replace(ctx, run_spec=run_spec), client=client)
+    assert client.calls == []
+
+
+def test_the_runner_token_is_in_no_file_and_no_child_environment(ctx, run_main, monkeypatch):
+    launched, printed = [], []
+    real_init = subprocess.Popen.__init__
+
+    def init(self, *args, **kwargs):
+        env = kwargs.get("env")
+        launched.append(dict(os.environ if env is None else env))
+        real_init(self, *args, **kwargs)
+
+    def start_a_child(run):
+        code = "import json, os; print(json.dumps(dict(os.environ)))"
+        done = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE, check=True)
+        printed.append(json.loads(done.stdout))
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    clock = FakeClock(START)
+    harness, client = SpyHarness(clock), FakeClient()
+    harness.on_start = start_a_child
+    run_main(ctx, client=client, **with_fakes(clock, harness))
+
+    assert client.calls[-1][1]["auth"] == {"token": RUNNER_TOKEN}  # the one place it goes to
+    files = [path for path in ctx.home.rglob("*") if path.is_file()]
+    assert ctx.run_spec.mcp_config in files
+    assert ctx.run_spec.evidence_dir / "run.json" in files
+    for path in files:
+        assert RUNNER_TOKEN.encode() not in path.read_bytes(), path
+    assert printed and launched
+    for env in [*harness.envs, *launched, *printed]:
+        assert RUNNER_TOKEN not in repr(env)
+
+
+# What it uses when nothing is replaced
+
+
+def test_by_default_it_runs_claude_code_and_calls_the_socket_from_stdin(
+    ctx, run_main, short_tmp, monkeypatch
+):
+    received = []
+
+    def record(ctx, harness, client, clock, wait):
+        handlers = [signal.getsignal(signum) for signum in STOP_SIGNALS]
+        received.append((harness, clock, wait, handlers, dict(os.environ)))
+        assert client.call("worker.heartbeat", {"attempt_id": 41}) == {"ok": True}
+
+    monkeypatch.setattr(entry, "run_attempt", record)
+    monkeypatch.setenv("GH_TOKEN", "fake")
+    socket_path = short_tmp / "other.sock"
+    with fake_daemon(socket_path, saying(OK_LINE)) as daemon:
+        run_main(ctx, socket_path)
+
+    [(harness, clock, wait, handlers, env)] = received
+    assert type(harness) is ClaudeCode
+    assert harness._home == ctx.home
+    assert harness._parent_env == env
+    assert harness._parent_env is not os.environ
+    assert "GH_TOKEN" not in env
+    assert type(clock) is SystemClock
+    assert harness._clock is clock
+    assert wait is time.sleep
+    assert handlers == [entry._stop, entry._stop]
+    [request] = [json.loads(line) for line in daemon.requests]
+    assert request["method"] == "worker.heartbeat"
+    assert request["params"] == {"attempt_id": 41}
+    assert not (ctx.home / "config.yaml").exists()
+
+
+def test_a_call_that_gets_no_answer_ends_at_the_time_limit(short_tmp, monkeypatch, no_hang):
+    assert entry.CALL_SECONDS == 10.0
+    monkeypatch.setattr(entry, "CALL_SECONDS", SHORT_S)
+    client = entry.SocketClient(short_tmp, short_tmp / "s")
+    with fake_daemon(short_tmp / "s", silent):
+        started = time.monotonic()
+        with pytest.raises(ClientError, match="in time"):
+            client.call("worker.heartbeat", {})
+        assert time.monotonic() - started >= SHORT_S
+
+
+# A daemon that accepts connections and doesn't answer
+
+
+def answers_once(daemon, conn) -> None:
+    """Answer the first request, then no other."""
+    if len(daemon.requests) == 1:
+        conn.sendall(OK_LINE)
+    else:
+        silent_until_left(daemon, conn)
+
+
+@pytest.fixture
+def run_with_daemon(ctx, run_main, short_tmp, monkeypatch):
+    """Run the entry point with the real client and a fake daemon.
+
+    Returns a list that gets each call: its method, its params and its time on the fake clock.
+    ``CALL_SECONDS`` is ``first_call_s`` for the first call and ``SHORT_S`` for the others.
+    """
+    sent: list[tuple[str, dict, int]] = []
+
+    def run(answer, harness: FakeHarness, clock: FakeClock, first_call_s: float) -> None:
+        real_call = entry.call
+        monkeypatch.setattr(entry, "CALL_SECONDS", first_call_s)
+
+        def call(method, params, **kwargs):
+            sent.append((method, copy.deepcopy(params), clock.now() - START))
+            try:
+                return real_call(method, params, **kwargs)
+            finally:
+                monkeypatch.setattr(entry, "CALL_SECONDS", SHORT_S)
+
+        monkeypatch.setattr(entry, "call", call)
+        with fake_daemon(short_tmp / "s", answer):
+            run_main(ctx, short_tmp / "s", **with_fakes(clock, harness))
+
+    run.sent = sent
+    return run
+
+
+def test_a_finish_without_an_answer_is_sent_again_until_the_lease_is_over(run_with_daemon, no_hang):
+    clock = FakeClock(START)
+    harness = SpyHarness(clock)
+    with pytest.raises(ClientError):
+        run_with_daemon(answers_once, harness, clock, ANSWERED_S)
+    assert [(method, at) for method, _, at in run_with_daemon.sent] == [
+        ("worker.heartbeat", 0),
+        ("worker.finish", 0),
+        ("worker.finish", 5),
+        ("worker.finish", 10),
+    ]
+    first, *others = [params for _, params, _ in run_with_daemon.sent[1:]]
+    assert others == [first, first]
+    assert harness.cancels == []
+
+
+def test_a_harness_that_never_exits_is_cancelled_once_the_lease_is_over(run_with_daemon, no_hang):
+    clock = FakeClock(START)
+    harness = SpyHarness(clock, duration_s=FOREVER)
+    # The runner only sends this group on. It would look at it once the harness has exited.
+    harness.on_start = lambda run: (run.task_dir / "run/harness.pgid").write_text("4242 777")
+    run_with_daemon(answers_once, harness, clock, ANSWERED_S)
+    assert len(harness.cancels) == 1
+    assert [(method, at) for method, _, at in run_with_daemon.sent] == [
+        ("worker.heartbeat", at) for at in [0, 0, 3, 6, 9, 12]
+    ]
+
+
+def test_nothing_is_touched_when_the_first_heartbeat_never_gets_an_answer(
+    ctx, run_with_daemon, no_hang
+):
+    before = tree(ctx.run_spec.task_dir)
+    clock = FakeClock(START)
+    harness = SpyHarness(clock)
+    with pytest.raises(ClientError):
+        run_with_daemon(silent_until_left, harness, clock, SHORT_S)
+    assert [(method, at) for method, _, at in run_with_daemon.sent] == [
+        ("worker.heartbeat", at) for at in [0, 5, 10]
+    ]
+    assert harness.envs == []
+    assert tree(ctx.run_spec.task_dir) == before
+    assert not ctx.run_spec.evidence_dir.exists()
+
+
+# Signals
+
+# A harness with a child of its own. It writes to the fifo in its arguments once both are there.
+HARNESS = """
+import signal, subprocess, sys
+if sys.argv[2] == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+with open(sys.argv[1], "w") as ready:
+    ready.write("x")
+while True:
+    signal.pause()
+"""
+
+
+class SkippingClock(SystemClock):
+    """The real time, plus what a test has skipped."""
+
+    skipped_ms = 0
+
+    def monotonic_ms(self):
+        return super().monotonic_ms() + self.skipped_ms
+
+
+class RealHarness(ClaudeCode):
+    """The real adapter, but it never asks ``claude`` for its version."""
+
+    cancelled = 0
+
+    def version(self):
+        return "1.2.3"
+
+    def cancel(self, h, grace_s=10):
+        self.cancelled += 1
+        super().cancel(h, grace_s)
+
+
+def group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (signal.SIGTERM, None),
+        (signal.SIGINT, None),
+        (signal.SIGTERM, signal.SIGTERM),
+        (signal.SIGTERM, signal.SIGINT),
+        (signal.SIGINT, signal.SIGTERM),
+    ],
+)
+def test_a_signal_stops_the_whole_harness_before_the_process_ends(
+    ctx, run_main, tmp_path, monkeypatch, no_hang, first, second
+):
+    """With a ``second`` signal, the harness ignores SIGTERM and has to be killed."""
+    fifo = tmp_path / "ready"
+    os.mkfifo(fifo)
+    argv = [sys.executable, "-c", HARNESS, str(fifo), "ignore" if second else "obey"]
+    monkeypatch.setattr(claude_config, "command", lambda *_: argv)
+    clock = SkippingClock()
+    pgids, sent_later = [], []
+
+    def wait(seconds):
+        """The runner's first wait, while the harness runs."""
+        assert fifo.read_text() == "x"
+        pgids.append(int((ctx.run_spec.task_dir / "run/harness.pgid").read_text().split()[0]))
+        assert group_exists(pgids[0])
+        signal.raise_signal(first)
+
+    def sleep(seconds):
+        """The adapter's waits. The first one after the signal is in the grace period."""
+        if pgids and second and not sent_later:
+            sent_later.append(second)
+            assert group_exists(pgids[0])
+            signal.raise_signal(second)
+            clock.skipped_ms += 10_000
+        threading.Event().wait(seconds)
+
+    harness = RealHarness(ctx.home, {"PATH": f"{BIN}:{os.defpath}"}, clock, sleep=sleep)
+    client = FakeClient()
+    try:
+        with pytest.raises((SystemExit, KeyboardInterrupt)) as ended:
+            run_main(ctx, harness=harness, client=client, clock=clock, wait=wait)
+        assert not group_exists(pgids[0])
+    finally:
+        for pgid in pgids:
+            if group_exists(pgid):  # only if the test has failed
+                os.killpg(pgid, signal.SIGKILL)
+    if first == signal.SIGTERM:
+        assert ended.type is SystemExit
+        assert ended.value.code == 143
+    else:
+        assert ended.type is KeyboardInterrupt
+    assert len(sent_later) == (second is not None)
+    assert harness.cancelled == 1  # the second signal didn't interrupt it
+    assert [signal.getsignal(signum) for signum in STOP_SIGNALS] == [signal.SIG_IGN] * 2
+    assert "worker.finish" not in [method for method, _ in client.calls]
+
+
+# The real process
+
+
+@contextlib.contextmanager
+def worker(ctx: AttemptContext, socket_path: Path) -> Iterator[subprocess.Popen]:
+    """``python -m evalwright.worker`` with the context on stdin."""
+    with subprocess.Popen(
+        [sys.executable, "-m", "evalwright.worker"],
+        env={"PATH": os.defpath},
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            process.stdin.write(write_context(ctx, socket_path))
+            process.stdin.close()
+            yield process
+        finally:
+            process.kill()
+
+
+def test_the_module_runs_the_attempt_from_stdin(ctx, short_tmp):
+    error = {"code": int(ErrorCode.LEASE_LOST), "message": "the lease is lost"}
+    before = tree(ctx.home)
+    with (
+        fake_daemon(short_tmp / "s", saying(response(error=error))) as daemon,
+        worker(ctx, short_tmp / "s") as process,
+    ):
+        stderr = process.stderr.read()
+        assert process.wait(30) == 1
+    assert b"the lease is lost" in stderr
+    assert RUNNER_TOKEN.encode() not in stderr
+    [request] = [json.loads(line) for line in daemon.requests]
+    assert request["method"] == "worker.heartbeat"
+    assert request["params"] == {"attempt_id": 41, "auth": {"token": RUNNER_TOKEN}}
+    assert tree(ctx.home) == before
+
+
+@pytest.mark.parametrize(("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, -2)])
+def test_a_signal_ends_the_process_with_its_code(ctx, short_tmp, signum, code):
+    with (
+        fake_daemon(short_tmp / "s", silent) as daemon,
+        worker(ctx, short_tmp / "s") as process,
+    ):
+        assert daemon.asked.wait(30)
+        process.send_signal(signum)
+        assert process.wait(30) == code
