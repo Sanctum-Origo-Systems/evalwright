@@ -6,11 +6,13 @@ The key is a real one in the Linux store, and the user at the terminal is fake. 
 
 import base64
 import errno
+import functools
 import hashlib
 import io
 import json
 import os
 import shutil
+import subprocess
 
 import pytest
 from fake_daemon import fake_daemon, saying
@@ -23,6 +25,7 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.types import TaskLabel
 from evalwright.security import signing
 from evalwright.security.keystore_linux import KEY_FILE, LinuxFileKeyStore
+from evalwright.security.keystore_macos import MacKeychainKeyStore
 from evalwright.security.tty import FakeTty, RealTty
 from evalwright.store.repo import transaction
 
@@ -70,11 +73,16 @@ def owner(tmp_path_factory):
 def daemon(short_tmp, owner):
     """A daemon on a home with the owner's key in it, as ``evalwright init`` leaves it."""
     owner_home, public_key = owner
-    key = {"key_id": _key_id(public_key), "public_key": public_key}
-    (short_tmp / "config.yaml").write_text(json.dumps({"signing": key}))
+    _name_key(short_tmp, public_key)
     _use_key(short_tmp, owner_home)
     with serve(short_tmp) as running:
         yield running
+
+
+def _name_key(home, public_key):
+    """Put the key in the config of ``home``."""
+    key = {"key_id": _key_id(public_key), "public_key": public_key}
+    (home / "config.yaml").write_text(json.dumps({"signing": key}))
 
 
 def _use_key(home, source):
@@ -119,6 +127,25 @@ def run(capsys, short_tmp):
         return code, *capsys.readouterr()
 
     return run_main
+
+
+def _on_decide(monkeypatch, answer):
+    """Let ``answer`` stand for the call of ``gate.decide``.
+
+    It gets a function that makes the real call, and returns the answer's line or raises.
+    """
+    exchange = client_module._exchange
+
+    def exchanging(path, request, timeout):
+        if json.loads(request)["method"] != "gate.decide":
+            return exchange(path, request, timeout)
+        return answer(lambda: exchange(path, request, timeout))
+
+    monkeypatch.setattr(client_module, "_exchange", exchanging)
+
+
+def _line(**answer):
+    return json.dumps({"rpc": "2.0", "api": 1, "id": 1} | answer).encode() + b"\n"
 
 
 def _write(daemon, sql, *values):
@@ -171,6 +198,11 @@ def _add_gate(daemon, files=FILES):
 
 def _artifacts(daemon, task_id):
     return daemon.task_dir(task_id) / "artifacts"
+
+
+def _notes(daemon, task_id):
+    """Every note file of the task by name, with its text: also one that was not put in place."""
+    return {path.name: path.read_text() for path in _artifacts(daemon, task_id).glob("*note*")}
 
 
 def _hashes(files):
@@ -483,6 +515,116 @@ def test_a_note_that_cannot_be_written_stops_the_decision(daemon, run, requests)
     assert _stored(daemon, task_id) == ("open", "waiting_gate")
 
 
+class _FullDisk(io.BytesIO):
+    def write(self, data):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+
+def test_a_note_that_is_half_written_is_removed(daemon, run, requests, monkeypatch):
+    task_id = _add_gate(daemon)
+    create = gates_module._create
+
+    def create_on_a_full_disk(folder, name):
+        create(folder, name).close()
+        return _FullDisk()
+
+    monkeypatch.setattr(gates_module, "_create", create_on_a_full_disk)
+    code, out, err = run("approve", task_id, "--note", NOTE)
+
+    assert code == 1
+    _assert_refused_after_the_files(out, err)
+    assert "nothing was decided" in err
+    assert _notes(daemon, task_id) == {}
+    assert "gate.decide" not in _methods(requests)
+
+
+def test_a_refused_overlapping_command_leaves_the_stored_note(daemon, run):
+    task_id = _add_gate(daemon)
+    inner = []
+
+    def approve_elsewhere():
+        inner.append(run("approve", task_id, "--note", "good")[0])
+
+    code, _, err = run("reject", task_id, "--note", "bad", tty=User(approve_elsewhere))
+
+    assert (inner, code) == ([0], 7)
+    assert f"task {task_id}: " in err
+    assert _notes(daemon, task_id) == {"gate_note.txt": "good"}
+    [payload] = _payloads(daemon)
+    assert payload["decision"] == "accepted"
+    assert payload["note_sha256"] == hashlib.sha256(b"good").hexdigest()
+
+
+def test_a_refused_note_does_not_stay_for_a_decision_without_one(daemon, run):
+    task_id = _add_gate(daemon)
+    path = _artifacts(daemon, task_id) / "review.md"
+    user = User(lambda: path.write_bytes(CHANGED))
+    assert run("reject", task_id, "--note", "bad", tty=user)[0] == 7
+    assert _notes(daemon, task_id) == {}
+
+    path.write_bytes(FILES["review.md"])
+    assert run("approve", task_id)[0] == 0
+
+    assert _notes(daemon, task_id) == {}
+    assert _payloads(daemon)[0]["note_sha256"] == EMPTY_SHA256
+
+
+def test_a_new_decision_replaces_the_note_of_a_tampered_one(daemon, run):
+    task_id = _add_gate(daemon)
+    path = _artifacts(daemon, task_id) / "review.md"
+    assert run("approve", task_id, "--note", "first")[0] == 0
+    _tamper(daemon)
+
+    user = User(lambda: path.write_bytes(CHANGED))
+    assert run("reject", task_id, "--note", "refused", tty=user)[0] == 7
+    assert _notes(daemon, task_id) == {"gate_note.txt": "first"}
+
+    path.write_bytes(FILES["review.md"])
+    assert run("approve", task_id)[0] == 0
+    assert _notes(daemon, task_id) == {}
+    assert _payloads(daemon)[-1]["note_sha256"] == EMPTY_SHA256
+
+
+def test_a_note_is_removed_if_the_decision_is_never_sent(daemon, run, monkeypatch):
+    task_id = _add_gate(daemon)
+
+    def stopped(decide):
+        raise client_module.DaemonNotRunningError("no daemon is running: start one")
+
+    _on_decide(monkeypatch, stopped)
+    assert run("approve", task_id, "--note", NOTE)[0] == 3
+    assert _notes(daemon, task_id) == {}
+
+
+@pytest.mark.parametrize("note", [NOTE, None], ids=["note", "no-note"])
+def test_a_note_that_cannot_be_put_in_place_does_not_hide_the_decision(
+    daemon, run, monkeypatch, note
+):
+    task_id = _add_gate(daemon)
+    path = _artifacts(daemon, task_id) / "gate_note.txt"
+
+    def decide_then_block(decide):
+        answer = decide()
+        path.mkdir()
+        return answer
+
+    _on_decide(monkeypatch, decide_then_block)
+    code, out, err = run("approve", task_id, *([] if note is None else ["--note", note]))
+
+    assert code == 1
+    _assert_refused_after_the_files(out, err)
+    assert f"the decision on task {task_id} was stored, but " in err
+    assert _stored(daemon, task_id) == ("decided", "done")
+    path.rmdir()
+    if note is None:
+        assert str(path) in err
+        assert _notes(daemon, task_id) == {}
+    else:
+        [(name, text)] = _notes(daemon, task_id).items()
+        assert text == note
+        assert str(path.with_name(name)) in err
+
+
 @approve_and_reject
 @pytest.mark.parametrize(
     "rest",
@@ -570,6 +712,80 @@ def test_a_refused_signature_is_exit_4(daemon, run, short_tmp, command, why):
     assert _stored(daemon, task_id) == ("open", "waiting_gate")
 
 
+@approve_and_reject
+def test_a_signature_by_another_key_says_to_put_the_right_one_back(daemon, run, short_tmp, command):
+    decided, task_id = _add_gate(daemon), _add_gate(daemon)
+    assert run("approve", decided)[0] == 0
+    config = (short_tmp / "config.yaml").read_bytes()
+    _make_key(short_tmp / "other")
+    _use_key(short_tmp, short_tmp / "other")
+
+    code, out, err = run(*command, task_id)
+
+    assert code == 4
+    _assert_refused_after_the_files(out, err)
+    assert "put back the key that made the earlier decisions" in err
+    assert "all earlier decisions have to be made again" in err
+    assert (short_tmp / "config.yaml").read_bytes() == config
+    assert run("gates") == (0, f"task {task_id} open\n", "")
+    assert _stored(daemon, decided) == ("decided", "done")
+
+
+def _empty_keychain(argv, stdin):
+    return subprocess.CompletedProcess(argv, 44, b"", b"")  # 44: there is no such item
+
+
+@approve_and_reject
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_a_key_that_the_store_does_not_have_is_to_be_restored(
+    daemon, owner, run, short_tmp, monkeypatch, command, platform
+):
+    decided, task_id = _add_gate(daemon), _add_gate(daemon)
+    assert run("approve", decided)[0] == 0
+    config = (short_tmp / "config.yaml").read_bytes()
+    (short_tmp / KEY_FILE).unlink()
+    keychain = functools.partial(MacKeychainKeyStore, run=_empty_keychain)
+    monkeypatch.setattr(gates_module, "MacKeychainKeyStore", keychain)
+    user = User()
+
+    code, out, err = run(*command, task_id, "--note", NOTE, tty=user, platform=platform)
+
+    assert code == 6
+    _assert_refused_after_the_files(out, err)
+    assert _key_id(owner[1]) in err
+    assert "restore that key from a backup" in err
+    assert "all earlier decisions have to be made again" in err
+    assert "make one" not in err
+    assert "evalwright init" not in err
+    assert user.prompts == 0
+    assert _notes(daemon, task_id) == {}
+    assert (short_tmp / "config.yaml").read_bytes() == config
+    assert run("gates") == (0, f"task {task_id} open\n", "")
+    assert _stored(daemon, decided) == ("decided", "done")
+
+
+@approve_and_reject
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("empty", ["key_id", "public_key", "both"])
+def test_a_config_without_a_key_is_exit_6_before_any_request(
+    daemon, owner, run, requests, short_tmp, command, platform, empty
+):
+    task_id = _add_gate(daemon)
+    key = {"key_id": _key_id(owner[1]), "public_key": owner[1]}
+    key |= {name: "" for name in key if empty in (name, "both")}
+    (short_tmp / "config.yaml").write_text(json.dumps({"signing": key}))
+    user = User()
+
+    code, out, err = run(*command, task_id, tty=user, platform=platform)
+
+    assert code == 6
+    _assert_one_line(out, err)
+    assert "has no signing key" in err
+    assert "all earlier decisions have to be made again" in err
+    assert requests == []
+    assert user.prompts == 0
+
+
 def test_a_wrong_passphrase_is_exit_1_and_writes_nothing(daemon, run, requests):
     task_id = _add_gate(daemon)
     code, out, err = run("approve", task_id, "--note", NOTE, tty=User(passphrase="another one"))
@@ -577,7 +793,7 @@ def test_a_wrong_passphrase_is_exit_1_and_writes_nothing(daemon, run, requests):
     _assert_refused_after_the_files(out, err)
     assert "wrong passphrase" in err
     assert "gate.decide" not in _methods(requests)
-    assert not (_artifacts(daemon, task_id) / "gate_note.txt").exists()
+    assert _notes(daemon, task_id) == {}
 
 
 @every_decision
@@ -696,7 +912,8 @@ def test_a_change_to_an_approved_file_needs_a_new_decision(daemon, run):
 @pytest.mark.parametrize(
     "command", [["gates"], ["approve", "1"], ["reject", "1"]], ids=lambda c: c[0]
 )
-def test_without_a_daemon_it_is_exit_3(run, command):
+def test_without_a_daemon_it_is_exit_3(owner, run, short_tmp, command):
+    _name_key(short_tmp, owner[1])
     code, out, err = run(*command)
     assert code == 3
     _assert_one_line(out, err)
@@ -710,24 +927,78 @@ def test_without_a_daemon_it_is_exit_3(run, command):
 @pytest.mark.parametrize("error", [KeyboardInterrupt, OSError], ids=["ctrl-c", "lost"])
 def test_without_an_answer_the_decision_may_have_been_stored(daemon, run, monkeypatch, error):
     task_id = _add_gate(daemon)
-    exchange = client_module._exchange
 
-    def interrupted(path, request, timeout):
-        answer = exchange(path, request, timeout)
-        if b"gate.decide" not in request:
-            return answer
+    def interrupted(decide):
+        decide()
         if error is KeyboardInterrupt:
             raise KeyboardInterrupt
         return b"not json\n"
 
-    monkeypatch.setattr(client_module, "_exchange", interrupted)
-    code, out, err = run("approve", task_id)
+    _on_decide(monkeypatch, interrupted)
+    code, out, err = run("approve", task_id, "--note", NOTE)
 
     assert code == 1
     _assert_refused_after_the_files(out, err)
     assert f"may have been stored: look with evalwright show {task_id}" in err
     assert "start over" not in err
     assert _stored(daemon, task_id) == ("decided", "done")
+    [(name, text)] = _notes(daemon, task_id).items()
+    assert text == NOTE
+    assert name != "gate_note.txt"
+    assert str(_artifacts(daemon, task_id) / name) in err
+
+
+as_text_and_json = pytest.mark.parametrize("flags", [[], ["--json"]], ids=["text", "json"])
+
+
+@as_text_and_json
+@pytest.mark.parametrize(
+    "result",
+    [
+        {},
+        {"task_id": 1, "state": "waiting_gate"},
+        {"task_id": 9999, "state": "done"},
+        {"task_id": 1, "state": "done"},
+        {"gate_id": 11, "task_id": 1, "state": "waiting_gate"},
+        {"gate_id": 11, "task_id": 9999, "state": "done"},
+        {"gate_id": 12, "task_id": 1, "state": "done"},
+        {"gate_id": 11, "task_id": True, "state": "done"},
+    ],
+    ids=json.dumps,
+)
+def test_an_answer_that_does_not_confirm_the_decision_is_exit_1(
+    daemon, run, monkeypatch, result, flags
+):
+    task_id = _add_gate(daemon)
+    assert task_id == 1  # so its gate is 11
+    _on_decide(monkeypatch, lambda decide: _line(result=result))
+
+    code, out, err = run("approve", task_id, *flags)
+
+    assert code == 1
+    _assert_refused_after_the_files(out, err)
+    assert f"the decision may have been stored: look with evalwright show {task_id}" in err
+
+
+@as_text_and_json
+@pytest.mark.parametrize("code", [-32603, -32602, 1999])
+def test_an_error_with_an_unknown_code_may_have_come_after_the_decision(
+    daemon, run, monkeypatch, code, flags
+):
+    task_id = _add_gate(daemon)
+
+    def fail_after(decide):
+        decide()
+        return _line(error={"code": code, "message": "internal error"})
+
+    _on_decide(monkeypatch, fail_after)
+    exit_code, out, err = run("approve", task_id, "--note", NOTE, *flags)
+
+    assert exit_code == 1
+    _assert_refused_after_the_files(out, err)
+    assert f"the decision may have been stored: look with evalwright show {task_id}" in err
+    assert _stored(daemon, task_id) == ("decided", "done")
+    assert list(_notes(daemon, task_id).values()) == [NOTE]
 
 
 def test_ctrl_c_at_the_passphrase_decides_nothing(daemon, run):
@@ -749,7 +1020,8 @@ def test_ctrl_c_at_the_passphrase_decides_nothing(daemon, run):
     ids=["empty", "null", "not-a-gate", "no-status"],
 )
 @pytest.mark.parametrize("command", [["gates"], ["approve", "1"]], ids=lambda c: c[0])
-def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, run, command, result):
+def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, owner, run, command, result):
+    _name_key(short_tmp, owner[1])
     # The same answer stands for both calls. Only its "state" is one that task.show has.
     answer = {"rpc": "2.0", "api": 1, "id": 1, "result": result | {"state": "waiting_gate"}}
     line = json.dumps(answer).encode() + b"\n"
