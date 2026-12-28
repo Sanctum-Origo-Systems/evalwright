@@ -112,6 +112,26 @@ def test_a_wrong_type_is_refused_with_its_path(tmp_path, name, text, path):
 
 
 @pytest.mark.parametrize("name", FILES)
+@pytest.mark.parametrize(
+    ("text", "named"),
+    [
+        (
+            "labels: {rules: [{id: code, match: {host: 'code.example.test:1'}, label: private}]}",
+            "labels.rules[0].match.host (id 'code')",
+        ),
+        (
+            "labels: {rules: [{id: code, match: {host: a, path: b}, label: private}]}",
+            "labels.rules[0].match (id 'code')",
+        ),
+        ("drivers: {gitlab: {hosts: ['*.example.test']}}", "drivers.gitlab.hosts[0]"),
+    ],
+)
+def test_a_host_that_can_never_match_is_refused(tmp_path, name, text, named):
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    assert _error(tmp_path).startswith(f"config: {named} must ")
+
+
+@pytest.mark.parametrize("name", FILES)
 @pytest.mark.parametrize("text", ["- 1", "[]", "false", "version"])
 def test_a_file_that_is_not_a_mapping_is_refused(tmp_path, name, text):
     (tmp_path / name).write_text(text, encoding="utf-8")
