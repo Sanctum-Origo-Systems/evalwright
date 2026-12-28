@@ -10,6 +10,7 @@ import errno
 import hashlib
 import json
 import os
+import runpy
 import signal
 import sqlite3
 import subprocess
@@ -51,7 +52,26 @@ RUNNER_TOKEN = "fictitious-runner-token"
 BRIDGE_TOKEN = "fictitious-bridge-token"
 GROUP, GROUP_STARTED_AT = 4242, 777
 OLD_GROUP = 4000
-REVIEW = {"review.md": "# Review\n", "review.json": '{"comments": []}'}
+SOURCE = "fixture://lazy-dog"
+META = {"schema": "meta.v1", "source": SOURCE, "base": "main", "head": "add-fox"}
+PATCH = """\
+diff --git a/app.py b/app.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/app.py
+@@ -0,0 +1 @@
++x = 1
+"""
+# A review without comments, exactly as the runner writes it.
+REVIEW = {
+    "review.md": (
+        f"# Review\n\nSource:\n\n    {SOURCE}\n\nBase:\n\n    main\n\nHead:\n\n    add-fox\n\n"
+        "## Comments\n\nThere are no comments.\n"
+    ),
+    "review.json": json.dumps({"schema": "review.v1", "source": SOURCE, "comments": []}, indent=2)
+    + "\n",
+}
 EVENTS = ({"v": 1, "seq": 1, "t_ms": 0, "type": "result", "status": "ok"},)
 SUMMARY = {"schema": 1, "source": "claude_stream", "complete": 1, "turns": 6, "caps_hit": None}
 GRADES = [{"grader": "schema", "version": 1, "passed": True, "value": 1.0, "detail": "café"}]
@@ -156,6 +176,8 @@ class Attempt:
             (self.task_dir / folder).mkdir(parents=True)
         (self.task_dir / "spec.md").write_text("# Spec\n")
         (self.task_dir / "work/files/app.py").write_text("x = 1\n")
+        (self.task_dir / "work/diff.patch").write_text(PATCH)
+        (self.task_dir / "work/meta.json").write_text(json.dumps(META))
         (home / "evidence").mkdir()
         self.clock = FakeClock(START)
         self.client = FakeClient(self.clock)
@@ -268,6 +290,10 @@ def listed(finish: dict) -> list[str]:
     return [entry["path"] for entry in finish["evidence"]]
 
 
+def scores(**values: int) -> list[dict]:
+    return [{"name": name, "value": value} for name, value in values.items()]
+
+
 def read_json(path: Path) -> object:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -310,7 +336,7 @@ def test_a_normal_run_starts_once_and_sends_one_finish(attempt):
         "harness_version": "1.2.3",
     }
     assert finish["trajectory"] == SUMMARY
-    assert finish["scores"] == []
+    assert finish["scores"] == scores(comments=0, anchors_dropped=0)
     json.dumps(finish)  # it can be sent
 
 
@@ -450,11 +476,13 @@ def read_only(artifacts: Path, outside: Path) -> None:
 
 @pytest.mark.parametrize("leave", [plain, missing, linked, read_only])
 def test_a_second_attempt_has_nothing_of_the_first(attempt, tmp_path, leave):
+    attempt.change(class_outputs=("review.md", "review.json", "notes.md"))
+    attempt.harness.outputs = REVIEW | {"notes.md": "from attempt 1"}
     first = attempt.run()
-    assert "review.md" in listed(first)
+    assert "notes.md" in listed(first)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "review.md").write_text("outside")
+    (outside / "notes.md").write_text("outside")
     artifacts = attempt.task_dir / "artifacts"
     (artifacts / "drafts").mkdir()
     (artifacts / "drafts/a.md").write_text("draft")
@@ -473,13 +501,13 @@ def test_a_second_attempt_has_nothing_of_the_first(attempt, tmp_path, leave):
     attempt.harness.on_start = on_start
     second = attempt.run()
     assert seen == [[]]
-    assert "review.md" not in listed(second)
-    assert second["gate"] == {"artifacts": ["review.json"]}
-    assert [path.name for path in outside.iterdir()] == ["review.md"]
-    assert (outside / "review.md").read_text() == "outside"
+    assert "notes.md" not in listed(second)
+    assert second["gate"] == {"artifacts": ["review.md", "review.json"]}
+    assert [path.name for path in outside.iterdir()] == ["notes.md"]
+    assert (outside / "notes.md").read_text() == "outside"
     assert (attempt.task_dir / "work/files/app.py").read_text() == "x = 1\n"
-    first_evidence = attempt.home / "evidence/uid-1/review.md"
-    assert first_evidence.read_text() == REVIEW["review.md"]
+    first_evidence = attempt.home / "evidence/uid-1/notes.md"
+    assert first_evidence.read_text() == "from attempt 1"
 
 
 def test_no_heartbeat_is_sent_without_a_process_group(attempt):
@@ -639,7 +667,7 @@ def test_the_runners_files_say_how_the_attempt_went(attempt):
         "ended_at": START + 5 + DURATION_S,
         "outcome": "ok",
     }
-    assert read_json(attempt.evidence_dir / "scores.json") == []
+    assert read_json(attempt.evidence_dir / "scores.json") == scores(comments=0, anchors_dropped=0)
     trajectory = (attempt.evidence_dir / "trajectory.jsonl").read_bytes()
     assert trajectory == b'{"v":1,"seq":1,"t_ms":0,"type":"result","status":"ok"}\n'
     assert (attempt.task_dir / "artifacts/trajectory.jsonl").read_bytes() == trajectory
@@ -681,8 +709,10 @@ def test_a_fixture_task_records_its_scope_before_and_after(attempt):
         "artifacts",
         "spec.md",
         "work",
+        "work/diff.patch",
         "work/files",
         "work/files/app.py",
+        "work/meta.json",
         "work/tmp",
     }
     # The runner's own files aren't there yet: only the harness could have made what is new.
@@ -1308,9 +1338,13 @@ def test_the_runner_imports_nothing_of_one_adapter_but_the_sandbox_gate():
     assert {name.rpartition(".")[2] for name in of_the_gate} == {"SandboxGate", "SandboxState"}
 
 
-def link_an_output(task_dir: Path, target: Path) -> None:
-    """Make a class output a symlink. The harness writes the other one after this."""
-    (task_dir / "artifacts/review.md").symlink_to(target)
+def link_an_output(attempt: Attempt, target: Path) -> None:
+    """Give the class another output, which isn't checked, and have the harness make it a symlink.
+
+    The harness writes the review after this.
+    """
+    attempt.change(class_outputs=("notes.md", "review.md", "review.json"))
+    attempt.harness.on_start = lambda task: (task / "artifacts/notes.md").symlink_to(target)
 
 
 @pytest.mark.parametrize("fixture", [False, True])
@@ -1319,25 +1353,33 @@ def test_a_class_output_that_is_a_symlink_fails_the_attempt(attempt, tmp_path, f
     target = tmp_path / "outside.md"
     target.write_text("outside")
     attempt.harness.outputs = {"review.json": REVIEW["review.json"]}
-    attempt.harness.on_start = lambda task: link_an_output(task, target)
+    link_an_output(attempt, target)
     finish = attempt.run()
     assert_failed(attempt, finish, "error", "artifact_unsafe")
-    assert "review.md" not in listed(finish)
-    assert "review.json" in listed(finish)
-    assert not os.path.lexists(attempt.evidence_dir / "review.md")
+    assert "notes.md" not in listed(finish)
+    assert not os.path.lexists(attempt.evidence_dir / "notes.md")
     assert target.read_text() == "outside"
+    # The review was checked before that, so its files and its scores stay.
+    for name, text in REVIEW.items():
+        assert (attempt.evidence_dir / name).read_text() == text
+    assert finish["scores"] == scores(comments=0, anchors_dropped=0)
 
 
 @pytest.mark.parametrize(
     ("exit_code", "summary", "error_code"),
-    [(1, {}, None), (1, {"caps_hit": "turns"}, None), (0, {"complete": 0}, INCOMPLETE)],
+    [
+        (1, {}, None),
+        (1, {"caps_hit": "turns"}, None),
+        (0, {"complete": 0}, INCOMPLETE),
+        (0, {}, "review_schema"),  # there is no review
+    ],
 )
 def test_an_unsafe_output_does_not_replace_an_earlier_failure(
     attempt, tmp_path, exit_code, summary, error_code
 ):
     ends(attempt, exit_code, **summary)
     attempt.harness.outputs = {}
-    attempt.harness.on_start = lambda task: link_an_output(task, tmp_path)
+    link_an_output(attempt, tmp_path)
     assert_failed(attempt, attempt.run(), "error", error_code)
 
 
@@ -1444,9 +1486,10 @@ def test_run_json_is_written_after_the_staging_and_before_the_grades(attempt, mo
     monkeypatch.setattr(runner, "seal_evidence", log_seal)
     attempt.client.on_call = lambda method: steps.append(("call", method))
     attempt.run(graders)
+    checked = ["review.json", "review.md"]
     assert steps == [
         ("call", "worker.heartbeat"),
-        ("stage", ["scope.json", "scores.json", "trajectory.jsonl"]),
+        ("stage", [*checked, "scope.json", "scores.json", "trajectory.jsonl"]),
         ("add", "run.json"),
         ("grade", None),
         ("add", "grades.json"),
@@ -2085,3 +2128,247 @@ def test_an_interrupted_clean_up_goes_on_until_the_harness_is_stopped(
     assert_raised(attempt, first)
     assert made == calls
     assert len(attempt.harness.cancels) == stopped
+
+
+# The check on a review
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = ROOT / "evals/fixtures/mr-none-check"
+KNOWN_PASS = ROOT / "tests/evals/cases/mr-none-check/known-pass/review.json"
+DROPPED = "brown-fox"  # stands for a comment's text that must not be passed on
+HALF = '{"schema": "review.v1", "comm'
+
+
+def comment(line: int, text: str = "Slow.") -> dict:
+    """A comment on ``app.py``. Only line 1 is on the diff."""
+    return {"file": "app.py", "line": line, "severity": "major", "comment": text, "evidence": ""}
+
+
+def review_of(*comments: dict) -> str:
+    return json.dumps({"schema": "review.v1", "source": SOURCE, "comments": list(comments)})
+
+
+def in_both(attempt: Attempt, name: str) -> str:
+    """The text of a file that is the same in the evidence and in ``artifacts/``."""
+    artifact = attempt.task_dir / "artifacts" / name
+    assert not artifact.is_symlink()
+    data = (attempt.evidence_dir / name).read_bytes()
+    assert artifact.read_bytes() == data
+    return data.decode()
+
+
+def assert_nowhere(marker: str, attempt: Attempt, capfd, caplog) -> None:
+    """The text is in no call to the daemon and no output."""
+    assert marker not in repr(attempt.client.calls)
+    assert marker not in "".join([*capfd.readouterr(), caplog.text])
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+def test_only_the_checked_review_is_staged_and_shown(attempt, capfd, caplog, fixture):
+    caplog.set_level(0)
+    attempt.change(fixture=fixture)
+    attempt.harness.outputs = {
+        "review.md": "# The harness's own\n",
+        "review.json": review_of(comment(1), comment(2, DROPPED)),
+    }
+    finish = attempt.run()
+    assert (finish["outcome"], finish["error_code"]) == ("ok", None)
+    assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(comment(1)))
+    review_md = in_both(attempt, "review.md")
+    assert review_md.startswith("# Review\n")
+    assert "    Slow.\n" in review_md
+    assert "The harness's own" not in review_md
+    assert DROPPED not in review_md
+    assert finish["scores"] == scores(comments=1, anchors_dropped=1)
+    assert json.loads(in_both(attempt, "scores.json")) == finish["scores"]
+    gate = None if fixture else {"artifacts": ["review.md", "review.json"]}
+    assert finish.get("gate") == gate
+    assert set(REVIEW) <= set(listed(finish))
+    parse_finish(finish)  # the daemon takes it
+    assert_nowhere(DROPPED, attempt, capfd, caplog)
+
+
+def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
+    def on_start(task):
+        longer = PATCH.replace("+1 @@", "+1,2 @@") + "+y = 2\n"
+        assert len(runner.parse_patch(longer.encode())[0].new_lines) == 2  # it would be taken
+        (task / "work/diff.patch").write_text(longer)
+        (task / "work/meta.json").write_text(json.dumps(META | {"head": "other-head"}))
+
+    attempt.harness.on_start = on_start
+    attempt.harness.outputs = {"review.json": review_of(comment(2))}
+    finish = attempt.run()
+    assert finish["outcome"] == "ok"
+    assert finish["scores"] == scores(comments=0, anchors_dropped=1)
+    for name, text in REVIEW.items():  # with the head from before
+        assert in_both(attempt, name) == text
+
+
+def no_review(path: Path) -> None:
+    pass
+
+
+def an_invalid_review(path: Path) -> None:
+    path.write_text(HALF)
+
+
+def a_linked_review(path: Path) -> None:
+    target = path.parents[1] / "work/review.json"
+    target.write_text(REVIEW["review.json"])
+    path.symlink_to(target)
+
+
+def a_review_over_1_mib(path: Path) -> None:
+    path.write_text(REVIEW["review.json"].ljust(MIB + 1))
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+@pytest.mark.parametrize(
+    ("write", "error_code", "staged"),
+    [
+        (no_review, "review_schema", None),
+        (an_invalid_review, "review_schema", HALF),
+        (a_linked_review, "artifact_unsafe", None),
+        (a_review_over_1_mib, "artifact_unsafe", None),
+    ],
+)
+def test_a_review_that_fails_the_check_fails_the_attempt(
+    attempt, write, error_code, staged, fixture
+):
+    attempt.change(fixture=fixture)
+    attempt.harness.outputs = {"review.md": "# The harness's own\n"}
+    attempt.harness.on_start = lambda task: write(task / "artifacts/review.json")
+    finish = attempt.run(graders=lambda evidence_dir, trajectory: GRADES)
+    assert_failed(attempt, finish, "error", error_code)
+    assert (attempt.evidence_dir / "review.md").read_text() == "# The harness's own\n"
+    assert ("review.json" in listed(finish)) is (staged is not None)
+    if staged is not None:
+        assert (attempt.evidence_dir / "review.json").read_text() == staged
+    assert finish["scores"] == read_json(attempt.evidence_dir / "scores.json") == []
+    assert finish["grades"] == GRADES
+
+
+def test_a_review_that_cannot_be_opened_still_ends_in_one_finish(
+    attempt, monkeypatch, capfd, caplog
+):
+    """A kernel lease on the file gives this error."""
+    caplog.set_level(0)
+
+    def leased(task_dir, name):
+        raise BlockingIOError(errno.EAGAIN, MARKER, name)
+
+    monkeypatch.setattr(runner, "read_class_output", leased)
+    assert_failed(attempt, attempt.run(), "error", "artifact_unsafe")
+    assert_nowhere(MARKER, attempt, capfd, caplog)
+
+
+def timed_out(attempt: Attempt) -> None:
+    never_ends(attempt, 30)
+
+
+def exits_with_1(attempt: Attempt) -> None:
+    ends(attempt, exit_code=1)
+
+
+@pytest.mark.parametrize(
+    ("make", "outcome"),
+    [(timed_out, "timeout"), (exits_with_1, "error"), (cancelled_later, "cancelled")],
+)
+def test_the_review_of_a_run_that_failed_is_staged_unread(attempt, monkeypatch, make, outcome):
+    make(attempt)
+    attempt.harness.outputs = {"review.json": HALF}
+    read = []
+    monkeypatch.setattr(runner, "read_class_output", lambda *args: read.append(args))
+    finish = attempt.run()
+    assert_failed(attempt, finish, outcome, None)
+    assert read == []
+    assert (attempt.evidence_dir / "review.json").read_text() == HALF
+    assert "review.md" not in listed(finish)
+    assert finish["scores"] == read_json(attempt.evidence_dir / "scores.json") == []
+
+
+def test_a_link_in_place_of_review_md_is_replaced(attempt, tmp_path):
+    target = tmp_path / "outside.md"
+    target.write_text("outside")
+    attempt.harness.outputs = {"review.json": REVIEW["review.json"]}
+    attempt.harness.on_start = lambda task: (task / "artifacts/review.md").symlink_to(target)
+    finish = attempt.run()
+    assert finish["outcome"] == "ok"
+    assert in_both(attempt, "review.md") == REVIEW["review.md"]
+    assert target.read_text() == "outside"
+
+
+def is_missing(path: Path) -> None:
+    path.unlink()
+
+
+def is_a_link(path: Path) -> None:
+    path.symlink_to(path.rename(path.with_name("moved")))
+
+
+def is_cut_off(path: Path) -> None:
+    path.write_bytes(path.read_bytes()[:-3])
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+@pytest.mark.parametrize("name", ["diff.patch", "meta.json"])
+@pytest.mark.parametrize("spoil", [is_missing, is_a_link, is_cut_off])
+def test_without_a_readable_source_the_harness_is_not_started(attempt, spoil, name, fixture):
+    attempt.change(fixture=fixture)
+    spoil(attempt.task_dir / "work" / name)
+    finish = attempt.run()
+    assert_not_started(attempt, finish)
+    assert listed(finish) == ["run.json", "scores.json", "trajectory.jsonl"]
+    assert finish["scores"] == []
+
+
+UNUSABLE_META = {
+    "a list": b"[]",
+    "not utf-8": b"\xff",
+    "too deep": b"[" * 200_000,
+    "a source that is no string": json.dumps(META | {"source": None}).encode(),
+    "a base that is no string": json.dumps(META | {"base": 1}).encode(),
+    "no head": json.dumps({"source": SOURCE, "base": "main"}).encode(),
+}
+
+
+@pytest.mark.parametrize("meta", UNUSABLE_META.values(), ids=UNUSABLE_META.keys())
+def test_a_meta_json_that_the_check_cannot_use_ends_the_attempt_before_the_start(attempt, meta):
+    (attempt.task_dir / "work/meta.json").write_bytes(meta)
+    assert_not_started(attempt, attempt.run())
+
+
+def test_a_checked_fixture_review_passes_the_schema_grader(attempt):
+    attempt.change(fixture=True)
+    for source, name in [("diff.patch", "diff.patch"), ("pr.json", "meta.json")]:
+        (attempt.task_dir / "work" / name).write_bytes((FIXTURE / source).read_bytes())
+    attempt.harness.outputs = {"review.json": KNOWN_PASS.read_text(encoding="utf-8")}
+    schema = runpy.run_path(str(ROOT / "evals/graders.py"))["GRADERS"]["schema"]
+    results = []
+
+    def graders(evidence_dir, trajectory):
+        results.append(schema(evidence_dir, trajectory, FIXTURE))
+        return GRADES
+
+    finish = attempt.run(graders)
+    assert finish["outcome"] == "ok"
+    assert finish["scores"] == scores(comments=2, anchors_dropped=0)
+    [result] = results
+    assert (result.name, result.passed) == ("schema", True)
+
+
+def test_a_class_without_a_review_runs_without_reading_the_source(attempt, monkeypatch):
+    attempt.change(class_outputs=("review.md",))
+    attempt.harness.outputs = {"review.md": "# Notes\n", "review.json": HALF}
+    for name in ["diff.patch", "meta.json"]:
+        (attempt.task_dir / "work" / name).unlink()
+    read = []
+    for name in ["read_work_file", "read_class_output"]:
+        monkeypatch.setattr(runner, name, lambda *args: read.append(args))
+    finish = attempt.run()
+    assert (finish["outcome"], finish["error_code"]) == ("ok", None)
+    assert read == []
+    assert in_both(attempt, "review.md") == "# Notes\n"
+    assert finish["gate"] == {"artifacts": ["review.md"]}
+    assert "review.json" not in listed(finish)
+    assert finish["scores"] == read_json(attempt.evidence_dir / "scores.json") == []

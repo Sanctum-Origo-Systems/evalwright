@@ -45,7 +45,8 @@ class ReviewHarness(FakeHarness):
         self.installed = "1.2.3"
 
     def start(self, run):
-        (run.task_dir / "artifacts/review.json").write_text('{"comments": []}\n')
+        review = '{"schema": "review.v1", "source": "fixture://mr-none-check", "comments": []}\n'
+        (run.task_dir / "artifacts/review.json").write_text(review)
         return super().start(run)
 
     def version(self):

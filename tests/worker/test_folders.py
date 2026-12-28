@@ -17,6 +17,7 @@ from evalwright.worker.folders import (
     hash_artifacts,
     prepare_harness_folders,
     read_class_output,
+    read_work_file,
     remove_run_files,
     seal_evidence,
     snapshot_scope,
@@ -782,3 +783,39 @@ def test_reading_raises_other_errors_and_refuses_a_linked_task_folder(task_dir):
 def test_reading_a_name_that_is_no_plain_file_name_is_refused(task_dir, name):
     with pytest.raises(ValueError, match="plain file name"):
         read_class_output(task_dir, name)
+    with pytest.raises(ValueError, match="plain file name"):
+        read_work_file(task_dir, name)
+
+
+@pytest.mark.parametrize("data", [b"", b"[]\x00\xff", b"x" * (5 * MIB)])
+def test_a_work_file_is_read_whole_whatever_its_size(used_task, data):
+    (used_task / "work/meta.json").write_bytes(data)
+    assert read_work_file(used_task, "meta.json") == data
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        Path.exists,  # nothing is planted, so the file is missing
+        plant_link,
+        plant_dangling_link,
+        os.mkfifo,
+        os.mkdir,
+        plant_socket,
+        plant_locked_file,
+    ],
+)
+def test_reading_a_missing_or_unsafe_work_file_is_an_error(used_task, no_hang, plant):
+    (used_task / "work/meta.json").unlink()
+    plant(used_task / "work/meta.json")
+    with pytest.raises(OSError):
+        read_work_file(used_task, "meta.json")
+
+
+@pytest.mark.parametrize("name", ["task", "task/work"])
+def test_reading_a_work_file_through_a_linked_folder_is_an_error(used_task, name):
+    path = used_task.parent / name
+    path.symlink_to(path.rename(used_task.parent / "moved"))
+    assert (used_task / "work/meta.json").read_bytes() == b"[]"
+    with pytest.raises(OSError):
+        read_work_file(used_task, "meta.json")

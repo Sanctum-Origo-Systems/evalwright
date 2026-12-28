@@ -4,6 +4,9 @@ The order is the one of SPEC.md#finalize. Nothing starts until the daemon has ac
 heartbeat, and a run whose lease is lost is stopped and not reported. ``run.json`` holds the
 outcome, which an unsafe class output can change, so it's written after those are staged.
 
+If the class writes a ``review.json``, it's checked before that (SPEC.md#review-output-checks). The
+harness can write ``work/``, so what the check needs from there is read before the harness starts.
+
 The runner token stays in this process: it goes only to the daemon, never to a file or to the
 harness.
 """
@@ -29,10 +32,12 @@ from evalwright.adapters.base import (
 )
 from evalwright.adapters.sandbox_gate import SandboxGate, SandboxState
 from evalwright.adapters.trajectory_counters import summarize
+from evalwright.classes.checks import CheckedReview, OutputCheckError, check_review
 from evalwright.cli.client import ClientError
 from evalwright.cli.launch import process_start_time
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.core.patch import FilePatch, PatchError, parse_patch
 from evalwright.core.types import TerminalReason
 from evalwright.daemon.leases import _read_pgid_file
 from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
@@ -40,8 +45,11 @@ from evalwright.mcp.worker_server import ATTEMPT_VARIABLE, TOKEN_VARIABLE
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 from evalwright.worker.folders import (
+    UnsafeOutputError,
     add_runner_file,
     prepare_harness_folders,
+    read_class_output,
+    read_work_file,
     remove_run_files,
     seal_evidence,
     snapshot_scope,
@@ -54,8 +62,12 @@ _RETRY_S = 5  # the wait before a call to the daemon is made again
 _GRACE_S = 10  # between SIGTERM and SIGKILL when the runner ends a run
 _MAX_LINE = 1024 * 1024  # bytes of the stream's first line, without its line end
 
-# The output check that an attempt fails when its class outputs can't be staged safely.
+# The output check that an attempt fails when its class outputs can't be read or staged safely.
 _ARTIFACT_UNSAFE = "artifact_unsafe"
+
+# The class output that is checked, and the one that is written from it.
+_REVIEW_JSON = "review.json"
+_REVIEW_MD = "review.md"
 
 # Once the daemon has accepted a heartbeat, both mean that the attempt is no longer this runner's.
 _LOST_CODES = frozenset({ErrorCode.LEASE_LOST, ErrorCode.BAD_TOKEN})
@@ -125,10 +137,11 @@ def run_attempt(
     If the task has been cancelled by then, the harness isn't started and the outcome is
     ``cancelled``. If the harness's version isn't the context's, or the task folder can't be made
     ready, the harness isn't started either and the outcome is ``error``, for the version with
-    ``SELFTEST_REQUIRED``. Otherwise ``_classify`` judges how the run ended. A run is stopped
-    first if the task is cancelled, if ``run_spec`` asks for the sandbox and it isn't confirmed,
-    or if the run isn't over at the wall-clock cap. An ``ok`` run becomes an ``error`` if its
-    class outputs can't be staged safely.
+    ``SELFTEST_REQUIRED``. For a class with a review, the folder isn't ready either if the diff or
+    ``meta.json`` in ``work/`` can't be read. Otherwise ``_classify`` judges how the run ended. A
+    run is stopped first if the task is cancelled, if ``run_spec`` asks for the sandbox and it
+    isn't confirmed, or if the run isn't over at the wall-clock cap. An ``ok`` run becomes an
+    ``error`` if its review fails the check or its class outputs can't be staged safely.
 
     If the sandbox wasn't confirmed, a failing self-test row is added for the run's key before the
     finish, so that no other task is dispatched with that key in between.
@@ -158,6 +171,7 @@ def run_attempt(
             scope=None,
             outcome=outcome,
             error_code=error_code,
+            review=None,
             started=False,
         )
 
@@ -169,8 +183,8 @@ def run_attempt(
         finish_unstarted(TerminalReason.ERROR, ErrorCode.SELFTEST_REQUIRED.name)
         return
     try:
-        before = _prepare(ctx)
-    except (OSError, RecursionError):  # RecursionError: folders nested too deeply
+        before, source = _prepare(ctx)
+    except (OSError, RecursionError, _SourceError):  # RecursionError: folders nested too deeply
         finish_unstarted(TerminalReason.ERROR, ErrorCode.TRAJECTORY_INCOMPLETE.name)
         return
 
@@ -201,6 +215,12 @@ def run_attempt(
         exit_code, usage, trajectory = None, _no_usage(version), _no_trajectory()
     trajectory = _sendable(trajectory, timed_out=end.timed_out)
     outcome, error_code = _classify(end, trajectory.summary, exit_code)
+    review = None
+    if source is not None and outcome is TerminalReason.OK:
+        try:
+            review = _check_review(ctx.run_spec.task_dir, source)
+        except OutputCheckError as error:
+            outcome, error_code = TerminalReason.ERROR, error.check
     _finish(
         ctx,
         daemon,
@@ -212,6 +232,7 @@ def run_attempt(
         scope=scope,
         outcome=outcome,
         error_code=error_code,
+        review=review,
         started=True,
     )
 
@@ -393,13 +414,54 @@ def _first_heartbeat(daemon: _Daemon, wait: Callable[[float], object]) -> dict[s
     return daemon.until_reply(daemon.heartbeat)
 
 
-def _prepare(ctx: AttemptContext) -> dict[str, str] | None:
-    """Make the task folder ready for the harness. Returns a fixture task's ``before`` snapshot."""
+class _SourceError(Exception):
+    """The task's diff or ``meta.json`` can't be parsed. It holds nothing of either."""
+
+
+@dataclass(frozen=True)
+class _Source:
+    """What a review is checked against, as it was before the harness started."""
+
+    patch: tuple[FilePatch, ...]
+    meta: Mapping[str, object]
+
+
+def _prepare(ctx: AttemptContext) -> tuple[dict[str, str] | None, _Source | None]:
+    """Make the task folder ready for the harness.
+
+    Returns a fixture task's ``before`` snapshot, and the source if the class writes a review.
+    """
     task_dir = ctx.run_spec.task_dir
     remove_run_files(task_dir, _LEFTOVERS)
     prepare_harness_folders(task_dir)
+    source = _read_source(task_dir) if _REVIEW_JSON in ctx.class_outputs else None
     write_run_file(task_dir, "mcp.json", _mcp_config(ctx))
-    return snapshot_scope(task_dir) if ctx.fixture else None
+    return snapshot_scope(task_dir) if ctx.fixture else None, source
+
+
+def _read_source(task_dir: Path) -> _Source:
+    """Read the diff and ``meta.json``. Raises ``OSError`` or ``_SourceError`` if it can't."""
+    diff = read_work_file(task_dir, "diff.patch")
+    raw_meta = read_work_file(task_dir, "meta.json")
+    try:
+        patch, meta = parse_patch(diff), json.loads(raw_meta.decode("utf-8"))
+    except (PatchError, ValueError, RecursionError):  # RecursionError: nested too deeply
+        raise _SourceError from None
+    # check_review() needs these, and without them it would fail only after the run.
+    if not isinstance(meta, dict) or not all(
+        isinstance(meta.get(key), str) for key in ("source", "base", "head")
+    ):
+        raise _SourceError
+    return _Source(patch, meta)
+
+
+def _check_review(task_dir: Path, source: _Source) -> CheckedReview:
+    """Check the review that the harness left. Raises ``OutputCheckError`` if it fails."""
+    try:
+        raw = read_class_output(task_dir, _REVIEW_JSON)
+    except (UnsafeOutputError, OSError):  # OSError: a lease on the file causes one, for example
+        raise OutputCheckError(_ARTIFACT_UNSAFE) from None
+    return check_review(raw, source.patch, source.meta)
 
 
 def _mcp_config(ctx: AttemptContext) -> bytes:
@@ -499,9 +561,12 @@ def _finish(
     scope: Mapping[str, object] | None,
     outcome: TerminalReason,
     error_code: str | None,
+    review: CheckedReview | None,
     started: bool,
 ) -> None:
     """Stage and grade the evidence, then send the attempt's one ``worker.finish``.
+
+    The files of a checked ``review`` are staged as the runner's own, in place of the harness's.
 
     ``started`` is whether the harness was. An ``ok`` becomes an ``error`` if the class outputs
     can't be staged safely; any other ``outcome`` and its ``error_code`` are kept. Raises
@@ -515,14 +580,23 @@ def _finish(
     evidence_dir = ctx.run_spec.evidence_dir
     ended_at = clock.now()
     scores: list[object] = []
+    checked: dict[str, bytes] = {}
+    if review is not None:
+        scores = [
+            {"name": "comments", "value": review.comments},
+            {"name": "anchors_dropped", "value": review.anchors_dropped},
+        ]
+        checked = {_REVIEW_JSON: review.review_json, _REVIEW_MD: review.review_md}
     files = {
         "scores.json": _to_json(scores),
         "trajectory.jsonl": to_jsonl(trajectory),
+        **checked,
     }
     if scope is not None:
         files["scope.json"] = _to_json(scope)
+    outputs = [name for name in ctx.class_outputs if name not in checked]
     try:
-        safe = not stage_evidence(task_dir, evidence_dir, files, ctx.class_outputs).unsafe
+        safe = not stage_evidence(task_dir, evidence_dir, files, outputs).unsafe
     except OSError as error:
         if isinstance(error, FileExistsError) and str(error.filename) == str(evidence_dir):
             raise  # the folder isn't this attempt's, so nothing may be written there
