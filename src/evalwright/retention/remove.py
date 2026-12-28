@@ -81,17 +81,18 @@ def size_of(parent: Path, name: str) -> int:
 
 
 class _Removal:
-    """One call of ``remove_entry``: its first error, and how much it has removed and moved."""
+    """One call of ``remove_entry``: its first error, and how many folders it has moved."""
+
+    _progress: bool  # whether this pass over the top level has removed anything
 
     def __init__(self) -> None:
         self._error: OSError | None = None
-        self._removed = 0
         self._moved = 0
 
     def run(self, parent: int, name: str) -> OSError | None:
         """Remove the entry. Gives the first error if the entry is still there."""
         while True:
-            before = self._removed
+            self._progress = False
             try:
                 if not _is_folder(parent, name):
                     os.unlink(name, dir_fd=parent)
@@ -104,7 +105,7 @@ class _Removal:
                 return None
             except OSError as error:
                 self._note(error)
-            if self._removed == before:
+            if not self._progress:
                 return self._error
 
     def _empty(self, entry: int) -> None:
@@ -147,11 +148,11 @@ class _Removal:
 
     def _unlink(self, folder: int, name: str) -> None:
         os.unlink(name, dir_fd=folder)
-        self._removed += 1
+        self._progress = True
 
     def _rmdir(self, folder: int, name: str) -> None:
         os.rmdir(name, dir_fd=folder)
-        self._removed += 1
+        self._progress = True
 
     def _own(self, parent: int, name: str) -> None:
         """Give a folder mode 0700. If that fails, its own mode may still be enough."""

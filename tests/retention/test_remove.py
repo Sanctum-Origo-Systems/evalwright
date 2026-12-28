@@ -71,6 +71,10 @@ def write_synced(path: Path, data: bytes) -> None:
         os.fsync(file.fileno())
 
 
+def open_files() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
 @pytest.fixture
 def outside(short_tmp: Path) -> Callable[[], None]:
     """A file and a folder next to the entry. The value checks that they haven't changed."""
@@ -218,6 +222,27 @@ def test_names_like_those_of_moved_folders_may_be_taken(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+def test_moved_folders_are_numbered_from_one(tmp_path, monkeypatch):
+    (tmp_path / NAME / "a/b/c/d").mkdir(parents=True)
+    real, names = os.rename, []
+
+    def rename(source, target, **options):
+        names.append(target)
+        real(source, target, **options)
+
+    monkeypatch.setattr(os, "rename", rename)
+    remove_entry(tmp_path, NAME)
+    assert names == [".moved-1", ".moved-2", ".moved-3"]
+
+
+@pytest.mark.parametrize("function", [remove_entry, size_of])
+def test_no_folder_stays_open(tmp_path, function):
+    make_tree(tmp_path / NAME, width=2, depth=4)
+    before = open_files()
+    function(tmp_path, NAME)
+    assert open_files() == before
+
+
 def test_what_cannot_be_removed_stops_nothing_else(tmp_path, monkeypatch, no_hang):
     make_tree(tmp_path / NAME, width=3, depth=3)
     kept = tmp_path / NAME / "folder-1/folder-1"
@@ -248,6 +273,24 @@ def test_what_cannot_be_removed_stops_nothing_else(tmp_path, monkeypatch, no_han
 
     remove_entry(tmp_path, NAME)
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("function", ["unlink", "rmdir"])
+def test_an_entry_that_cannot_go_itself_raises(tmp_path, monkeypatch, no_hang, function):
+    if function == "unlink":
+        (tmp_path / NAME).write_bytes(b"data")
+    else:
+        (tmp_path / NAME).mkdir()
+
+    def refuse(path, **options):
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, function, refuse)
+        with pytest.raises(PermissionError) as raised:
+            remove_entry(tmp_path, NAME)
+    assert raised.value.filename is None
+    assert os.listdir(tmp_path) == [NAME]
 
 
 def test_the_first_error_is_the_one_raised(tmp_path, monkeypatch):
@@ -414,6 +457,49 @@ def test_what_cannot_be_read_counts_as_nothing(tmp_path, mode):
     read = [entry / name for name in names]
     read += [entry / name / inner for name in "ac" for inner in ("inner", "inner/file")]
     assert size == on_disk(entry) + sum(map(on_disk, read))
+
+
+def test_a_folder_whose_names_cannot_be_read_counts_without_them(tmp_path, monkeypatch):
+    entry = tmp_path / NAME
+    for name in ("a", "b", "c"):
+        (entry / name).mkdir(parents=True)
+        write_synced(entry / name / "file", b"x" * 5_000)
+    unreadable = (entry / "b").stat().st_ino
+    real = os.listdir
+
+    def listdir(folder):
+        if os.fstat(folder).st_ino == unreadable:
+            raise OSError(errno.EIO, "Input/output error")
+        return real(folder)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", listdir)
+        size = size_of(tmp_path, NAME)
+    counted = ["a", "a/file", "b", "c", "c/file"]
+    assert size == on_disk(entry) + sum(on_disk(entry / path) for path in counted)
+
+
+def test_a_way_back_that_is_closed_ends_the_walk_with_what_it_has(tmp_path, monkeypatch):
+    entry = tmp_path / NAME
+    (entry / "a/b/c").mkdir(parents=True)
+    (entry / "a/x").mkdir()
+    write_synced(entry / "a/x/file", b"x" * 5_000)
+    real = os.listdir
+
+    def listdir(folder):
+        names = real(folder)
+        if names == ["c"]:
+            (entry / "a").chmod(0o000)
+        return sorted(names, reverse=True)  # the walk takes the last one first, so ``b``
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", listdir)
+        try:
+            size = size_of(tmp_path, NAME)
+        finally:
+            (entry / "a").chmod(0o700)
+    counted = ["a", "a/b", "a/b/c", "a/x"]  # not the file in ``x``
+    assert size == on_disk(entry) + sum(on_disk(entry / path) for path in counted)
 
 
 def test_what_vanishes_while_it_is_measured_counts_as_nothing(tmp_path, monkeypatch):
