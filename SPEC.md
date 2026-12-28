@@ -180,11 +180,11 @@ Code 1015 is reserved for a later budget error.
 ## Core types and protocols
 
 FR-1. Types are frozen dataclasses in `core/types.py`; their fields are the columns of the matching
-table in [Store schema](#store-schema): `Task` (tasks), `Attempt` (attempts), `Lease` (leases),
-`Gate` (gates), `Decision` (approvals), `Label` (labels), `Identity` (identities), `AuditEvent`
-(audit). Times are integer Unix seconds. IDs are integers, except `Attempt.uid`, a ULID. Labels,
-states and outcomes are `StrEnum`s whose values are exactly the strings in the schema's `CHECK`
-lists.
+table in [Store schema](#store-schema), then those that later migrations add: `Task` (tasks),
+`Attempt` (attempts), `Lease` (leases), `Gate` (gates), `Decision` (approvals), `Label` (labels),
+`Identity` (identities), `AuditEvent` (audit). Times are integer Unix seconds. IDs are integers,
+except `Attempt.uid`, a ULID. Labels, states and outcomes are `StrEnum`s whose values are exactly
+the strings in the schema's `CHECK` lists.
 
 Protocols, each with a fake that passes the same contract test:
 
@@ -252,10 +252,10 @@ is plain code, it only reads, and it is the only part that talks to a source hos
 - **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
   during a fetch, leaves files there.
 - **What counts as a git repository,** for `no_git_in_work` and for a snapshot: an entry named
-  `.git`, and a folder that holds `HEAD`, `objects` and `refs`, for which the hint is "the change
-  holds a git repository made of ordinary files". Letter case is ignored. A name is compared with
-  `.git` without the characters that HFS+ ignores: U+200C to U+200F, U+202A to U+202E, U+206A to
-  U+206F and U+FEFF.
+  `.git`, and a folder that holds `HEAD` and also `commondir`, or `HEAD` and both `objects` and
+  `refs`, for which the hint is "the change holds a git repository made of ordinary files". Letter
+  case is ignored. All these names are compared without the characters that HFS+ ignores: U+200C to
+  U+200F, U+202A to U+202E, U+206A to U+206F and U+FEFF.
 - **Failures** are `PREFLIGHT_FAILED`. `data.check` is the name the driver gives, such as
   `diff_empty`, or else the preflight check's. `tasks.fail_reason` holds that name, then `: ` and
   the hint, so that `status` and `show` can print it. A failed fetch may leave files in `work/`: the
@@ -374,7 +374,7 @@ they never open a user gate.
   gate is marked `tampered` and it stays `done`, shown as `TAMPERED`, and a new decision on it is
   refused.
 - **Unverified decisions.** A stored decision whose `approvals.key_id` isn't that of the configured
-  public key, or any decision while no key is configured, can't be checked. The daemon stores
+  public key, or any decision while no valid key is configured, can't be checked. The daemon stores
   nothing, so the gate stays `decided` and the task `done`. `gate.list`, `task.show` and `evalwright
   gates` show it as `UNVERIFIED`, and it never counts as intact. With the right key back it verifies
   again. If the key is lost, a new signed decision is accepted on such a gate too, and the task
@@ -403,7 +403,7 @@ they never open a user gate.
 | Setting | Value |
 |---|---|
 | Worker slots | 1 (no repo or branch lock until concurrency rises) |
-| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?, sandbox_off?}` before anything starts, right after the harness is spawned, then every minute; extends the lease or returns `LEASE_LOST` |
+| Heartbeat | `worker.heartbeat {attempt_id, harness_pgid?, harness_started_at?, sandbox_off?}` before anything starts, right after the harness is spawned, then every minute, and once when the sandbox is off; extends the lease or returns `LEASE_LOST` |
 | Lease TTL | 25 min |
 | Scheduler tick | 30 s; also on daemon start |
 | Retries | 3, backoff 1, 5, 25 min; attempt 4 failing ends in `failed` |
@@ -427,10 +427,10 @@ they never open a user gate.
   start time, so a reused PID never counts. The harness group is "gone" when `os.killpg(pgid, 0)`
   fails with `ESRCH` or its leader has another start time. The first time it's seen gone,
   `leases.harness_gone_at` is set, and the group is never checked or signalled again, so a later
-  process that reuses the ID is never touched. A group without a leader is signalled only if it's
-  shown to be the harness's: the computer hasn't been restarted since the harness started, and a
-  process in the group has this task's `work/tmp` as its `TMPDIR`. Otherwise it gets no signal and
-  doesn't count as gone, so the lease becomes stuck.
+  process that reuses the ID is never touched. A group without a leader is signalled only if a
+  process in it has this task's `work/tmp` as its `TMPDIR` and the computer hasn't been restarted
+  since the harness started. After a restart, a group without such a process counts as gone.
+  Otherwise it gets no signal and doesn't count as gone, so the lease becomes stuck.
 - **Lease expiry.** On a tick or at start, the daemon ends an attempt whose lease has expired or
   whose runner isn't alive, in one transaction (check and update), so a second daemon start can't
   end it twice, and a finish that came first wins. If the daemon can't tell whether the runner is
@@ -550,8 +550,10 @@ Payload (`params`), here for a real MR review task with outcome `ok`:
 - `evidence` is required and never empty (`run.json` always exists). Paths are relative to the
   attempt's evidence folder: no `..`, no absolute path, no symlink. It names every regular file
   in the folder.
-- `trajectory` is required for every outcome; `complete: 0` goes with outcome `error` and
-  `TRAJECTORY_INCOMPLETE`.
+- `trajectory` is required for every outcome. With `complete: 0` the runner sends `error` with
+  `TRAJECTORY_INCOMPLETE`, or with `SANDBOX_OFF` or `SELFTEST_REQUIRED` if that ended the attempt;
+  `timeout` and `cancelled` stay, with `error_code` null. Evidence that fails its check still makes
+  any of them `error` with `EVIDENCE_MISSING` ([finalize](#finalize)).
 - `grades` is required on a fixture task, for every outcome; a grader whose input is missing is
   sent with `passed: false` and a `detail` saying why. On a real task it holds the graders that
   need no answer key.
@@ -724,7 +726,7 @@ each have their own self-test, run with `self_test(home, tools, sandbox)` (`tool
 canonical JSON `{"env": {...}, "harness": "..."}` with the endpoint's values (`env` is `{}` without
 one); no value is stored or printed. Every self-test adds a `selftests` row, and so does every
 `SANDBOX_OFF`, written by the daemon in the transaction that ends the attempt: `passed = 0`, the
-attempt's key (endpoint and version from its row, the rest as dispatch makes it), a one-line report
+key of the row in `attempts.selftest_id`, which is the pass that dispatch found, a one-line report
 `{"reason": "SANDBOX_OFF", "attempt": <id>}` and its hash, cost 0. Dispatch reads only the newest
 row for the key; unless it passed, dispatch is `SELFTEST_REQUIRED`. A changed settings template or a
 changed `harness` or `env` of the endpoint needs a new self-test. Doctor warns when the installed
@@ -801,10 +803,10 @@ Which classes may run commands, and the sandbox that confines them, for the
   on. Its init event says `"sandbox_enabled": false`. The runner reads the stream as it writes
   `run/harness.jsonl`. When `RunSpec.sandbox` is true, the first event must be `system`/`init` with
   `"sandbox_enabled": true`, within 30 s; a missing init event or field counts as off. When it is
-  off the runner kills the harness group, and its next `worker.heartbeat` has `sandbox_off: true`.
-  The attempt ends `error` with `SANDBOX_OFF` (not retried), also if the worker dies before its
-  finish, and the daemon adds a failing self-test row for that key, so the next dispatch is
-  `SELFTEST_REQUIRED`.
+  off the runner sends one `worker.heartbeat` with `sandbox_off: true` at once, then kills the
+  harness group, also if it got no reply. The attempt ends `error` with `SANDBOX_OFF` (not retried),
+  also if the worker dies once the daemon has that heartbeat, and the daemon adds a failing
+  self-test row for that key, so the next dispatch is `SELFTEST_REQUIRED`.
 - **Parsed-only classes (decided).** A class is parsed-only exactly when its `allowed_tools` has
   no `Bash` entry at all, so the harness runs no command: only Read, Glob and Grep under the
   task folder, Write and Edit under `artifacts/` and `work/` (as in the settings file), and the
@@ -1065,10 +1067,11 @@ lifecycle](#task-lifecycle)). A `done` task without an intact decision is always
 it had before that lowering, as a `labels` row with reason `voided` and the audit action
 `label_voided`, status shows `TAMPERED`, and dispatch uses the restored label.
 
-A row whose column `key_id` isn't that of the configured public key, or any row while no key is
-configured, doesn't fail: it is reported as `UNVERIFIED`. Nothing is stored for it and it never
-counts as intact, so dispatch uses the label that voiding would restore. Against a person who can
-write to the database, all of this only shows changes; it doesn't prevent them.
+A row whose column `key_id` isn't that of the configured public key, or any row while no valid key
+is configured, doesn't fail, also if a later row names its gate: it is reported as `UNVERIFIED`.
+Nothing is stored for it and it never counts as intact, so dispatch uses the label that voiding
+would restore. Against a person who can write to the database, all of this only shows changes; it
+doesn't prevent them.
 
 ## Evals and the mvp-v1 suite
 
@@ -1301,7 +1304,7 @@ The harness can neither read nor write `evidence/`. `work/files/` is a plain sna
 revision's tree, written by the driver ([Source drivers](#source-drivers)), outside the harness.
 Nothing under `work/` is a git repository: after `fetch`, the preflight step (`daemon/preflight.py`)
 fails the task with `PREFLIGHT_FAILED` (`data.check = "no_git_in_work"`) if any `.git` file or
-folder is under `work/`, or any folder that holds `HEAD`, `objects` and `refs` ([Source
+folder is under `work/`, or any folder that git takes for a repository ([Source
 drivers](#source-drivers) has the exact rule). Retention by label after `finished_at`: `private` 7
 days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after a failure or
 cancel. Evidence goes with its task. Pinned and active tasks are never deleted. Active means not
@@ -1520,6 +1523,9 @@ CREATE TABLE leases (
 CREATE UNIQUE INDEX leases_lock ON leases(source_key) WHERE source_key IS NOT NULL;
 CREATE INDEX leases_expiry ON leases(expires_at);
 ```
+
+Migration `0003` adds the column `attempts.selftest_id INTEGER REFERENCES selftests(id)`: the passing
+self-test that dispatch found for the attempt. It is NULL in older rows.
 
 ### Schema: gates, approvals and scores
 
