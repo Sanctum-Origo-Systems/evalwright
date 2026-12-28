@@ -8,6 +8,8 @@ _ALWAYS_SET = {
     # A CLAUDE.md in the task's files is someone else's text, never instructions.
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    # Its notes about a diff would be out of reach of retention.
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
 }
 # What an endpoint's config may not name, compared in upper case.
 _REFUSED_PREFIXES = (
@@ -41,6 +43,7 @@ _REFUSED_NAMES = frozenset(
         *_FROM_PARENT,
         *_ALWAYS_SET,
         "TMPDIR",
+        "CLAUDE_CODE_TMPDIR",
         "XDG_CACHE_HOME",
     }
 )
@@ -65,6 +68,7 @@ def build_env(
     env.update(endpoint_env)
     env.update(_ALWAYS_SET)
     env["TMPDIR"] = str(work_dir / "tmp")
+    env["CLAUDE_CODE_TMPDIR"] = env["TMPDIR"]  # on macOS Claude Code uses /tmp, not TMPDIR
     env["XDG_CACHE_HOME"] = str(cache_dir)
     return env
 

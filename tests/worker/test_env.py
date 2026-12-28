@@ -11,9 +11,11 @@ CACHE = Path("/example/cache")
 ALWAYS_SET = {
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
 }
 COMPUTED = {
     "TMPDIR": "/example/tasks/t1/work/tmp",
+    "CLAUDE_CODE_TMPDIR": "/example/tasks/t1/work/tmp",
     "XDG_CACHE_HOME": "/example/cache",
     **ALWAYS_SET,
 }
@@ -45,6 +47,7 @@ REFUSED_UPPER = [
     "HOME",
     "LANG",
     "TMPDIR",
+    "CLAUDE_CODE_TMPDIR",
     "XDG_CACHE_HOME",
     *ALWAYS_SET,
 ]
@@ -62,6 +65,8 @@ def test_only_the_allowlist_and_the_endpoint_variables_are_passed():
         "XDG_CACHE_HOME": "/example/cache",
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        "CLAUDE_CODE_TMPDIR": "/example/tasks/t1/work/tmp",
         "EXAMPLE_BASE_URL": "http://endpoint.invalid",
     }
 
@@ -70,6 +75,7 @@ def test_the_temporary_and_cache_folders_are_strings_from_the_given_paths(tmp_pa
     work_dir, cache_dir = tmp_path / "work", tmp_path / "cache"
     env = build_env(BASE, work_dir, cache_dir, ENDPOINT)
     assert env["TMPDIR"] == str(work_dir / "tmp")
+    assert env["CLAUDE_CODE_TMPDIR"] == env["TMPDIR"]
     assert env["XDG_CACHE_HOME"] == str(cache_dir)
     assert all(type(item) is str for pair in env.items() for item in pair)
 
@@ -87,7 +93,7 @@ def test_a_refused_endpoint_variable_raises_with_its_name_and_not_its_value(name
 
 
 def test_the_parent_cannot_change_what_is_always_set():
-    parent = BASE | dict.fromkeys(ALWAYS_SET, "0")
+    parent = BASE | dict.fromkeys([*ALWAYS_SET, "CLAUDE_CODE_TMPDIR"], "0")
     assert build_env(parent, WORK, CACHE, {}) == BASE | COMPUTED
 
 

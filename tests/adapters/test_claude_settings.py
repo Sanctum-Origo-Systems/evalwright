@@ -156,6 +156,16 @@ def test_special_characters_in_paths_survive():
 
 
 @pytest.mark.parametrize(
+    "tools", [PARSED_ONLY, (*PARSED_ONLY, "Bash(ls)")], ids=["parsed-only", "with-bash"]
+)
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_every_render_keeps_an_agents_md_from_being_read_as_instructions(tools, sandbox):
+    assert _settings(tools, sandbox=sandbox)["pluginConfigs"] == {
+        "cc-plugin-agents-md@builtin": {"options": {"instructionFiles": "claude-md"}}
+    }
+
+
+@pytest.mark.parametrize(
     ("task", "home"), [(Path("tasks/t-0001"), HOME), (TASK, Path("evalwright"))]
 )
 def test_a_relative_path_is_refused(task, home):
