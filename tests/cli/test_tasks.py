@@ -7,12 +7,14 @@ one that the real daemon doesn't give.
 import json
 import os
 import socket
+import subprocess
 import sys
 
 import pytest
-from fake_daemon import fake_daemon, saying
+from fake_daemon import fake_daemon, saying, silent
 from task_daemon import FIXTURE_URL, NOW, serve
 
+from evalwright.cli import tasks as tasks_module
 from evalwright.cli.main import main
 from evalwright.config.load import socket_path_ok
 from evalwright.core.clock import FakeClock
@@ -67,6 +69,29 @@ def _assert_one_line(out, err):
     assert len(err.splitlines()) == 1
     assert "Traceback" not in err
     assert "Errno" not in err
+
+
+def _task(**fields):
+    """A task as ``task.list`` gives it, with some fields changed."""
+    return {
+        "task_id": 1,
+        "class": "mr_review",
+        "state": "queued",
+        "label": "public",
+        "created_at": NOW,
+        "attempts": 0,
+    } | fields
+
+
+def _run_process(*argv, stdout):
+    """Run a command as a process of its own, for what happens at Python's exit."""
+    return subprocess.run(
+        [sys.executable, "-m", "evalwright.cli.main", *map(str, argv)],
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+    )
 
 
 def _insert_task(daemon, task_id, *, state, label, class_="mr_review", attempts=0, created_at=NOW):
@@ -133,6 +158,45 @@ def test_a_refused_url_shows_whatever_the_daemon_says(short_tmp, run):
     assert err == "evalwright: only\\nteapots here\n"
 
 
+@pytest.mark.parametrize("message", ["", "  "], ids=["empty", "spaces"])
+def test_a_refused_url_without_a_reason_still_says_what_failed(short_tmp, run, message):
+    with fake_daemon(short_tmp / "evalwright.sock", _error(-32602, message)):
+        code, out, err = run(*ADD, "--home", short_tmp)
+    assert code == 2
+    _assert_one_line(out, err)
+    assert "the daemon refused the URL" in err
+    assert "evalwright add mr --help" in err
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"", b'{"rpc": "2.0", "api": 1, "id": 1, "result": {', b"not json\n"],
+    ids=["closed", "half-a-line", "not-json"],
+)
+def test_without_an_answer_the_task_may_have_been_added(short_tmp, run, answer):
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*ADD, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert "may have been added" in err
+    assert "evalwright status" in err
+    assert "try again" not in err
+
+
+def test_after_ctrl_c_the_task_may_have_been_added(short_tmp, monkeypatch, run):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tasks_module, "call", interrupted)
+    code, out, err = run(*ADD, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert "may have been added" in err
+    assert "evalwright status" in err
+    assert "start over" not in err
+    assert "cancelled" not in err
+
+
 @pytest.mark.parametrize("code", [-32601, 1012])
 def test_any_other_refusal_of_a_new_task_is_exit_1(short_tmp, run, code):
     with fake_daemon(short_tmp / "evalwright.sock", _error(code, "it was refused")):
@@ -163,6 +227,27 @@ def test_a_usage_error_is_one_line_and_exit_2(run, argv):
     _assert_one_line(out, err)
     assert err.startswith("evalwright")
     assert "--help" in err
+
+
+@pytest.mark.parametrize(
+    "login",
+    ["user:example-login", "user:it's-example-login", "user:\n\u2003example-login"],
+    ids=["plain", "with-a-quote", "with-blanks"],
+)
+@pytest.mark.parametrize(
+    ("argv", "wrong"),
+    [(["add"], "invalid choice"), (["add", "mr", FIXTURE_URL], "unrecognized arguments")],
+    ids=["no-mr", "two-urls"],
+)
+def test_a_usage_error_keeps_the_secrets_of_a_url_out(run, argv, wrong, login):
+    url = f"https://{login}@example.com/x/y/pull/1?private_token=example-token"
+    code, out, err = run(*argv, url)
+    assert code == 2
+    _assert_one_line(out, err)
+    assert wrong in err
+    assert "https://..." in err
+    assert "example-login" not in err
+    assert "example-token" not in err
 
 
 # status
@@ -239,6 +324,120 @@ def test_an_api_error_without_an_exit_code_of_its_own_is_exit_1(short_tmp, run, 
     assert exit_code == 1
     _assert_one_line(out, err)
     assert "it was refused" in err
+
+
+# Answers that the real daemon doesn't give
+
+
+@both_commands
+def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, command):
+    assert tasks_module.CALL_SECONDS == 30
+    monkeypatch.setattr(tasks_module, "CALL_SECONDS", 0.2)
+    with fake_daemon(short_tmp / "evalwright.sock", silent):
+        code, out, err = run(*command, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert "did not answer in time" in err
+    assert ("may have been added" in err) == (command == ADD)
+
+
+@pytest.mark.parametrize(
+    ("command", "result"),
+    [
+        (ADD, {}),
+        (STATUS, {}),
+        (STATUS, {"tasks": None}),
+        (STATUS, {"tasks": [1]}),
+        (STATUS, {"tasks": [_task(created_at="today")]}),
+        (STATUS, {"tasks": [_task(state=["queued"])]}),
+    ],
+    ids=["add-mr", "no-tasks", "null", "not-a-task", "created-at", "state"],
+)
+def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, run, command, result):
+    with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
+        code, out, err = run(*command, "--home", short_tmp)
+        assert code == 1
+        _assert_one_line(out, err)
+        assert "another version of evalwright" in err
+        assert "Error" not in err
+        assert ("may have been added" in err) == (command == ADD)
+
+        code, out, err = run(*command, "--json", "--home", short_tmp)
+    assert (code, json.loads(out), err) == (0, result, "")
+
+
+HOSTILE = "mr_review\n9  done\x1b[2J\u202e\ud800"
+ESCAPED = r"mr_review\n9  done\x1b[2J\u202e\ud800"
+
+
+def test_status_escapes_what_the_daemon_sends(short_tmp, run):
+    fields = {"class": HOSTILE, "state": HOSTILE, "label": HOSTILE, "task_id": HOSTILE}
+    answer = _response(result={"tasks": [_task(**fields), _task(task_id=2)]})
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run("status", "--home", short_tmp)
+    assert (code, err) == (0, "")
+    first, second = out.removesuffix("\n").split("\n")
+    assert first.count(ESCAPED) == 4
+    assert first.isprintable()
+    assert second.split()[0] == "2"
+
+
+def test_add_mr_escapes_what_the_daemon_sends(short_tmp, run):
+    answer = _response(result={"task_id": 41, "label": HOSTILE})
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*ADD, "--home", short_tmp)
+    assert (code, out, err) == (0, f"task 41 added, label {ESCAPED}\n", "")
+
+
+@both_commands
+def test_the_stack_trace_escapes_what_the_daemon_sends(short_tmp, run, command):
+    with fake_daemon(short_tmp / "evalwright.sock", _error(-32602, "no\x1b[2J \ud800")):
+        code, out, err = run(*command, "--debug", "--home", short_tmp)
+    assert code == (2 if command == ADD else 1)
+    assert out == ""
+    assert err.startswith("Traceback")
+    assert r"no\x1b[2J \ud800" in err
+    assert all(line.isprintable() for line in err.split("\n"))
+
+
+# Output that can't be written
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="only Linux has /dev/full")
+@both_commands
+@pytest.mark.parametrize("flags", [[], ["--json"]], ids=["plain", "json"])
+def test_a_full_disk_is_exit_1(short_tmp, daemon, command, flags):
+    _insert_task(daemon, 40, state="queued", label="public")
+    with open("/dev/full", "w") as full:
+        done = _run_process(*command, *flags, "--home", short_tmp, stdout=full)
+    assert done.returncode == 1
+    _assert_one_line("", done.stderr)
+    assert "Exception ignored" not in done.stderr
+    assert "No space left on device" in done.stderr
+    assert ("task 41 was added" in done.stderr) == (command == ADD)
+    [(newest,)] = daemon.conn.execute("SELECT max(id) FROM tasks").fetchall()
+    assert newest == (41 if command == ADD else 40)
+
+
+@pytest.mark.parametrize("count", [3, 2000])
+def test_a_reader_that_is_gone_is_not_a_failure(short_tmp, count):
+    answer = _response(result={"tasks": [_task(task_id=n) for n in range(count)]})
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+            done = _run_process("status", "--home", short_tmp, stdout=write_end)
+    finally:
+        os.close(write_end)
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+@both_commands
+def test_a_stdout_closed_before_the_start_is_not_a_failure(
+    short_tmp, daemon, monkeypatch, run, command
+):
+    monkeypatch.setattr(sys, "stdout", None)  # as Python sets it then
+    assert run(*command, "--home", short_tmp) == (0, "", "")
 
 
 # The global flags

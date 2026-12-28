@@ -249,9 +249,12 @@ def test_an_answer_of_16_mib_is_read_and_a_longer_one_refused(short_tmp):
 
 def test_the_rest_of_a_too_long_answer_is_not_read(short_tmp):
     with fake_daemon(short_tmp / "evalwright.sock", endless) as daemon:
-        with pytest.raises(ClientError, match="is not a JSON-RPC response"):
+        with pytest.raises(ClientError, match="is not a JSON-RPC response") as caught:
             call("daemon.ping", {}, home=short_tmp)
     assert daemon.sent < 32 * MIB  # more than was read: some of it is in the socket's buffer
+    text = str(caught.value)
+    assert "the daemon's answer is not a JSON-RPC response: it is longer than 16 MiB" in text
+    assert "restart" not in text
 
 
 @pytest.mark.parametrize("answer", [silent, dripping])

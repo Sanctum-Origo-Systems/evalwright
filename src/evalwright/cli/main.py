@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -20,6 +21,7 @@ from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
 from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
 from evalwright.cli.launch import launch
+from evalwright.cli.text import one_line as _one_line
 from evalwright.config.schema import ConfigError
 from evalwright.core.clock import Clock, SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
@@ -30,6 +32,10 @@ from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
+
+# What follows the :// of a URL in a usage error. The URL ends at a space, or at the quote that
+# argparse puts around it. A quote with more behind it is still part of the URL.
+_AFTER_SCHEME = re.compile(r"://.*?(?=['\"]?(?: |$))")
 
 
 def _versions() -> dict[str, object]:
@@ -109,11 +115,6 @@ def _on_stop_signals(stop: Callable[[], None]) -> Iterator[socket.socket]:
                 signal.signal(signum, handler)
 
 
-def _one_line(text: str) -> str:
-    # A path may hold anything: escape line breaks, and bytes that aren't UTF-8 and can't print.
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
-
-
 def _failure(error: Exception | KeyboardInterrupt) -> tuple[int, str]:
     """The exit code for an error, and what to print: what failed, then a hint."""
     if isinstance(error, KeyboardInterrupt):
@@ -178,7 +179,9 @@ class _CommandParser(argparse.ArgumentParser):
         return namespace, extra
 
     def error(self, message: str) -> NoReturn:
-        self.exit(2, f"{self.prog}: {_one_line(message)}: see {self.prog} --help\n")
+        # The message may repeat an argument, and a URL may hold a login or a token.
+        text = _AFTER_SCHEME.sub("://...", _one_line(message))
+        self.exit(2, f"{self.prog}: {text}: see {self.prog} --help\n")
 
 
 def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
@@ -266,7 +269,9 @@ def main(
     # Every failure is one line; --debug adds the stack trace.
     except (Exception, KeyboardInterrupt) as error:
         if args.debug:
-            traceback.print_exc()
+            # Escaped line by line: an error's message may hold any text from the daemon.
+            for line in traceback.format_exc().removesuffix("\n").split("\n"):
+                print(_one_line(line), file=sys.stderr)
         code, message = _failure(error)
         print(f"evalwright: {_one_line(message)}", file=sys.stderr)
         return code
