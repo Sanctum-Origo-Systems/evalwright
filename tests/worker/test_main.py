@@ -26,7 +26,7 @@ from fake_daemon import fake_daemon, saying, silent, silent_until_left
 from evalwright import API_VERSION
 from evalwright.adapters import claude_config
 from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
-from evalwright.adapters.claude_code import ClaudeCode
+from evalwright.adapters.claude_code import ClaudeCode, policy_hash
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.cli.client import ClientError
 from evalwright.core.clock import FakeClock, SystemClock
@@ -91,7 +91,7 @@ class FakeClient:
 
 
 class SpyHarness(FakeHarness):
-    """A fake harness that records the environment it's started in."""
+    """A fake harness that records the environment it's started in. Its policy is the real one."""
 
     def __init__(self, clock: FakeClock, duration_s: int = 0) -> None:
         summary = {"schema": 1, "source": "claude_stream", "complete": 1}
@@ -114,6 +114,9 @@ class SpyHarness(FakeHarness):
         self.envs.append(dict(os.environ))
         self.on_start(run)
         return super().start(run)
+
+    def policy_hash(self, tools, sandbox):
+        return policy_hash(tools, sandbox)
 
 
 @pytest.fixture
@@ -146,7 +149,7 @@ def ctx(tmp_path: Path) -> AttemptContext:
         endpoint="claude-max",
         auth_path="subscription_login",
         endpoint_sha256="c" * 64,
-        policy_hash="b" * 64,
+        policy_hash=policy_hash(("Read", "Write"), False),
         harness_version="1.2.3",
         runner_token=RUNNER_TOKEN,
         bridge_token="fictitious-bridge-token",

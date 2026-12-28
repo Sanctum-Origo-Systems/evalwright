@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from evalwright.adapters import claude_code
 from evalwright.adapters.base import (
     RunResult,
     RunSpec,
@@ -30,6 +31,7 @@ from evalwright.adapters.base import (
     Trajectory,
     Usage,
 )
+from evalwright.adapters.claude_code import ClaudeCode
 from evalwright.adapters.claude_stream import read_usage, to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.sandbox_gate import SandboxGate
@@ -120,11 +122,16 @@ class FakeClient:
 
 
 class WritingHarness(FakeHarness):
-    """A fake harness that also writes ``artifacts/`` files, and its process group when told to."""
+    """A fake harness that also writes ``artifacts/`` files, and its process group when told to.
+
+    Its policy hash is ``policy`` for any arguments, and ``hashed`` holds those of each call.
+    """
 
     def __init__(self, script: FakeScript, outputs: Mapping[str, str]) -> None:
         super().__init__(script)
         self.outputs = outputs
+        self.policy = "b" * 64
+        self.hashed: list[tuple[tuple[str, ...], bool]] = []
         self.started: list[RunSpec] = []
         self.on_start: Callable[[Path], object] = lambda task_dir: None
         self.on_cancel: Callable[[], object] = lambda: None
@@ -133,6 +140,10 @@ class WritingHarness(FakeHarness):
     def play(self, **changes) -> None:
         """Change the script of the runs to come."""
         self._script = dataclasses.replace(self._script, **changes)
+
+    def policy_hash(self, tools, sandbox):
+        self.hashed.append((tools, sandbox))
+        return self.policy
 
     def start(self, run):
         self.started.append(run)
@@ -375,6 +386,66 @@ def test_a_cancelled_task_stays_cancelled_whatever_the_harness_version(attempt, 
     finish = attempt.run()
     assert attempt.harness.runs == []
     assert (finish["outcome"], finish["error_code"]) == ("cancelled", None)
+
+
+@pytest.mark.parametrize("version", ["1.2.3", "1.2.4"], ids=["same-version", "other-version"])
+@pytest.mark.parametrize("fixture", [False, True])
+def test_a_harness_with_another_policy_is_not_started(attempt, monkeypatch, fixture, version):
+    attempt.change(fixture=fixture, policy_hash="a" * 64)
+    attempt.leave_files()
+    before = tree(attempt.task_dir)
+    monkeypatch.setattr(attempt.harness, "version", lambda: version)
+    finish = attempt.run()  # which checks that it's the only finish
+    assert attempt.harness.runs == []
+    assert tree(attempt.task_dir) == before
+    assert_failed(attempt, finish, "error", "SELFTEST_REQUIRED")
+    assert finish["usage"]["harness_version"] == version
+    assert listed(finish) == ["run.json", "scores.json", "trajectory.jsonl"]
+    # The policy that was asked for, not the one that the harness has.
+    assert read_json(attempt.evidence_dir / "run.json")["policy_hash"] == "a" * 64
+
+
+def test_a_cancelled_task_stays_cancelled_whatever_the_policy(attempt):
+    attempt.change(policy_hash="a" * 64)
+    attempt.client.replies["worker.heartbeat"] = [CANCELLED]
+    finish = attempt.run()
+    assert attempt.harness.runs == []
+    assert (finish["outcome"], finish["error_code"]) == ("cancelled", None)
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_the_policy_is_that_of_the_runs_tools_and_sandbox(attempt, sandbox):
+    if sandbox:
+        needs_sandbox(attempt, SANDBOX_IS_ON)
+    assert attempt.run()["outcome"] == "ok"
+    assert attempt.harness.hashed == [(("Read", "Write"), sandbox)]
+    assert attempt.harness.runs == [attempt.ctx.run_spec]
+    assert read_json(attempt.evidence_dir / "run.json")["policy_hash"] == "b" * 64
+
+
+def test_claude_code_with_another_flag_than_the_daemon_knows_is_not_started(attempt, monkeypatch):
+    harness = ClaudeCode(attempt.home, {"PATH": "/example/bin"}, attempt.clock)
+    monkeypatch.setattr(harness, "version", lambda: "1.2.3")
+    run = attempt.ctx.run_spec
+    attempt.change(policy_hash=harness.policy_hash(run.allowed_tools, run.sandbox))
+    attempt.harness = harness
+    started = []
+
+    def popen(argv, **kwargs):
+        started.append(argv)
+        raise OSError("no process in this test")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    flags = claude_code._flags
+    with monkeypatch.context() as patch:
+        patch.setattr(claude_code, "_flags", lambda *args: [*flags(*args), "--example"])
+        assert_failed(attempt, attempt.run(), "error", "SELFTEST_REQUIRED")
+    assert started == []
+
+    attempt.next()  # with the flags that the daemon knows, it would start one
+    with pytest.raises(OSError, match="no process in this test"):
+        attempt.run_only()
+    assert len(started) == 1
 
 
 def test_the_mcp_config_starts_the_bridge_and_is_there_before_the_harness(attempt):
@@ -995,6 +1066,10 @@ def in_version(attempt: Attempt, monkeypatch, error: BaseException) -> None:
     attempt.harness.version = raise_once(attempt.harness.version, error)
 
 
+def in_policy_hash(attempt: Attempt, monkeypatch, error: BaseException) -> None:
+    attempt.harness.policy_hash = raise_once(attempt.harness.policy_hash, error)
+
+
 def in_the_preparation(attempt: Attempt, monkeypatch, error: BaseException) -> None:
     prepare = raise_once(runner.prepare_harness_folders, error)
     monkeypatch.setattr(runner, "prepare_harness_folders", prepare)
@@ -1006,7 +1081,7 @@ def in_start(attempt: Attempt, monkeypatch, error: BaseException) -> None:
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit, ValueError])
 @pytest.mark.parametrize(
-    "where", [in_the_first_heartbeat, in_version, in_the_preparation, in_start]
+    "where", [in_the_first_heartbeat, in_version, in_policy_hash, in_the_preparation, in_start]
 )
 def test_an_error_before_the_harness_has_started_stops_nothing(attempt, monkeypatch, where, error):
     early = error()
