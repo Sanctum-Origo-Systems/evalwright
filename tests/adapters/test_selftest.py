@@ -23,7 +23,7 @@ from evalwright.adapters import claude_code, selftest
 from evalwright.adapters.base import SelfTestReport
 from evalwright.adapters.claude_code import ClaudeCode, Recording
 from evalwright.adapters.fake import FakeHarness, FakeScript
-from evalwright.adapters.selftest import Probe, SelfTestError, plan, run
+from evalwright.adapters.selftest import Probe, SelfTestError, harness_runs, plan, run
 from evalwright.cli import client
 from evalwright.cli.client import ClientError, DaemonNotRunningError
 from evalwright.config.schema import ConfigError
@@ -284,6 +284,20 @@ def test_every_run_gets_the_endpoints_variables_but_not_its_config_folder(self_t
     own = str(self_test.home / "selftest/config")
     expected = {"REGION": "region-1", "CLAUDE_CONFIG_DIR": own}
     assert [spec.endpoint_env for spec in self_test.harness.runs] == [expected] * 2
+
+
+def test_no_repr_of_the_runner_has_the_endpoints_variables(home):
+    env = {"PROVIDER_SWITCH": "fox"}
+    driver = selftest._Driver(None, home, FakeClock(1000), (), False, None, None, None, env)
+    assert driver.endpoint_env is env
+    assert "fox" not in repr(driver)
+
+
+@class_plans
+def test_the_number_of_runs_is_known_before_they_start(self_test, tools, sandbox):
+    probes = plan(tools, sandbox)
+    self_test(probes, tools, sandbox)
+    assert harness_runs(probes) == len(self_test.harness.runs) > 0
 
 
 def test_a_parsed_only_run_is_never_given_the_sandbox(self_test):

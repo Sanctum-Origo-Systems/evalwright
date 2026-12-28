@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -20,12 +21,24 @@ from typing import NoReturn
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.adapters.base import Harness, SelfTestReport
-from evalwright.adapters.claude_code import ClaudeCode
+from evalwright.adapters.claude_code import ClaudeCode, signed_in
 from evalwright.adapters.claude_settings import needs_sandbox
-from evalwright.adapters.selftest import EndedReport, SelfTestError
+from evalwright.adapters.selftest import (
+    EndedReport,
+    SelfTestError,
+    config_folder,
+    harness_runs,
+    plan,
+)
 from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import gates, tasks
-from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
+from evalwright.cli.client import (
+    DEFAULT_HOME,
+    ClientError,
+    DaemonNotRunningError,
+    call,
+    load_config,
+)
 from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
 from evalwright.cli.launch import launch
@@ -55,6 +68,12 @@ _WAKING_METHODS = frozenset({"task.add", "worker.finish"})
 # argparse puts around it. A quote with more behind it is still part of the URL.
 _AFTER_SCHEME = re.compile(r"://.*?(?=['\"]?(?: |$))")
 
+_PING_WAIT_S = 5  # for the daemon to answer doctor
+
+
+class _UsageError(Exception):
+    """The arguments don't fit the config. The message is one line."""
+
 
 def _versions() -> dict[str, object]:
     return {"version": __version__, "api": API_VERSION, "schema_version": SCHEMA_VERSION}
@@ -82,7 +101,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     """Serve the API and run the scheduler until SIGINT, SIGTERM or SIGHUP."""
     config = load_config(args.home)
     endpoint = _endpoint_for_tasks(config)
-    harness = args.harness or _harness(args.home, endpoint)
+    harness = args.harness or _harness(args.home, endpoint, "endpoints[0]")
     _check_command_on_path()
     with closing(_open_database(config.db_path())) as conn:
         clock = SystemClock()
@@ -135,11 +154,16 @@ def _endpoint_for_tasks(config: Config) -> Mapping[str, object]:
     if not endpoints:
         raise ConfigError("config: endpoints is empty: add the endpoint to run tasks on")
     endpoint = endpoints[0]
+    _check_env(endpoint, "endpoints[0]")
+    return endpoint
+
+
+def _check_env(endpoint: Mapping[str, object], path: str) -> None:
+    """Raise ``ConfigError`` if a run refuses the ``env`` of the endpoint at ``path``."""
     try:
         build_env({}, Path(), Path(), endpoint.get("env", {}))  # only to have the names checked
     except ValueError as error:
-        raise ConfigError(f"config: endpoints[0].env: {error}: remove it") from error
-    return endpoint
+        raise ConfigError(f"config: {path}.env: {error}: remove it") from error
 
 
 def _check_command_on_path() -> None:
@@ -168,30 +192,36 @@ def _check_command_on_path() -> None:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    """Self-test the first endpoint, once for each tool list that its classes have."""
+    """Self-test one endpoint, once for each tool list that its classes have."""
     config = load_config(args.home)
-    endpoints = config.data["endpoints"]
-    if not endpoints:
-        raise ConfigError("config: endpoints is empty: add the endpoint to test")
-    endpoint = endpoints[0]
+    endpoint, path = _endpoint_to_test(config, args.endpoint)
     # Classes with the same tools have the same policy, so one self-test counts for all of them.
     classes: dict[tuple[str, ...], list[str]] = {}
     for name in dict.fromkeys(endpoint.get("classes", class_names())):
         classes.setdefault(class_spec(name).allowed_tools, []).append(name)
     if not classes:
-        raise ConfigError("config: endpoints[0].classes is empty: name a class to test")
-    harness = args.harness or _harness(args.home, endpoint)
+        raise ConfigError(f"config: {path}.classes is empty: name a class to test")
+    harness = args.harness or _harness(args.home, endpoint, path)
+    _check_env(endpoint, path)
     settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
     _check_command_on_path()
+    _check_daemon(config)
+    if endpoint["auth"] == "subscription_login":  # else the provider's own credentials decide
+        _check_login(args.home, endpoint)
+    runs = sum(harness_runs(plan(tools, needs_sandbox(tools))) for tools in classes)
 
     all_passed = True
     # Opened first: a self-test costs money, so there must be a place for its result.
     with closing(_open_database(config.db_path())) as conn:
         store = SqliteStore(conn, args.clock)
-        for tools, names in classes.items():
+        for number, (tools, names) in enumerate(classes.items()):
             sandbox = needs_sandbox(tools)
             version = _version(harness)  # before: the harness may update itself during the test
             policy_hash = harness.policy_hash(tools, sandbox)
+            if number == 0:
+                # A stdout that is broken doesn't stop the results from being stored.
+                with suppress(Exception):
+                    _print_cost(endpoint["id"], runs)
             report = harness.self_test(args.home, tools, sandbox)
             # Before anything is printed: that may block, and a failure may be stored meanwhile.
             after = _newest_id(store) if report.passed else None  # a failure is always stored
@@ -210,6 +240,47 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 _store_result(store, key, report, after=after, home=args.home, wait=args.wait)
             all_passed = all_passed and report.passed
     return 0 if all_passed else 1
+
+
+def _endpoint_to_test(config: Config, endpoint_id: str | None) -> tuple[Mapping[str, object], str]:
+    """The config's entry of the endpoint, by default the first, and its path in the config."""
+    endpoints = config.data["endpoints"]
+    if endpoint_id is None and not endpoints:
+        raise ConfigError("config: endpoints is empty: add the endpoint to test")
+    for index, endpoint in enumerate(endpoints):
+        if endpoint_id in (None, endpoint["id"]):
+            return endpoint, f"endpoints[{index}]"
+    raise _UsageError(f"the config has no endpoint {endpoint_id}: use an id from its endpoints")
+
+
+def _check_daemon(config: Config) -> None:
+    """Raise ``DaemonNotRunningError`` if no daemon answers: some probes need it."""
+    try:
+        call("daemon.ping", {}, config=config, timeout=_PING_WAIT_S)
+    except ClientError as error:
+        if error.code is not None:  # it did answer, with an error
+            raise
+        raise DaemonNotRunningError(str(error)) from error
+
+
+def _check_login(home: Path, endpoint: Mapping[str, object]) -> None:
+    """Raise ``SelfTestError`` unless there is a login in the self-test's own config folder."""
+    folder = config_folder(home)
+    try:
+        found = signed_in(folder, home, os.environ, endpoint.get("env", {}))
+    except RuntimeError as error:
+        raise SelfTestError(f"{error}: check the claude on PATH, then try again") from error
+    if not found:
+        raise SelfTestError(
+            "the self-test has no login: sign in with "
+            f"CLAUDE_CONFIG_DIR={shlex.quote(str(folder))} claude auth login"
+        )
+
+
+def _print_cost(endpoint_id: str, runs: int) -> None:
+    """Say what is about to be paid for. It's fewer runs if the self-test ends early."""
+    line = f"endpoint {endpoint_id}: up to {runs} harness runs, which use quota or cost money"
+    print(_one_line(line), flush=True)
 
 
 def _newest_id(store: SqliteStore) -> int | Exception:
@@ -260,9 +331,10 @@ def _store_result(
         raise SelfTestError(f"{problem}: {hint}") from error
 
 
-def _harness(home: Path, endpoint: Mapping[str, object]) -> Harness:
+def _harness(home: Path, endpoint: Mapping[str, object], path: str) -> Harness:
+    """The adapter for the endpoint at ``path`` in the config."""
     if endpoint["harness"] != ClaudeCode.name:
-        raise ConfigError(f"config: endpoints[0].harness must be {ClaudeCode.name}")
+        raise ConfigError(f"config: {path}.harness must be {ClaudeCode.name}")
     return ClaudeCode(home, os.environ, SystemClock(), endpoint_env=endpoint.get("env"))
 
 
@@ -354,6 +426,8 @@ def _failure(error: Exception | KeyboardInterrupt) -> tuple[int, str]:
         return exit_code(error.code), f"{message}: {hint}" if hint else message
     if isinstance(error, ClientError):
         return error.exit_code, str(error)
+    if isinstance(error, _UsageError):
+        return 2, str(error)
     if isinstance(error, NoTerminalError):
         return 5, str(error)
     if isinstance(
@@ -470,7 +544,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--live",
         action="store_true",
         required=True,
-        help="self-test the first endpoint with real harness runs, which cost money",
+        help="self-test one endpoint with real harness runs, which use quota or cost money",
+    )
+    doctor.add_argument(
+        "--endpoint",
+        metavar="<id>",
+        help="the endpoint to test (default: the first one in the config)",
     )
     doctor.set_defaults(func=_cmd_doctor)
     launch_command = commands.add_parser(
