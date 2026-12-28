@@ -1,7 +1,9 @@
 """Shared test setup. Every test runs behind the live-call guard (``guard.py``, BT-18)."""
 
+import os
 import shutil
 import signal
+import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -15,6 +17,17 @@ from evalwright.adapters.base import RunSpec
 @pytest.fixture(autouse=True)
 def _no_live_calls(request: pytest.FixtureRequest) -> Iterator[None]:
     yield from no_live_calls(request)
+
+
+@pytest.fixture(autouse=True)
+def _own_command_on_path() -> Iterator[None]:
+    """``evalwright`` on PATH is the one under test, even if its environment isn't activated."""
+    folder = os.path.dirname(sys.executable)
+    # Not the ``monkeypatch`` fixture: asked for here, it would be undone after ``tmp_path`` is
+    # removed, and what a test has patched in ``os`` would break that.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", f"{folder}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
+        yield
 
 
 @pytest.fixture
