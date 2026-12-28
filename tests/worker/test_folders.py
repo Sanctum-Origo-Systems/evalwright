@@ -1,5 +1,6 @@
 """An attempt's folders: nothing a harness plants in the task folder redirects a read or a write."""
 
+import errno
 import hashlib
 import os
 import socket
@@ -19,6 +20,7 @@ from evalwright.worker.folders import (
     read_class_output,
     read_work_file,
     remove_run_files,
+    remove_source_folders,
     seal_evidence,
     snapshot_scope,
     stage_evidence,
@@ -425,6 +427,96 @@ def test_a_work_that_is_no_real_folder_is_not_emptied(used_task, outside, leave)
     assert os.path.samestat((used_task / "work").lstat(), left)
     assert snapshot(outside) == before
     assert outside.stat().st_mode == mode
+
+
+def make_source_folder(path: Path) -> None:
+    """A repository as git leaves it, with a read-only file, and a read-only folder too."""
+    objects = path / "commits/objects/ab"
+    objects.mkdir(parents=True)
+    (objects / "cd").write_bytes(b"object")
+    (objects / "cd").chmod(0o400)
+    objects.chmod(0o500)
+
+
+def test_only_source_folders_are_removed(used_task, outside):
+    make_source_folder(used_task / "source.git")
+    make_source_folder(used_task / "source-1.git")
+    (used_task / "source-link.git").symlink_to(outside)
+    (used_task / "source-file.git").write_bytes(b"")
+    for name in ["spec.md", "source.txt", "resource.git", "source.git.txt"]:
+        (used_task / name).write_bytes(b"kept")
+    before, mode = snapshot(outside), outside.stat().st_mode
+    remove_source_folders(used_task)
+    assert sorted(path.name for path in used_task.iterdir()) == [
+        *("artifacts", "resource.git", "run", "source.git.txt", "source.txt", "spec.md", "work")
+    ]
+    assert (used_task / "work/files/app.py").read_bytes() == b"x = 1\n"
+    assert len(contents(used_task / "run")) == 3
+    assert snapshot(outside) == before
+    assert outside.stat().st_mode == mode
+    remove_source_folders(used_task)  # there is nothing left to remove
+
+
+def test_a_link_called_source_git_is_removed_as_itself(used_task, outside):
+    (used_task / "source.git").symlink_to(outside)
+    before = snapshot(outside)
+    remove_source_folders(used_task)
+    assert not (used_task / "source.git").is_symlink()
+    assert snapshot(outside) == before
+
+
+@pytest.fixture
+def removals(monkeypatch):
+    """Lets the first few removals of a folder fail, and notes the names at each."""
+
+    def fail_first(count: int, task_dir: Path) -> list[list[str]]:
+        tries: list[list[str]] = []
+        real = os.rmdir
+
+        def rmdir(path, *, dir_fd=None):
+            tries.append(sorted(entry.name for entry in task_dir.glob("source*")))
+            if len(tries) <= count:
+                raise OSError(errno.ENOTEMPTY, "a writer was faster")
+            real(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "rmdir", rmdir)
+        return tries
+
+    return fail_first
+
+
+def test_a_source_folder_gets_the_first_free_name_before_it_is_removed(used_task, removals):
+    for name in ["source.git", "source-1.git", "source-3.git"]:
+        (used_task / name).mkdir()
+    tries = removals(0, used_task)
+    remove_source_folders(used_task)
+    assert tries[0] == ["source-1.git", "source-2.git", "source-3.git"]
+    assert list(used_task.glob("source*")) == []
+
+
+def test_a_failed_removal_is_tried_once_more(used_task, removals):
+    (used_task / "source.git").mkdir()
+    tries = removals(1, used_task)
+    remove_source_folders(used_task)
+    assert tries == [["source-1.git"]] * 2
+    assert list(used_task.glob("source*")) == []
+
+
+def test_a_removal_that_fails_twice_raises(used_task, removals):
+    (used_task / "source.git").mkdir()
+    tries = removals(2, used_task)
+    with pytest.raises(OSError, match="a writer was faster"):
+        remove_source_folders(used_task)
+    assert len(tries) == 2
+
+
+def test_source_folders_of_a_linked_task_folder_are_not_removed(used_task):
+    real = used_task.rename(used_task.with_name("moved"))
+    used_task.symlink_to(real)
+    (real / "source.git").mkdir()
+    with pytest.raises(OSError):
+        remove_source_folders(used_task)
+    assert (real / "source.git").is_dir()
 
 
 def test_a_real_tmp_folder_keeps_what_it_holds(used_task):
