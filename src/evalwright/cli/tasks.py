@@ -7,17 +7,56 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable, Iterable
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 
 from evalwright.cli.client import ClientError, NoUsableAnswerError, call
 from evalwright.cli.text import one_line
 from evalwright.core.clock import Clock
+from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.daemon.rpc import INVALID_PARAMS
 
 CALL_SECONDS = 30.0
 """How long a call may take. The daemon itself waits up to 5 s for a locked database."""
 
+MAX_COLUMNS = 100
+"""The width that output fits in (SPEC.md#versions-and-the-cli)."""
+
 _MAYBE_ADDED = "the task may have been added: look with evalwright status before adding it again"
+
+# What ``show`` prints of a task and of each attempt: in this order, under the daemon's names.
+_TASK_FIELDS = (
+    "class",
+    "template",
+    "source",
+    "label",
+    "state",
+    "pinned",
+    "created_at",
+    "finished_at",
+    "purged_at",
+    "gate_status",
+    "fail_code",
+    "fail_reason",
+    "status_line",
+)
+_ATTEMPT_FIELDS = (
+    "state",
+    "error_code",
+    "terminal_reason",
+    "endpoint",
+    "harness",
+    "harness_version",
+    "model",
+    "started_at",
+    "ended_at",
+    "duration_ms",
+    "num_turns",
+    "input_tokens",
+    "output_tokens",
+    "cost_usd",
+)
 
 
 class SourceRefusedError(ClientError):
@@ -43,22 +82,26 @@ def add_commands(
     status = commands.add_parser("status", help="list the tasks, the newest first")
     add_flags(status)
     status.set_defaults(func=_cmd_status)
+    show = commands.add_parser("show", help="show a task, its attempts and the sizes of its files")
+    show.set_defaults(func=_cmd_show)
+    cancel = commands.add_parser("cancel", help="cancel a task that has not ended")
+    cancel.set_defaults(func=_cmd_cancel)
+    for command in (show, cancel):
+        add_flags(command)
+        command.add_argument("task_id", metavar="<id>", type=int, help="the ID of the task")
 
 
 def _cmd_add_mr(args: argparse.Namespace) -> int:
     params = {"class": "mr_review", "template": "mr", "source": args.url}
     try:
-        result = call("task.add", params, home=args.home, timeout=CALL_SECONDS)
-        _report(
-            args,
-            result,
-            lambda: [f"task {result['task_id']} added, label {result['label']}"],
-            done=f"task {result.get('task_id')} was added, but ",
-        )
-    except KeyboardInterrupt as error:
-        raise ClientError(f"interrupted: {_MAYBE_ADDED}") from error
-    except NoUsableAnswerError as error:
-        raise ClientError(f"{error.what}: {_MAYBE_ADDED}") from error
+        with _without_an_answer(_MAYBE_ADDED):
+            result = call("task.add", params, home=args.home, timeout=CALL_SECONDS)
+            _report(
+                args,
+                result,
+                lambda: [f"task {result['task_id']} added, label {result['label']}"],
+                done=f"task {result.get('task_id')} was added, but ",
+            )
     except ClientError as error:
         if error.code != INVALID_PARAMS:
             raise
@@ -74,6 +117,53 @@ def _cmd_status(args: argparse.Namespace) -> int:
     result = call("task.list", {}, home=args.home, timeout=CALL_SECONDS)
     _report(args, result, lambda: _status_lines(result["tasks"], args.clock))
     return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    result = _call_for_task("task.show", args)
+    _report(args, result, lambda: _show_lines(result, args.clock))
+    return 0
+
+
+def _cmd_cancel(args: argparse.Namespace) -> int:
+    maybe = f"the task may have been cancelled: look with evalwright show {args.task_id}"
+    with _without_an_answer(maybe):
+        result = _call_for_task("task.cancel", args)
+        _report(
+            args,
+            result,
+            lambda: [f"task {result['task_id']} {result['state']}"],
+            done=f"task {args.task_id} was cancelled, but ",
+        )
+    return 0
+
+
+def _call_for_task(method: str, args: argparse.Namespace) -> dict[str, object]:
+    """Call a method on the task the user named. A refusal names that task and gets a hint."""
+    task_id = args.task_id
+    hints = {
+        ErrorCode.NOT_FOUND: "list the tasks with evalwright status",
+        ErrorCode.INVALID_STATE: f"look at the task with evalwright show {task_id}",
+    }
+    try:
+        return call(method, {"task_id": task_id}, home=args.home, timeout=CALL_SECONDS)
+    except EvalwrightError as error:
+        if error.code not in hints:
+            raise
+        message = f"task {task_id}: {error.message or error.code.name}"
+        data = {"hint": hints[error.code]} | (error.data or {})
+        raise EvalwrightError(error.code, message, data) from error
+
+
+@contextmanager
+def _without_an_answer(maybe: str) -> Iterator[None]:
+    """Around a call that changes something: if no usable answer comes, the error says ``maybe``."""
+    try:
+        yield
+    except KeyboardInterrupt as error:
+        raise ClientError(f"interrupted: {maybe}") from error
+    except NoUsableAnswerError as error:
+        raise ClientError(f"{error.what}: {maybe}") from error
 
 
 def _report(
@@ -138,6 +228,62 @@ def _status_lines(tasks: list[dict[str, object]], clock: Clock) -> list[str]:
         "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
         for row in rows
     ]
+
+
+def _show_lines(task: dict[str, object], clock: Clock) -> list[str]:
+    """The task, then each attempt: a line for each value it has and for each of its files."""
+    now = clock.now()
+    attempts = task["attempts"]
+    lines = [f"task {task['task_id']}", *_value_lines(task, _TASK_FIELDS, now)]
+    if task["state"] == "queued" and task["not_before"] > now:
+        lines.append(f"  not_before: in {_age(task['not_before'] - now)}")
+    lines.append(f"  attempts: {len(attempts)}")
+    for attempt in attempts:
+        lines += [f"attempt {attempt['n']}", *_value_lines(attempt, _ATTEMPT_FIELDS, now)]
+    # Escaped before it is wrapped: an escape is longer than its character.
+    return [piece for line in lines for piece in _wrap(one_line(line))]
+
+
+def _value_lines(item: dict[str, object], names: Iterable[str], now: int) -> Iterator[str]:
+    for name in names:
+        value = item[name]
+        if value is None:
+            continue
+        if name.endswith("_at"):
+            value = f"{_age(now - value)} ago"
+        elif isinstance(value, bool):
+            value = "yes" if value else "no"
+        yield f"  {name}: {value}"
+    for file in item["files"]:
+        # The path comes last, because it may hold any text, also what looks like a size.
+        yield f"  file ({file['bytes']} bytes): {file['path']}"
+
+
+def _wrap(line: str) -> Iterator[str]:
+    """``line`` in pieces that fit in ``MAX_COLUMNS``, all but the first one indented.
+
+    It breaks at a space, which it drops, or else inside a word.
+    """
+    indent = " " * 6
+    while (end := _fitting(line)) < len(line):
+        space = line.rfind(" ", len(indent) + 1, end + 1)
+        if space == -1:
+            yield line[:end]
+            line = indent + line[end:]
+        else:
+            yield line[:space]
+            line = indent + line[space + 1 :]
+    yield line
+
+
+def _fitting(line: str) -> int:
+    """How many characters of ``line`` fit in ``MAX_COLUMNS``. A wide one takes two columns."""
+    columns = 0
+    for index, char in enumerate(line):
+        columns += 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        if columns > MAX_COLUMNS:
+            return index
+    return len(line)
 
 
 def _age(seconds: int) -> str:
