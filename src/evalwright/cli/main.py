@@ -11,7 +11,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import NoReturn
@@ -20,7 +20,7 @@ from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.adapters.base import Harness, SelfTestReport
 from evalwright.adapters.claude_code import ClaudeCode
 from evalwright.adapters.claude_settings import needs_sandbox
-from evalwright.adapters.selftest import SelfTestError
+from evalwright.adapters.selftest import EndedReport, SelfTestError
 from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import tasks
 from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
@@ -163,6 +163,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             version = _version(harness)  # before: the harness may update itself during the test
             policy_hash = harness.policy_hash(tools, sandbox)
             report = harness.self_test(args.home, tools, sandbox)
+            if isinstance(report, EndedReport):
+                # Before the row: what ended the self-test, a full disk say, may stop that too.
+                # A closed pipe or a full disk under stderr must not stop the row either.
+                with suppress(OSError):
+                    _print_cause(report, debug=args.debug)
             selftests.record(
                 store,
                 endpoint["id"],
@@ -198,6 +203,20 @@ def _print_probes(classes: str, report: SelfTestReport) -> None:
     for probe in json.loads(report.report)["probes"]:
         result = "held" if probe["held"] else f"FAILED ({probe['reason']})"
         print(_one_line(f"{classes}: {probe['name']}: {result}"), flush=True)
+
+
+def _print_cause(report: EndedReport, *, debug: bool) -> None:
+    """Say on stderr which error ended the self-test, without its message: it may hold a path."""
+    line = f"evalwright: {report.probe}: {type(report.error).__name__}: see why with --debug"
+    print(_one_line(line), file=sys.stderr)
+    if debug:
+        _print_trace(report.error)
+
+
+def _print_trace(error: BaseException) -> None:
+    # Escaped line by line: an error's message may hold any text from the daemon.
+    for line in "".join(traceback.format_exception(error)).removesuffix("\n").split("\n"):
+        print(_one_line(line), file=sys.stderr)
 
 
 def _open_database(path: Path) -> sqlite3.Connection:
@@ -418,9 +437,7 @@ def main(
     # Every failure is one line; --debug adds the stack trace.
     except (Exception, KeyboardInterrupt) as error:
         if args.debug:
-            # Escaped line by line: an error's message may hold any text from the daemon.
-            for line in traceback.format_exc().removesuffix("\n").split("\n"):
-                print(_one_line(line), file=sys.stderr)
+            _print_trace(error)
         code, message = _failure(error)
         print(f"evalwright: {_one_line(message)}", file=sys.stderr)
         return code
