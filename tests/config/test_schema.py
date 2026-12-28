@@ -195,11 +195,90 @@ def test_optional_keys_are_accepted(doc):
     )
     doc["labels"]["rules"] += [
         {"id": "host", "match": {"host": "git.example.com"}, "label": "work_confidential"},
-        {"id": "both", "match": {"host": "*.example.com", "path": "team/**"}, "label": "private"},
+        {"id": "path", "match": {"path": "~/team/**"}, "label": "private"},
     ]
     before = copy.deepcopy(doc)
     assert validate(doc) is None
     assert doc == before
+
+
+BARE = "write a bare host such as code.example.test"
+NOT_A_HOST = [
+    ("code.example.test:8443", "must have no colon, so no port and no IPv6 address"),
+    ("[2001:db8::1]", "must have no colon, so no port and no IPv6 address"),
+    ("https://code.example.test", "must have no scheme"),
+    ("git@code.example.test", "must have no user part"),
+    ("code.example.test/", "must have no slash"),
+    ("code.example.test.", "must not end with a dot"),
+    (" code.example.test", "must have no white space"),
+    ("code.example.test ", "must have no white space"),
+    ("code.example.test\n", "must have no white space"),
+    ("code.example.test\u00a0", "must have no white space"),
+    ("", "must not be empty"),
+    (8443, "must be a string"),
+    (None, "must be a string"),
+    (["code.example.test"], "must be a string"),
+    ("cödé.example.test", "must be ASCII, so use the xn-- form of the name"),
+    ("\u212aode.example.test", "must be ASCII, so use the xn-- form of the name"),  # Kelvin sign
+]
+
+
+@pytest.mark.parametrize(("host", "problem"), NOT_A_HOST, ids=ascii)
+def test_a_value_that_is_not_a_bare_host_is_refused_in_a_rule(doc, host, problem):
+    doc["labels"]["rules"].append({"id": "code", "match": {"host": host}, "label": "private"})
+    assert _error(doc) == (
+        f"config: labels.rules[2].match.host (id 'code') {problem}: {BARE} or *.example.test"
+    )
+
+
+@pytest.mark.parametrize(("host", "problem"), NOT_A_HOST, ids=ascii)
+def test_a_value_that_is_not_a_bare_host_is_refused_in_the_gitlab_hosts(doc, host, problem):
+    doc["drivers"]["gitlab"]["hosts"] = ["git.example.test", host]
+    assert _error(doc) == f"config: drivers.gitlab.hosts[1] {problem}: {BARE}"
+
+
+@pytest.mark.parametrize("character", ["\0", "\\", "%", "^", ",", "{", "#"], ids=ascii)
+def test_a_host_with_any_other_character_is_refused(doc, character):
+    host = f"code{character}.example.test"
+    only = "must have only letters, digits, '.', '-', '_'"
+    doc["drivers"]["gitlab"]["hosts"] = [host]
+    assert _error(doc) == f"config: drivers.gitlab.hosts[0] {only}: {BARE}"
+    doc["labels"]["rules"][0]["match"] = {"host": host}  # checked before the drivers
+    assert _error(doc) == (
+        f"config: labels.rules[0].match.host (id 'downloads') {only} "
+        f"and the glob characters * ? [ ] !: {BARE} or *.example.test"
+    )
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["*", "*.example.test", "code-?.example.test", "code[0-9].example.test", "[!a]_b.example.test"],
+)
+def test_a_glob_is_accepted_in_a_rule_and_refused_in_the_gitlab_hosts(doc, host):
+    doc["labels"]["rules"][0]["match"] = {"host": host}
+    assert validate(doc) is None
+    doc["drivers"]["gitlab"]["hosts"] = [host]
+    assert _error(doc) == f"config: drivers.gitlab.hosts[0] must have no glob character: {BARE}"
+
+
+@pytest.mark.parametrize("host", ["Code.Example.Test", "code_1.example.test", "xn--cd-fka", "a"])
+def test_a_bare_host_is_accepted_in_both_settings(doc, host):
+    doc["labels"]["rules"][0]["match"] = {"host": host}
+    doc["drivers"]["gitlab"]["hosts"] = [host]
+    assert validate(doc) is None
+
+
+def test_a_rule_with_a_host_and_a_path_is_refused(doc):
+    doc["labels"]["rules"][1]["match"]["host"] = "*.example.test"
+    assert _error(doc) == (
+        "config: labels.rules[1].match (id 'documents') "
+        "must have a path or a host, not both: write two rules"
+    )
+
+
+def test_a_rule_id_that_is_not_plain_text_still_gives_one_line(doc):
+    doc["labels"]["rules"][0] = {"id": "a\nb", "match": {"host": "a:1"}, "label": "private"}
+    assert r"(id 'a\nb')" in _error(doc)
 
 
 def test_any_positive_bounds_are_accepted(doc):
