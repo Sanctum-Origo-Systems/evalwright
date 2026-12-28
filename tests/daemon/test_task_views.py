@@ -2,13 +2,15 @@
 
 import hashlib
 import json
+from contextlib import closing
 
 import pytest
 from task_daemon import FIXTURE_URL, NOW, serve
 
 from evalwright.core.types import TaskState
 from evalwright.daemon.identities import issue_tokens
-from evalwright.daemon.task_views import clean_status
+from evalwright.daemon.task_views import clean_status, show_task
+from evalwright.store import db
 from evalwright.store.repo import transaction
 
 FORBIDDEN_SCOPE = 1001
@@ -39,13 +41,13 @@ def _set_state(daemon, task_id, state):
 
 
 def _add_attempt(daemon, task_id, n=1, state="running", terminal_reason=None):
-    """Its ID differs from the task's, so that a mix-up shows."""
+    """Its ID differs from the task's and falls as ``n`` grows, so that a mix-up shows."""
     return _write(
         daemon,
         "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
         "started_at, terminal_reason, evidence_dir) "
         "VALUES (?, ?, ?, ?, 'fake', 'fake', '1.0.0', ?, 7, ?, 'evidence-dir')",
-        task_id * 10 + n,
+        task_id * 10 + 9 - n,
         f"uid-{task_id}-{n}",
         task_id,
         n,
@@ -107,11 +109,32 @@ def test_the_list_has_every_task_newest_first(daemon):
         "created_at": NOW,
         "finished_at": None,
         "purged_at": None,
+        "attempts": 0,
     }
     assert _list(daemon) == [
         {"task_id": second, "label": "private", "pinned": True, **common},
         {"task_id": first, "label": "public", "pinned": False, **common},
     ]
+
+
+def test_the_list_counts_each_tasks_own_attempts(daemon):
+    none, two, one = _add(daemon), _add(daemon), _add(daemon)
+    _add_attempt(daemon, two, n=1, state="worker_lost", terminal_reason="worker_lost")
+    _add_attempt(daemon, two, n=2)
+    _add_attempt(daemon, one)
+    counts = [(task["task_id"], task["attempts"]) for task in _list(daemon)]
+    assert counts == [(one, 1), (two, 2), (none, 0)]
+
+
+def test_pinned_is_a_boolean(daemon):
+    pinned, unpinned = _add(daemon), _add(daemon)
+    _write(daemon, "UPDATE tasks SET pinned = 1 WHERE id = ?", pinned)
+    listed = {task["task_id"]: task["pinned"] for task in _list(daemon)}
+    # Not with ==, for which 1 is True and 0 is False.
+    assert listed[pinned] is True
+    assert listed[unpinned] is False
+    assert _show(daemon, pinned)["pinned"] is True
+    assert _show(daemon, unpinned)["pinned"] is False
 
 
 def test_an_empty_store_lists_no_tasks(daemon):
@@ -197,6 +220,68 @@ def test_it_shows_the_tasks_own_attempts_in_order(daemon):
         (first, 1, "worker_lost", "worker_lost", 7),
         (second, 2, "running", None, 7),
     ]
+
+
+def test_it_shows_an_attempts_metadata_without_its_uid_and_evidence_folder(daemon):
+    task_id = _add(daemon)
+    shown = {
+        "n": 3,
+        "state": "killed",
+        "error_code": "error-code",
+        "terminal_reason": "timeout",
+        "endpoint": "endpoint-name",
+        "harness": "harness-name",
+        "harness_version": "1.2.3",
+        "model": "model-name",
+        "started_at": 101,
+        "ended_at": 102,
+        "duration_ms": 103,
+        "num_turns": 104,
+        "input_tokens": 105,
+        "output_tokens": 106,
+        "cost_usd": 0.25,
+    }
+    hidden = {
+        "uid": "attempt-uid",
+        "task_id": task_id,
+        "evidence_dir": str(daemon.config.home / "evidence" / "attempt-uid"),
+        "worker_kind": "local_cli",
+        "credential_mode": "none",
+        "quota_pool": "pool-name",
+        "quota_used": 0.5,
+    }
+    row = {"id": 42} | shown | hidden
+    columns = daemon.conn.execute("SELECT name FROM pragma_table_info('attempts')")
+    assert set(row) == {name for (name,) in columns}  # a new column belongs in one of the two
+    _write(
+        daemon,
+        f"INSERT INTO attempts ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+        *row.values(),
+    )
+
+    response = _show(daemon, task_id)
+
+    assert response["attempts"] == [{"attempt_id": 42, **shown, "files": []}]
+    assert str(daemon.config.home) not in json.dumps(response)
+
+
+def test_every_part_of_the_answer_is_from_the_same_moment(daemon):
+    task_id = _add(daemon)
+    seen = []
+
+    def write_before_the_attempts_are_read(statement):
+        if "FROM attempts" in statement and not seen:
+            seen.append(statement)
+            _add_attempt(daemon, task_id)
+            _set_state(daemon, task_id, "running")
+
+    with closing(db.connect(daemon.config.db_path())) as reader:
+        reader.set_trace_callback(write_before_the_attempts_are_read)
+        before = show_task(reader, {"task_id": task_id}, {})
+        after = show_task(reader, {"task_id": task_id}, {})
+
+    assert (before["state"], before["attempts"]) == ("queued", [])
+    assert (after["state"], len(after["attempts"])) == ("running", 1)
 
 
 def test_it_shows_the_status_of_the_newest_gate(daemon):
@@ -367,6 +452,13 @@ def test_no_token_and_no_hash_is_returned_even_from_a_status(daemon):
         assert shown["status_line"] == "it is x[REDACTED]y"
         returned = json.dumps([_list(daemon), shown])
         assert [value for value in secrets if value in returned] == []
+
+
+@pytest.mark.parametrize("before", ["it is ", ""], ids=["at the end", "alone"])
+def test_a_token_that_ends_the_status_is_redacted(daemon, before):
+    task_id, attempt_id, (_, bridge) = _live(daemon)
+    _report(daemon, attempt_id, bridge, before + bridge)
+    assert _show(daemon, task_id)["status_line"] == before + "[REDACTED]"
 
 
 @pytest.mark.parametrize("which", [0, 1], ids=["runner", "bridge"])

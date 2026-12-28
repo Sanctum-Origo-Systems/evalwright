@@ -65,6 +65,8 @@ _BREAK_OR_TAB = re.compile(r"\r\n|[\t\n\v\f\r\x85\u2028\u2029]")
 def list_tasks(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[str, object]:
     """``{"tasks": [...]}``, the newest first, of one ``state`` and at most ``limit`` if given.
 
+    ``attempts`` is the number of the task's attempts here, not the list that ``task.show`` has.
+
     Raises ``InvalidParamsError`` for params it can't use.
     """
     if params.keys() - _LIST_PARAMS:
@@ -77,12 +79,14 @@ def list_tasks(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[s
         limit = _MAX_INTEGER
     elif type(limit) is not int or not 0 <= limit <= _MAX_INTEGER:  # True is an int too
         raise InvalidParamsError("limit is not a whole number from 0")
+    # The rows are counted because nothing writes the column tasks.attempts.
     rows = conn.execute(
-        f"SELECT {', '.join(_LIST_COLUMNS)} FROM tasks WHERE ? IS NULL OR state = ? "
-        "ORDER BY id DESC LIMIT ?",
+        f"SELECT {', '.join(_LIST_COLUMNS)}, "
+        "(SELECT count(*) FROM attempts WHERE attempts.task_id = tasks.id) "
+        "FROM tasks WHERE ? IS NULL OR state = ? ORDER BY id DESC LIMIT ?",
         (state, state, limit),
     )
-    return {"tasks": [_task(_LIST_COLUMNS, row) for row in rows]}
+    return {"tasks": [_task((*_LIST_COLUMNS, "attempts"), row) for row in rows]}
 
 
 def show_task(
