@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +20,7 @@ from evalwright.core.clock import Clock
 
 @dataclass(frozen=True)
 class FakeScript:
-    """What every run of a ``FakeHarness`` does."""
+    """What a run of a ``FakeHarness`` does."""
 
     clock: Clock
     duration_s: int  # how long the run stays in progress; 0 means it exits at once
@@ -35,24 +35,36 @@ class FakeScript:
 class FakeHarness:
     """Plays a ``FakeScript``. Only the script's clock moves a run forward.
 
-    ``cancels`` holds the handle and ``grace_s`` of each ``cancel`` call, in order.
+    Every run plays ``script``, unless there is a ``per_run``: ``start`` calls that with the
+    ``RunSpec`` and plays what it returns. ``script`` still answers what isn't about one run.
+
+    ``runs`` holds the ``RunSpec`` of each ``start`` call, in order, and ``cancels`` the handle
+    and ``grace_s`` of each ``cancel`` call.
     """
 
     name = "fake"
 
-    def __init__(self, script: FakeScript) -> None:
+    def __init__(
+        self, script: FakeScript, per_run: Callable[[RunSpec], FakeScript] | None = None
+    ) -> None:
+        self.runs: list[RunSpec] = []
         self.cancels: list[tuple[RunHandle, int]] = []
         self._script = script
+        self._per_run = per_run
+        self._scripts: dict[RunHandle, FakeScript] = {}
         self._started_ms: dict[RunHandle, int] = {}
         self._killed: set[RunHandle] = set()
 
     def start(self, run: RunSpec) -> RunHandle:
         """Write the transcript and the artifacts, all of them at once."""
-        _write(_transcript(run.task_dir), "".join(f"{line}\n" for line in self._script.lines))
-        for path, content in self._script.artifacts.items():
+        self.runs.append(run)
+        script = self._script if self._per_run is None else self._per_run(run)
+        _write(_transcript(run.task_dir), "".join(f"{line}\n" for line in script.lines))
+        for path, content in script.artifacts.items():
             _write(run.evidence_dir / path, content)
-        handle = RunHandle(task_dir=run.task_dir, started_at=self._script.clock.now())
-        self._started_ms[handle] = self._script.clock.monotonic_ms()
+        handle = RunHandle(task_dir=run.task_dir, started_at=script.clock.now())
+        self._scripts[handle] = script
+        self._started_ms[handle] = script.clock.monotonic_ms()
         # A run restarted within the same second has an equal handle.
         self._killed.discard(handle)
         return handle
@@ -60,20 +72,21 @@ class FakeHarness:
     def status(self, h: RunHandle) -> RunStatus:
         if h in self._killed:
             return RunStatus("killed")
-        elapsed_ms = self._script.clock.monotonic_ms() - self._started_ms[h]
-        if elapsed_ms < self._script.duration_s * 1000:
+        script = self._scripts[h]
+        elapsed_ms = script.clock.monotonic_ms() - self._started_ms[h]
+        if elapsed_ms < script.duration_s * 1000:
             return RunStatus("running")
-        return RunStatus("exited", self._script.exit_code)
+        return RunStatus("exited", script.exit_code)
 
     def collect(self, h: RunHandle) -> RunResult:
         return RunResult(
             exit_code=self.status(h).exit_code,
-            usage=self._script.usage,
+            usage=self._scripts[h].usage,
             transcript=_transcript(h.task_dir),
         )
 
     def trajectory(self, h: RunHandle) -> Trajectory:
-        return self._script.trajectory
+        return self._scripts[h].trajectory
 
     def cancel(self, h: RunHandle, grace_s: int = 10) -> None:
         """Record the call, and kill the run if it's still in progress."""

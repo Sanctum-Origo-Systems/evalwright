@@ -1,4 +1,4 @@
-"""Evidence staging: nothing the harness plants in the task folder redirects a read or a write."""
+"""An attempt's folders: nothing a harness plants in the task folder redirects a read or a write."""
 
 import hashlib
 import os
@@ -12,8 +12,13 @@ from evalwright.worker.folders import (
     EvidenceEntry,
     StagedEvidence,
     add_runner_file,
+    empty_work_folder,
+    prepare_harness_folders,
+    remove_run_files,
     seal_evidence,
+    snapshot_scope,
     stage_evidence,
+    write_run_file,
 )
 
 RUNNER_FILES = {
@@ -311,3 +316,238 @@ def test_sealing_syncs_every_file_and_then_the_folders(task_dir, evidence_dir, m
 def test_sealing_a_missing_folder_is_an_error(evidence_dir):
     with pytest.raises(FileNotFoundError):
         seal_evidence(evidence_dir)
+
+
+def test_without_a_task_folder_the_evidence_is_the_runners_files(evidence_dir):
+    staged = stage_evidence(None, evidence_dir, RUNNER_FILES, tuple(CLASS_OUTPUTS))
+    assert staged == StagedEvidence(unsafe=())
+    add_runner_file(None, evidence_dir, "grades.json", GRADES)
+    assert contents(evidence_dir) == RUNNER_FILES | {"grades.json": GRADES}
+
+
+@pytest.fixture
+def used_task(task_dir: Path, outside: Path) -> Path:
+    """A task folder after an attempt: files in ``run/`` and ``work/``, more in ``artifacts/``."""
+    artifacts = task_dir / "artifacts"
+    (artifacts / "drafts/old").mkdir(parents=True)
+    (artifacts / "drafts/old/review.md").write_bytes(b"old")
+    (artifacts / "drafts/linked.md").symlink_to(outside / "review.md")
+    (artifacts / "linked").symlink_to(outside)
+    (task_dir / "work/files").mkdir(parents=True)
+    (task_dir / "work/files/app.py").write_bytes(b"x = 1\n")
+    (task_dir / "work/meta.json").write_bytes(b"[]")
+    (task_dir / "run").mkdir()
+    for name in ["harness.pgid", "hooks.jsonl", "prompt.md"]:
+        (task_dir / "run" / name).write_bytes(b"old")
+    return task_dir
+
+
+def assert_ready(task_dir: Path) -> None:
+    """``artifacts/`` is empty and private, and only ``tmp`` was added to ``work/``."""
+    artifacts, work = task_dir / "artifacts", task_dir / "work"
+    assert artifacts.is_dir(follow_symlinks=False)
+    assert artifacts.stat().st_mode & 0o777 == 0o700
+    assert list(artifacts.iterdir()) == []
+    assert (work / "tmp").is_dir(follow_symlinks=False)
+    assert sorted(path.name for path in work.iterdir()) == ["files", "meta.json", "tmp"]
+    assert contents(work / "files") == {"app.py": b"x = 1\n"}
+    assert (work / "meta.json").read_bytes() == b"[]"
+
+
+def leave_as_is(artifacts: Path, outside: Path) -> None:
+    artifacts.chmod(0o755)
+
+
+def leave_missing(artifacts: Path, outside: Path) -> None:
+    artifacts.rename(outside.with_name("moved"))
+
+
+def leave_a_link(artifacts: Path, outside: Path) -> None:
+    artifacts.rename(outside.with_name("moved"))
+    artifacts.symlink_to(outside)
+
+
+def leave_a_dangling_link(artifacts: Path, outside: Path) -> None:
+    artifacts.rename(outside.with_name("moved"))
+    artifacts.symlink_to("nowhere")
+
+
+def leave_a_file(artifacts: Path, outside: Path) -> None:
+    artifacts.rename(outside.with_name("moved"))
+    artifacts.write_bytes(b"not a folder")
+
+
+def leave_read_only(artifacts: Path, outside: Path) -> None:
+    (artifacts / "drafts/old").chmod(0o500)
+    (artifacts / "drafts").chmod(0o500)
+    artifacts.chmod(0o500)
+
+
+def leave_locked(artifacts: Path, outside: Path) -> None:
+    (artifacts / "drafts").chmod(0)
+    artifacts.chmod(0)
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [
+        leave_as_is,
+        leave_missing,
+        leave_a_link,
+        leave_a_dangling_link,
+        leave_a_file,
+        leave_read_only,
+        leave_locked,
+    ],
+)
+def test_the_harness_gets_an_empty_artifacts_folder(used_task, outside, leave):
+    leave(used_task / "artifacts", outside)
+    before, mode = snapshot(outside), outside.stat().st_mode
+    prepare_harness_folders(used_task)
+    assert_ready(used_task)
+    assert snapshot(outside) == before
+    assert outside.stat().st_mode == mode
+
+
+@pytest.mark.parametrize("leave", [leave_as_is, leave_missing, leave_read_only, leave_locked])
+def test_the_work_folder_is_emptied_or_made(used_task, outside, leave):
+    (used_task / "work").rename(used_task / "old-work")
+    (used_task / "artifacts").rename(used_task / "work")  # it has nested folders and symlinks
+    leave(used_task / "work", outside)
+    before, mode = snapshot(outside), outside.stat().st_mode
+    run = snapshot(used_task / "run")
+    empty_work_folder(used_task)
+    assert (used_task / "work").is_dir(follow_symlinks=False)
+    assert (used_task / "work").stat().st_mode & 0o777 == 0o700
+    assert list((used_task / "work").iterdir()) == []
+    assert snapshot(outside) == before
+    assert outside.stat().st_mode == mode
+    assert snapshot(used_task / "run") == run
+
+
+@pytest.mark.parametrize("leave", [leave_a_link, leave_a_dangling_link, leave_a_file])
+def test_a_work_that_is_no_real_folder_is_not_emptied(used_task, outside, leave):
+    leave(used_task / "work", outside)
+    before, mode = snapshot(outside), outside.stat().st_mode
+    left = (used_task / "work").lstat()
+    with pytest.raises(OSError):
+        empty_work_folder(used_task)
+    assert os.path.samestat((used_task / "work").lstat(), left)
+    assert snapshot(outside) == before
+    assert outside.stat().st_mode == mode
+
+
+def test_a_real_tmp_folder_keeps_what_it_holds(used_task):
+    (used_task / "work/tmp").mkdir()
+    (used_task / "work/tmp/kept").write_bytes(b"kept")
+    prepare_harness_folders(used_task)
+    assert (used_task / "work/tmp/kept").read_bytes() == b"kept"
+
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_a_tmp_that_is_no_real_folder_is_replaced(used_task, outside, kind):
+    if kind == "link":
+        (used_task / "work/tmp").symlink_to(outside)
+    else:
+        (used_task / "work/tmp").write_bytes(b"not a folder")
+    before = snapshot(outside)
+    prepare_harness_folders(used_task)
+    assert_ready(used_task)
+    assert snapshot(outside) == before
+
+
+def test_a_linked_work_folder_is_refused(used_task, outside):
+    (used_task / "work").rename(used_task / "moved")
+    (used_task / "work").symlink_to(outside)
+    before = snapshot(outside)
+    with pytest.raises(OSError):
+        prepare_harness_folders(used_task)
+    assert snapshot(outside) == before
+
+
+def test_only_the_named_run_files_are_deleted(used_task):
+    remove_run_files(used_task, ["harness.pgid", "harness.jsonl", "hooks.jsonl"])
+    assert [path.name for path in (used_task / "run").iterdir()] == ["prompt.md"]
+
+
+def test_a_run_file_that_cannot_be_deleted_is_an_error(used_task):
+    (used_task / "run/harness.jsonl").mkdir()
+    with pytest.raises(OSError):
+        remove_run_files(used_task, ["harness.jsonl"])
+
+
+def test_a_run_file_is_private_and_replaces_a_planted_link(used_task, outside):
+    path = used_task / "run/mcp.json"
+    path.symlink_to(outside / "run.json")
+    before = snapshot(outside)
+    write_run_file(used_task, "mcp.json", b"new")
+    assert not path.is_symlink()
+    assert path.read_bytes() == b"new"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert snapshot(outside) == before
+
+
+def test_a_missing_run_folder_is_made(task_dir):
+    remove_run_files(task_dir, ["harness.pgid"])
+    assert (task_dir / "run").stat().st_mode & 0o777 == 0o700
+
+
+def test_a_linked_run_folder_is_refused(used_task, outside):
+    (used_task / "run").rename(used_task / "moved")
+    (used_task / "run").symlink_to(outside)
+    before = snapshot(outside)
+    with pytest.raises(OSError):
+        remove_run_files(used_task, ["run.json"])
+    with pytest.raises(OSError):
+        write_run_file(used_task, "run.json", b"new")
+    assert snapshot(outside) == before
+
+
+def file_entry(data: bytes) -> str:
+    return f"file:{hashlib.sha256(data).hexdigest()}"
+
+
+def test_the_scope_has_every_entry_outside_run_and_follows_no_link(used_task, outside, no_hang):
+    (used_task / "spec.md").write_bytes(b"# Spec\n")
+    (used_task / "work/run").mkdir()
+    (used_task / "work/run/log").write_bytes(b"")
+    os.mkfifo(used_task / "work/pipe")
+    expected = [
+        ("artifacts", "dir"),
+        ("artifacts/drafts", "dir"),
+        ("artifacts/drafts/linked.md", f"symlink:{outside}/review.md"),
+        ("artifacts/drafts/old", "dir"),
+        ("artifacts/drafts/old/review.md", file_entry(b"old")),
+        ("artifacts/linked", f"symlink:{outside}"),
+        ("artifacts/review.json", file_entry(CLASS_OUTPUTS["review.json"])),
+        ("artifacts/review.md", file_entry(CLASS_OUTPUTS["review.md"])),
+        ("spec.md", file_entry(b"# Spec\n")),
+        ("work", "dir"),
+        ("work/files", "dir"),
+        ("work/files/app.py", file_entry(b"x = 1\n")),
+        ("work/meta.json", file_entry(b"[]")),
+        ("work/pipe", "other"),
+        ("work/run", "dir"),
+        ("work/run/log", file_entry(b"")),
+    ]
+    assert list(snapshot_scope(used_task).items()) == expected
+
+
+def test_the_scope_shows_a_run_folder_that_was_replaced(used_task, outside):
+    (used_task / "run").rename(outside / "moved")
+    (used_task / "run").symlink_to(outside)
+    assert snapshot_scope(used_task)["run"] == f"symlink:{outside}"
+
+
+def test_the_scope_of_a_locked_file_or_folder_is_no_error(used_task):
+    (used_task / "work/meta.json").chmod(0)
+    (used_task / "work/files").chmod(0)
+    try:
+        entries = snapshot_scope(used_task)
+    finally:
+        (used_task / "work/files").chmod(0o700)
+    assert [(path, entry) for path, entry in entries.items() if path.startswith("work")] == [
+        ("work", "dir"),
+        ("work/files", "dir"),
+        ("work/meta.json", "other"),
+    ]

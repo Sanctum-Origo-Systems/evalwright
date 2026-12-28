@@ -76,6 +76,11 @@ class SqliteStore:
         self._conn = conn
         self._clock = clock
 
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """The connection the store works on, for ``transaction`` and the functions below."""
+        return self._conn
+
     def insert_task(
         self,
         *,
@@ -226,11 +231,15 @@ def add_worker_identity_rows(
 ) -> None:
     """Add one identity per kind in ``token_hashes``, created ``at``.
 
-    The task and the attempt must exist. After an error some rows may have been added, so the
-    caller must roll back. Committing is up to the caller. Raises ``RuntimeError`` if no
+    Raises ``INVALID_STATE``, writing nothing, if the attempt already has an identity, revoked or
+    not. The task and the attempt must exist. After any other error some rows may have been added,
+    so the caller must roll back. Committing is up to the caller. Raises ``RuntimeError`` if no
     transaction is open.
     """
     _require_transaction(conn)
+    if conn.execute("SELECT 1 FROM identities WHERE attempt_id = ?", (attempt_id,)).fetchone():
+        message = f"attempt {attempt_id} already has its tokens"
+        raise EvalwrightError(ErrorCode.INVALID_STATE, message)
     conn.executemany(
         "INSERT INTO identities (kind, owner, task_id, attempt_id, token_hash, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",

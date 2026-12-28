@@ -1,8 +1,15 @@
-"""The attempt's evidence folder: the runner's steps 1 and 3 of SPEC.md#finalize.
+"""The folders of one attempt: the task folder it runs in, and its evidence folder.
 
-``stage_evidence`` and ``seal_evidence`` are separate calls, so the graders (step 2) can run
-between them. The harness can write to ``artifacts/``, so nothing in there is trusted: every
-access goes through an open folder descriptor and never follows a symlink.
+Preflight calls ``empty_work_folder`` before it fetches the source. Before the harness starts,
+``remove_run_files``, ``prepare_harness_folders`` and ``write_run_file`` make the task folder
+ready. ``snapshot_scope`` records what is in it.
+
+After it has exited come the runner's steps 1 and 3 of SPEC.md#finalize. ``stage_evidence`` and
+``seal_evidence`` are separate calls, so the graders (step 2) can run between them.
+
+The harness can write to ``artifacts/`` and ``work/``, and a retry uses the same task folder. So
+nothing in there is trusted: every access goes through an open folder descriptor and never
+follows a symlink.
 """
 
 import errno
@@ -47,8 +54,67 @@ class StagedEvidence:
     unsafe: tuple[str, ...]
 
 
+def remove_run_files(task_dir: Path, names: Iterable[str]) -> None:
+    """Delete the files in ``run/`` with these names, if they are there.
+
+    Raises ``OSError`` if one can't be deleted, or if ``run/`` is not a real folder.
+    """
+    with _open_run(task_dir) as run:
+        for name in names:
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=run)
+
+
+def write_run_file(task_dir: Path, name: str, data: bytes) -> None:
+    """Write a file in ``run/`` that only the owner can read, replacing what is there."""
+    with _open_run(task_dir) as run:
+        _replace(run, name, data)
+
+
+def empty_work_folder(task_dir: Path) -> None:
+    """Remove everything in ``work/``, a symlink as itself, or make ``work/`` if it's missing.
+
+    Raises ``OSError`` if that can't be done, or if the task folder or ``work/`` is not a real
+    folder, and ``RecursionError`` if ``work/`` is nested too deeply.
+    """
+    with _open_folder(task_dir) as task:
+        with suppress(FileExistsError):
+            os.mkdir("work", 0o700, dir_fd=task)
+        if not stat.S_ISDIR(_mode(task, "work")):
+            raise NotADirectoryError(errno.ENOTDIR, "not a real folder", "work")
+        _empty_folder(task, "work")
+
+
+def prepare_harness_folders(task_dir: Path) -> None:
+    """Make ``artifacts/`` a real and empty folder, and ``work/tmp`` a real one.
+
+    An earlier attempt may have left anything in ``artifacts/``. All of it is removed, a symlink
+    as itself. Nothing else in ``work/`` changes, nor does what a real ``work/tmp`` holds.
+
+    Raises ``OSError`` if that can't be done, or if the task folder or ``work/`` is not a real
+    folder, and ``RecursionError`` if ``artifacts/`` is nested too deeply.
+    """
+    with _open_folder(task_dir) as task:
+        _make_folder(task, "artifacts")
+        _empty_folder(task, "artifacts")
+        with _open_folder("work", task) as work:
+            _make_folder(work, "tmp")
+
+
+def snapshot_scope(task_dir: Path) -> dict[str, str]:
+    """Every entry of the task folder except ``run/``, by path, as ``scope.v1`` writes them.
+
+    See SPEC.md#graders. A file that can't be read is ``other``, and a folder that can't be read
+    is listed without what is in it.
+    """
+    entries: dict[str, str] = {}
+    with _open_folder(task_dir) as task:
+        _add_entries(task, "", entries)
+    return entries
+
+
 def stage_evidence(
-    task_dir: Path,
+    task_dir: Path | None,
     evidence_dir: Path,
     runner_files: Mapping[str, bytes],
     class_outputs: Sequence[str],
@@ -58,6 +124,9 @@ def stage_evidence(
     The runner's files are then copied to ``artifacts/`` for reading, replacing what is there.
     A class output that doesn't exist is left out. Names are plain file names, each used once,
     or it's a ``ValueError`` and nothing is made.
+
+    With ``task_dir`` None, for a harness that was never started, the evidence is only the
+    runner's files, and no task folder is read or written.
 
     Raises ``FileExistsError`` when ``evidence_dir`` exists, and ``OSError`` when the task folder
     or ``artifacts/`` is not a real folder, or when something in ``artifacts/`` can't be replaced
@@ -69,6 +138,8 @@ def stage_evidence(
     with _open_folder(evidence_dir) as evidence:
         for name, data in runner_files.items():
             _write_new(evidence, name, data)
+        if task_dir is None:
+            return StagedEvidence(unsafe=())
         with _open_artifacts(task_dir) as artifacts:
             for name in class_outputs:
                 if not _copy_if_safe(artifacts, evidence, name):
@@ -78,14 +149,17 @@ def stage_evidence(
     return StagedEvidence(unsafe=tuple(unsafe))
 
 
-def add_runner_file(task_dir: Path, evidence_dir: Path, name: str, data: bytes) -> None:
+def add_runner_file(task_dir: Path | None, evidence_dir: Path, name: str, data: bytes) -> None:
     """Add a later runner file (``grades.json``) to the evidence, then copy it to ``artifacts/``.
 
-    Raises as ``stage_evidence`` does, but ``FileExistsError`` when the evidence has the file.
+    ``task_dir`` is the one ``stage_evidence`` got. Raises as ``stage_evidence`` does, but
+    ``FileExistsError`` when the evidence has the file.
     """
     _check_names([name])
     with _open_folder(evidence_dir) as evidence:
         _write_new(evidence, name, data)
+    if task_dir is None:
+        return
     with _open_artifacts(task_dir) as artifacts:
         _replace(artifacts, name, data)
 
@@ -129,6 +203,68 @@ def _open_folder(path: Path | str, parent: int | None = None) -> Iterator[int]:
 def _open_artifacts(task_dir: Path) -> Iterator[int]:
     with _open_folder(task_dir) as task, _open_folder("artifacts", task) as artifacts:
         yield artifacts
+
+
+@contextmanager
+def _open_run(task_dir: Path) -> Iterator[int]:
+    """Open ``run/``, which is made first if it doesn't exist."""
+    with _open_folder(task_dir) as task:
+        with suppress(FileExistsError):
+            os.mkdir("run", 0o700, dir_fd=task)
+        with _open_folder("run", task) as run:
+            yield run
+
+
+def _mode(folder: int, name: str) -> int:
+    return os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+
+
+def _make_folder(parent: int, name: str) -> None:
+    """Make a folder, unless there is a real one. Anything else with its name is removed."""
+    with suppress(FileNotFoundError):
+        if stat.S_ISDIR(_mode(parent, name)):
+            return
+        os.unlink(name, dir_fd=parent)
+    os.mkdir(name, 0o700, dir_fd=parent)
+
+
+def _empty_folder(parent: int, name: str) -> None:
+    """Give a folder mode 0700, which removing what is in it may need, and then remove that."""
+    os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
+    with _open_folder(name, parent) as folder:
+        for entry in os.listdir(folder):
+            if stat.S_ISDIR(_mode(folder, entry)):
+                _empty_folder(folder, entry)
+                os.rmdir(entry, dir_fd=folder)
+            else:
+                os.unlink(entry, dir_fd=folder)
+
+
+def _add_entries(folder: int, prefix: str, entries: dict[str, str]) -> None:
+    for name in sorted(os.listdir(folder)):
+        path = prefix + name
+        mode = _mode(folder, name)
+        if stat.S_ISDIR(mode):
+            if path == "run":
+                continue
+            entries[path] = "dir"
+            with suppress(PermissionError), _open_folder(name, folder) as inner:
+                _add_entries(inner, f"{path}/", entries)
+        elif stat.S_ISLNK(mode):
+            entries[path] = f"symlink:{os.readlink(name, dir_fd=folder)}"
+        elif stat.S_ISREG(mode):
+            entries[path] = _file_entry(folder, name)
+        else:
+            entries[path] = "other"
+
+
+def _file_entry(folder: int, name: str) -> str:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except PermissionError:
+        return "other"
+    with open(fd, "rb") as file:
+        return f"file:{hashlib.file_digest(file, 'sha256').hexdigest()}"
 
 
 def _copy_if_safe(source: int, target: int, name: str) -> bool:
