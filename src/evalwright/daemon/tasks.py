@@ -6,11 +6,10 @@ SPEC.md#task-lifecycle and SPEC.md#labels-and-endpoints. The spec's text is only
 
 import hashlib
 import os
-import shutil
 import sqlite3
 import stat
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from evalwright.core.clock import Clock
@@ -86,7 +85,7 @@ def add_task(
             # Only under the write lock: without it, another call may have got the same ID and
             # made its own folder here. Some errors make SQLite roll back, and so unlock, by itself.
             if conn.in_transaction:
-                shutil.rmtree(folder, ignore_errors=True)
+                _remove_leftover(folder)
             raise
     return {"task_id": task_id, "label": label}
 
@@ -134,17 +133,30 @@ def _remove_leftover(folder: Path) -> None:
     Call it under the write lock, with the folder of an ID that no committed row has. Anything
     else there stays, and so does a folder that can't be read or changed: ``_make_folder`` then
     refuses it.
+
+    It works through open folder descriptors, so nothing in a symlink's target is deleted, even
+    if the symlink takes the folder's place meanwhile.
     """
-    spec_path = folder / "spec.md"
-    with suppress(OSError):
-        if not stat.S_ISDIR(folder.lstat().st_mode):
-            return
-        entries = list(folder.iterdir())
-        if entries == [spec_path] and stat.S_ISREG(spec_path.lstat().st_mode):
-            spec_path.unlink()
-        elif entries:
-            return
-        folder.rmdir()
+    with suppress(OSError), _open_folder(folder.parent) as parent:
+        with _open_folder(folder.name, parent, os.O_NOFOLLOW) as opened:
+            entries = os.listdir(opened)
+            if entries == ["spec.md"]:
+                status = os.stat("spec.md", dir_fd=opened, follow_symlinks=False)
+                if not stat.S_ISREG(status.st_mode):
+                    return
+                os.unlink("spec.md", dir_fd=opened)
+            elif entries:
+                return
+        os.rmdir(folder.name, dir_fd=parent)
+
+
+@contextmanager
+def _open_folder(path: Path | str, parent: int | None = None, flags: int = 0) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | flags, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _make_folder(folder: Path) -> None:

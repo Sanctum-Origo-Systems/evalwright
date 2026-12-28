@@ -3,7 +3,6 @@
 import hashlib
 import inspect
 import os
-import shutil
 import sqlite3
 import stat
 from contextlib import closing
@@ -329,6 +328,33 @@ def test_what_is_not_a_leftover_is_left_alone(daemon, plant):
     assert daemon.audit() == []
 
 
+def test_a_folder_swapped_for_a_symlink_deletes_nothing_in_its_target(daemon, monkeypatch):
+    target = daemon.config.home / "elsewhere"
+    target.mkdir()
+    (target / "spec.md").write_bytes(b"keep")
+    taken = daemon.task_dir(1)
+    taken.mkdir()
+    (taken / "spec.md").write_bytes(b"old")
+    moved = daemon.config.home / "moved"
+    listdir = os.listdir
+
+    def swapping_listdir(path):
+        names = listdir(path)
+        if names == ["spec.md"] and not moved.exists():
+            taken.rename(moved)
+            taken.symlink_to(target)
+        return names
+
+    monkeypatch.setattr(tasks.os, "listdir", swapping_listdir)
+    response = daemon.call("task.add", **MR, text=TEXT)
+
+    assert moved.is_dir()  # so the swap did happen
+    assert response["error"]["code"] == INVALID_STATE
+    assert _entries(taken) == ("symlink", str(target))
+    assert _entries(target) == {"spec.md": b"keep"}
+    assert _rows(daemon, "SELECT * FROM tasks") == []
+
+
 def test_an_existing_folder_is_left_alone(daemon):
     first = daemon.call("task.add", **MR)["result"]["task_id"]
     taken = daemon.task_dir(first + 1)
@@ -399,17 +425,31 @@ def test_the_clean_up_after_a_failure_holds_the_write_lock(short_tmp, conn, monk
         "CREATE TRIGGER fail BEFORE INSERT ON labels BEGIN SELECT RAISE(ABORT, 'planted'); END"
     )
     in_transaction = []
-    rmtree = shutil.rmtree
+    remove_leftover = tasks._remove_leftover
 
-    def recording_rmtree(*args, **kwargs):
+    def recording_remove_leftover(folder):
         in_transaction.append(conn.in_transaction)
-        rmtree(*args, **kwargs)
+        remove_leftover(folder)
 
-    monkeypatch.setattr(tasks.shutil, "rmtree", recording_rmtree)
+    monkeypatch.setattr(tasks, "_remove_leftover", recording_remove_leftover)
     with pytest.raises(sqlite3.IntegrityError, match="planted"):
         tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
-    assert in_transaction == [True]
+    assert in_transaction == [True, True]  # before the folder is made, and after the failure
     assert _folders(short_tmp) == []
+
+
+def test_the_clean_up_after_a_failure_keeps_a_file_of_something_else(short_tmp, conn, monkeypatch):
+    folder = short_tmp / "tasks" / "1"
+
+    def failing_fsync(fd):
+        (folder / "notes.md").write_bytes(b"notes")
+        raise OSError("planted")
+
+    monkeypatch.setattr(tasks.os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="planted"):
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": TEXT}, owner="user")
+    assert conn.execute("SELECT * FROM tasks").fetchall() == []
+    assert _entries(folder) == {"spec.md": TEXT.encode(), "notes.md": b"notes"}
 
 
 def test_without_the_write_lock_the_folder_stays_for_the_next_task(short_tmp, conn):
