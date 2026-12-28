@@ -358,6 +358,35 @@ def test_a_failed_preflight_fails_the_task_for_good(daemon, capfd, caplog, check
     assert [spawned.task.id for spawned in daemon.spawner.spawns] == [second]
 
 
+@pytest.mark.parametrize("failing", ["check", "version"])
+def test_a_failure_while_the_daemon_stops_leaves_the_task_to_the_next_start(daemon, failing):
+    first, second = daemon.add_task(), daemon.add_task()
+    asked = []
+
+    def stops_within(seconds):
+        assert not daemon.conn.in_transaction  # it waits
+        asked.append(seconds)
+        return True
+
+    def fail(*args):
+        raise RuntimeError(MARKER)
+
+    passing = getattr(daemon, failing)
+    setattr(daemon, failing, fail)
+    daemon.scheduler.stops_within = stops_within
+    daemon.tick()
+    assert asked == [1]
+    assert daemon.states(first, second) == ["preflight", "queued"]
+    assert daemon.audit(first) == [("preflight_started", {})]
+    daemon.assert_nothing_started()
+
+    setattr(daemon, failing, passing)
+    daemon.configure("")  # a restarted daemon
+    daemon.tick()
+    assert daemon.states(first, second) == ["running", "queued"]
+    assert daemon.audit(first)[1] == ("preflight_reset", {})
+
+
 @pytest.mark.parametrize("ok", [True, False], ids=["passes", "fails"])
 def test_a_task_cancelled_during_its_checks_stays_cancelled(daemon, ok):
     task_id = daemon.add_task()

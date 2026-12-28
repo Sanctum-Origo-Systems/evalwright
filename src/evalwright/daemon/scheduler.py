@@ -35,6 +35,9 @@ from evalwright.store.repo import (
 
 _ATTEMPT_COLUMNS = ", ".join(field.name for field in fields(Attempt))
 
+# Ctrl-C or a closed terminal may end a check's process this long before the daemon is stopping.
+_STOP_WAIT_S = 1
+
 
 class _Failure(NamedTuple):
     """Why a task didn't pass preflight. It never holds an exception's message."""
@@ -60,6 +63,9 @@ class Scheduler:
     the harness may be updated between two of them. ``rng(n)`` returns ``n`` random bytes. It makes
     the tokens as well as the attempt's ``uid``, so outside tests it must be
     ``secrets.token_bytes``.
+
+    ``stops_within(seconds)`` waits until the daemon is stopping, but no longer than that, and
+    returns whether it is. The loop sets it. By default it says no at once.
     """
 
     def __init__(
@@ -90,6 +96,7 @@ class Scheduler:
         self._store = SqliteStore(conn, clock)
         self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry
         self._preflight_reset = False
+        self.stops_within: Callable[[float], bool] = lambda seconds: False
 
     def tick(self) -> None:
         """Handle the leases that ran out, then start runnable tasks while a slot is free.
@@ -98,9 +105,10 @@ class Scheduler:
         A tick ends early after a task that fails its checks or whose runner can't be started.
         The next one goes on with the next task.
 
-        Call it outside a transaction. What a check or ``harness_version`` raises fails the task
-        and is not raised here. Nor is what the spawner raises when it starts a runner: one that
-        can't be started is a lost worker, so its attempt has ended and the retry rule applies.
+        Call it outside a transaction. What a check or ``harness_version`` raises fails the task,
+        unless the daemon is stopping, and is not raised here. Nor is what the spawner raises when
+        it starts a runner: one that can't be started is a lost worker, so its attempt has ended
+        and the retry rule applies.
         What it raises while a lease is handled is logged. An error from the database is raised.
         One while an attempt is being started leaves no attempt, and the task stays in
         ``preflight`` until the first tick of a new ``Scheduler``.
@@ -193,7 +201,14 @@ class Scheduler:
         return None
 
     def _fail(self, task_id: int, failure: _Failure) -> bool:
-        """Fail the task. Returns False, or True if it was cancelled and so is left alone."""
+        """Fail the task. Returns False, or True if it was cancelled and so is left alone.
+
+        If the daemon is stopping, the task stays in ``preflight``, and the next start requeues it:
+        what stops the daemon may also have ended the check's process, so the failure says nothing
+        about the task.
+        """
+        if self.stops_within(_STOP_WAIT_S):  # outside a transaction: it waits
+            return False
         with transaction(self._conn):
             if self._cancelled(task_id):
                 return True
