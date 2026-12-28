@@ -4,6 +4,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 _FROM_PARENT = ("PATH", "HOME", "LANG")
+_ALWAYS_SET = {
+    # A CLAUDE.md in the task's files is someone else's text, never instructions.
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+}
 # What an endpoint's config may not name, compared in upper case.
 _REFUSED_PREFIXES = (
     # Source host tokens and login folders.
@@ -34,6 +39,7 @@ _REFUSED_NAMES = frozenset(
         "RUBYOPT",
         # Set by build_env() itself.
         *_FROM_PARENT,
+        *_ALWAYS_SET,
         "TMPDIR",
         "XDG_CACHE_HOME",
     }
@@ -57,6 +63,7 @@ def build_env(
             raise ValueError(f"the endpoint's environment may not set {name}")
     env = {name: parent_env[name] for name in _FROM_PARENT if name in parent_env}
     env.update(endpoint_env)
+    env.update(_ALWAYS_SET)
     env["TMPDIR"] = str(work_dir / "tmp")
     env["XDG_CACHE_HOME"] = str(cache_dir)
     return env

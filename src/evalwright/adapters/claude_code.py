@@ -64,7 +64,11 @@ def policy_hash(tools: tuple[str, ...], sandbox: bool) -> str:
 
 
 def _flags(tools: tuple[str, ...], turn_cap: str, mcp_config: Path, task_dir: Path) -> list[str]:
-    """Every argument after the prompt. Never ``--bare``: it skips the hooks in the settings."""
+    """Every argument after the prompt. Never ``--bare``: it skips the hooks in the settings.
+
+    Without ``--no-session-persistence`` the harness keeps a transcript, diff included, in its own
+    folder, out of reach of retention.
+    """
     return [
         "--output-format",
         "stream-json",
@@ -75,6 +79,7 @@ def _flags(tools: tuple[str, ...], turn_cap: str, mcp_config: Path, task_dir: Pa
         _tools_value(tools),
         "--permission-mode",
         "dontAsk",
+        "--no-session-persistence",
         "--setting-sources",
         "",
         "--strict-mcp-config",

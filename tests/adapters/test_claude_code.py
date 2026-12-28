@@ -54,8 +54,16 @@ def _tools_value(argv: list[str]) -> str:
     return argv[argv.index("--tools") + 1]
 
 
-def test_a_parsed_only_command_is_exactly_this_list(tmp_path):
-    argv = command(_run(), _prompt_file(tmp_path))
+@pytest.mark.parametrize(
+    ("tools", "tools_value"),
+    [
+        (PARSED_ONLY, "Read,Glob,Grep,Write,Edit"),
+        (WITH_BASH, "Read,Glob,Grep,Write,Edit,Bash"),
+    ],
+    ids=["parsed-only", "with-bash"],
+)
+def test_a_command_is_exactly_this_list(tmp_path, tools, tools_value):
+    argv = command(_run(tools), _prompt_file(tmp_path))
     assert argv == [
         "claude",
         "-p",
@@ -66,9 +74,10 @@ def test_a_parsed_only_command_is_exactly_this_list(tmp_path):
         "--max-turns",
         "30",
         "--tools",
-        "Read,Glob,Grep,Write,Edit",
+        tools_value,
         "--permission-mode",
         "dontAsk",
+        "--no-session-persistence",
         "--setting-sources",
         "",
         "--strict-mcp-config",
@@ -78,7 +87,7 @@ def test_a_parsed_only_command_is_exactly_this_list(tmp_path):
         "/srv/evalwright/tasks/t-0001/run/settings.json",
     ]
     assert "--bare" not in argv
-    assert not any("Bash" in arg for arg in argv)
+    assert any("Bash" in arg for arg in argv) == (tools == WITH_BASH)
 
 
 @pytest.mark.parametrize(
@@ -138,6 +147,17 @@ def test_the_sandbox_changes_the_policy_hash_only_with_bash():
 )
 def test_the_policy_hash_changes_with_the_tool_list(tools, other):
     assert policy_hash(tools, False) != policy_hash(other, False)
+
+
+def test_the_policy_hash_changes_without_the_flag_against_transcripts(monkeypatch):
+    before = policy_hash(PARSED_ONLY, False)
+    flags = claude_code._flags
+
+    def without_the_flag(*args):
+        return [flag for flag in flags(*args) if flag != "--no-session-persistence"]
+
+    monkeypatch.setattr(claude_code, "_flags", without_the_flag)
+    assert policy_hash(PARSED_ONLY, False) != before
 
 
 def test_the_policy_hash_changes_with_a_deny_entry_of_the_template(tmp_path, monkeypatch):
@@ -769,6 +789,8 @@ def test_the_version_is_the_bare_one_and_collect_reports_it(run, launched, print
         "PATH": "/example/bin",
         "HOME": "/example/home",
         "XDG_CACHE_HOME": str(HOME / "cache"),
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     }
     assert kwargs["timeout"] == 30
     assert adapter.collect(adapter.start(run)).usage == NO_USAGE
