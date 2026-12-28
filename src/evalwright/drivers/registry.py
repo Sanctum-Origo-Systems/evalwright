@@ -7,10 +7,17 @@ from evalwright.config.load import Config
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.fixture import FixtureDriver
 
-# The fixtures aren't part of the package, so they are only found in a source checkout.
-DRIVERS: tuple[SourceDriver, ...] = (
-    FixtureDriver(Path(__file__).resolve().parents[3] / "evals" / "fixtures"),
-)
+
+def _fixture_driver() -> FixtureDriver:
+    """Serves the whole suite in a source checkout, and else the package's one demo fixture."""
+    here = Path(__file__).resolve()
+    suite = here.parents[3] / "evals" / "fixtures"
+    if suite.is_dir():
+        return FixtureDriver(suite)
+    return FixtureDriver(here.parent / "fixtures", installed=True)
+
+
+DRIVERS: tuple[SourceDriver, ...] = (_fixture_driver(),)
 """The source drivers. The first one that handles a task's source fetches it."""
 
 
