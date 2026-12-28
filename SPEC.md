@@ -1306,10 +1306,45 @@ revision's tree, written by the driver ([Source drivers](#source-drivers)), outs
 Nothing under `work/` is a git repository: after `fetch`, the preflight step (`daemon/preflight.py`)
 fails the task with `PREFLIGHT_FAILED` (`data.check = "no_git_in_work"`) if any `.git` file or
 folder is under `work/`, or any folder that git takes for a repository ([Source
-drivers](#source-drivers) has the exact rule). Retention by label after `finished_at`: `private` 7
-days, `work_confidential` 30, `public` 30. `work/` goes on success, and 3 days after a failure or
-cancel. Evidence goes with its task. Pinned and active tasks are never deleted. Active means not
-terminal, or holding a lease row (a stuck lease keeps its task's folders whatever the task's state).
+drivers](#source-drivers) has the exact rule). What is deleted, and when, is in
+[Retention](#retention). A task is active when it isn't terminal or holds a lease row (a stuck lease
+keeps its task's folders whatever the task's state).
+
+## Retention
+
+FR-7. What evalwright deletes by itself. Only the daemon does it, in a sweep: after its first tick,
+once a day at `retention.sweep_time` (local time; a computer that slept catches up at the next tick),
+and for `evalwright clean`. `evalwright clean --dry-run` lists what a sweep would delete now. A day is
+24 hours.
+
+- **Never touched:** pinned tasks and active ones ([Home folder](#home-folder)). So a task that waits
+  at its gate or for a retry, or that was reopened as `TAMPERED`, keeps everything.
+- **Workspace:** `work/`, `run/` with the harness's raw stream, which quotes the source, and a
+  `source.git/` that a fetch left behind. For a `done` task they go at the next sweep, for a
+  `failed`, `cancelled` or `graded` one `work_on_failure_days` after `finished_at`. `spec.md` and
+  `artifacts/`, whose files a stored decision covers, stay until the purge.
+- **Purge:** `tasks/<id>/` as a whole and the evidence folder of each of its attempts, once
+  `artifacts_days` for the task's current label have passed since `finished_at`: `private` 7,
+  `work_confidential` 30, `public` 30. The rows stay, with `purged_at` set, so a decision that held
+  still holds ([Signed actions](#signed-actions)).
+- **Cache:** while no lease exists, a `cache/` over `cache_cap_gb` loses its oldest entries until it
+  isn't. 1 GB is 2^30 bytes.
+- **Nothing else goes.** `total_cap_gb` deletes nothing: over it, the daemon's log says so. An entry of
+  `tasks/` or `evidence/` that no row names stays, and so do `evals/`, `selftest/` and
+  `reset-exports/`.
+- **Order.** One transaction reads the task and its lease again and does nothing if the rule no longer
+  holds. Otherwise it writes the `deleted` audit row, `{kind, bytes}` with the kind `workspace`,
+  `purge` or `cache`, and sets `purged_at` for a purge. The files go only after its commit, so a pin
+  that comes later is too late. If the daemon dies in between, the next sweep deletes the rest: a task
+  with `purged_at` whose folders are still there is due at once, and gets no second row.
+- **Safe deletion.** Everything goes through open folder descriptors under the home, at any depth. A
+  link is removed as itself and never followed. What can't be deleted stops nothing else: the log
+  says so without a name from the task, and the next sweep tries again.
+- **Clock.** A clock that was set far ahead would make everything due at once. So when something is
+  due, no sweep deletes anything for 20 hours after a step of over 14 days between one audit row and
+  the next, or between the newest one and now. In the second case the sweep first writes a `refused`
+  row with the reason `clock_step`, which records the step. The log and `evalwright clean` say until
+  when nothing is deleted, and to check the clock. A computer that was off that long waits too.
 
 ## Config
 
