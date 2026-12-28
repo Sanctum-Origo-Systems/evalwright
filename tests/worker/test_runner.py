@@ -26,6 +26,7 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.mcp.worker_server import server_from_env
 from evalwright.worker import runner
+from evalwright.worker.folders import RUNNER_FILES
 from evalwright.worker.runner import AttemptContext, run_attempt
 
 START = 1_000_000
@@ -558,6 +559,18 @@ def test_the_evidence_list_names_every_file_as_it_is_on_disk(attempt, fixture):
         }
         for name in sorted(names)
     ]
+
+
+def test_the_evidence_of_a_real_task_is_the_runners_files_and_the_gates_artifacts(attempt):
+    finish = attempt.run(graders=lambda evidence_dir, trajectory: GRADES)
+    assert set(listed(finish)) - set(attempt.ctx.class_outputs) <= RUNNER_FILES
+    assert set(listed(finish)) - RUNNER_FILES == set(finish["gate"]["artifacts"]) == set(REVIEW)
+
+
+def test_a_graded_fixture_task_has_every_file_of_the_runner_in_its_evidence(attempt):
+    attempt.change(fixture=True)
+    finish = attempt.run(graders=lambda evidence_dir, trajectory: GRADES)
+    assert set(listed(finish)) - set(attempt.ctx.class_outputs) == RUNNER_FILES
 
 
 def test_the_runners_files_say_how_the_attempt_went(attempt):

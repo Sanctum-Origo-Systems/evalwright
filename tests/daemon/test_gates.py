@@ -1,9 +1,12 @@
 """Signed gate decisions: what an accepted one writes, and what each refusal leaves alone."""
 
 import base64
+import hashlib
 import json
+import os
 import sqlite3
-from collections.abc import Iterator
+import unicodedata
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -12,7 +15,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
-from evalwright.daemon.gates import decide
+from evalwright.daemon import gates
+from evalwright.daemon.gates import decide, files_match, gate_artifacts
 from evalwright.security import signing
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
@@ -22,6 +26,12 @@ UNKNOWN_ID = 99
 NONCE = "0123456789abcdef" * 2
 OTHER_NONCE = "fedcba9876543210" * 2
 TABLES = ("approvals", "scores", "gates", "tasks")
+FILES = {"review.json": b'{"comments": []}\n', "review.md": b"# Review\n"}
+RUN_JSON = b'{"n": 1}\n'
+
+
+def hashes(files: Mapping[str, bytes]) -> dict[str, str]:
+    return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
 
 
 class Signer:
@@ -45,8 +55,20 @@ class Signer:
             "task_id": gate[1],
             "decision": "accepted",
             "note_sha256": "e" * 64,
+            "artifacts": hashes(FILES),
         }
         return signing.canonical(fields | values)
+
+
+class HomeStore(SqliteStore):
+    """A store that knows its evalwright home, where ``add_gate`` puts each gate's files."""
+
+    def __init__(self, conn: sqlite3.Connection, clock: FakeClock, home: Path) -> None:
+        super().__init__(conn, clock)
+        self.home = home
+
+    def artifacts(self, gate: tuple[int, int]) -> Path:
+        return self.home / f"tasks/{gate[1]}/artifacts"
 
 
 @pytest.fixture
@@ -65,9 +87,9 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def store(conn: sqlite3.Connection) -> SqliteStore:
+def store(conn: sqlite3.Connection, tmp_path: Path) -> HomeStore:
     """A store whose own clock is far off: ``decide`` must use the one it is given."""
-    return SqliteStore(conn, FakeClock(5))
+    return HomeStore(conn, FakeClock(5), tmp_path)
 
 
 @pytest.fixture
@@ -76,12 +98,17 @@ def signer() -> Signer:
 
 
 def add_gate(
-    store: SqliteStore,
+    store: HomeStore,
     status: str = "open",
     state: TaskState = TaskState.WAITING_GATE,
     purged_at: int | None = None,
+    files: Mapping[str, bytes] = FILES,
 ) -> tuple[int, int]:
-    """Add a task with one attempt and one gate. Returns the gate ID and the task ID."""
+    """Add a task with one attempt and one gate. Returns the gate ID and the task ID.
+
+    ``files`` are its class outputs. Like the runner's ``run.json``, each is in the evidence and
+    in ``artifacts/``.
+    """
     task_id = store.insert_task(
         owner="user",
         class_="research",
@@ -106,6 +133,18 @@ def add_gate(
             "INSERT INTO gates (id, task_id, attempt_id, status, opened_at) VALUES (?, ?, ?, ?, 7)",
             (gate_id, task_id, attempt_id, status),
         )
+        everything = {**files, "run.json": RUN_JSON}
+        store.conn.executemany(
+            "INSERT INTO evidence_files (attempt_id, path, sha256, bytes) VALUES (?, ?, ?, ?)",
+            [
+                (attempt_id, name, sha256, len(everything[name]))
+                for name, sha256 in hashes(everything).items()
+            ],
+        )
+    artifacts = store.artifacts((gate_id, task_id))
+    artifacts.mkdir(parents=True)
+    for name, data in everything.items():
+        (artifacts / name).write_bytes(data)
     return gate_id, task_id
 
 
@@ -119,12 +158,13 @@ def snapshot(conn: sqlite3.Connection, *tables: str) -> dict[str, list[dict[str,
     return {table: rows(conn, table) for table in tables}
 
 
-def submit(store: SqliteStore, clock: FakeClock, signer: Signer, payload: bytes) -> None:
-    decide(store, clock, signer.public_key, payload, signer.private.sign(payload))
+def submit(store: HomeStore, clock: FakeClock, signer: Signer, payload: bytes) -> None:
+    signature = signer.private.sign(payload)
+    decide(store, clock, signer.public_key, payload, signature, home=store.home)
 
 
 def refused(
-    store: SqliteStore,
+    store: HomeStore,
     clock: FakeClock,
     signer: Signer,
     payload: bytes,
@@ -135,7 +175,7 @@ def refused(
     if signature is None:
         signature = signer.private.sign(payload)
     with pytest.raises(EvalwrightError) as caught:
-        decide(store, clock, signer.public_key, payload, signature)
+        decide(store, clock, signer.public_key, payload, signature, home=store.home)
     code = caught.value.code
     assert not store.conn.in_transaction
     assert snapshot(store.conn, *TABLES) == before
@@ -155,7 +195,7 @@ def test_a_valid_decision_is_stored_and_ends_the_task(conn, store, clock, signer
     signature = signer.private.sign(payload)
     clock.advance(20)
 
-    decide(store, clock, signer.public_key, payload, signature)
+    decide(store, clock, signer.public_key, payload, signature, home=store.home)
 
     assert not conn.in_transaction
     [approval] = rows(conn, "approvals")
@@ -245,7 +285,7 @@ def test_signed_bytes_that_name_no_key_are_refused(store, clock, signer, payload
 
 
 def refused_until_corrected(
-    store: SqliteStore, clock: FakeClock, signer: Signer, gate: tuple[int, int], payload: bytes
+    store: HomeStore, clock: FakeClock, signer: Signer, gate: tuple[int, int], payload: bytes
 ) -> ErrorCode:
     """The code ``payload`` is refused with. Checks that the correct one is then accepted, so
     nothing else about the gate, the task or the nonce was the reason."""
@@ -266,6 +306,7 @@ FIELD_CODES = {
     "task_id": ErrorCode.NOT_FOUND,
     "decision": ErrorCode.INVALID_STATE,
     "note_sha256": ErrorCode.INVALID_STATE,
+    "artifacts": ErrorCode.INVALID_STATE,
 }
 
 
@@ -351,7 +392,7 @@ def test_a_signed_action_of_another_kind_is_not_a_gate_decision(store, clock, si
     """It is canonical and has the fields of its own kind, so its signature isn't the problem."""
     gate = add_gate(store)
     fields = json.loads(signer.payload(gate, kind="label_change", to="public"))
-    for name in ("gate_id", "decision", "note_sha256"):
+    for name in ("gate_id", "decision", "note_sha256", "artifacts"):
         del fields[name]
     payload = signing.canonical(fields | {"from": "private"})
     code = refused_until_corrected(store, clock, signer, gate, payload)
@@ -491,3 +532,256 @@ def test_a_write_that_fails_undoes_the_others(conn, store, clock, signer, table)
 
     assert not conn.in_transaction
     assert snapshot(conn, *TABLES, "audit") == before
+
+
+DECISIONS = ["accepted", "edited", "rejected"]
+CHANGED = b"# review\n"  # one byte differs
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+def test_a_file_changed_after_signing_is_refused(store, clock, signer, decision):
+    gate = add_gate(store)
+    draft = store.artifacts(gate) / "review.md"
+    payload = signer.payload(gate, decision=decision)
+    draft.write_bytes(CHANGED)
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+    draft.write_bytes(FILES["review.md"])
+    submit(store, clock, signer, payload)  # the same nonce
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def test_a_draft_changed_before_signing_is_not_accepted_as_it_was(store, clock, signer):
+    gate = add_gate(store)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    payload = signer.payload(gate, artifacts=hashes(FILES | {"review.md": CHANGED}))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+    with pytest.raises(EvalwrightError) as caught:
+        submit(store, clock, signer, payload)
+    assert "--edited" in caught.value.data["hint"]
+
+
+@pytest.mark.parametrize("decision", ["edited", "rejected"])
+def test_a_draft_changed_before_signing_can_be_edited_or_rejected(store, clock, signer, decision):
+    gate = add_gate(store)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    signed = hashes(FILES | {"review.md": CHANGED})
+    submit(store, clock, signer, signer.payload(gate, decision=decision, artifacts=signed))
+    [approval] = rows(store.conn, "approvals")
+    assert approval["decision"] == decision
+    assert json.loads(approval["payload"])["artifacts"] == signed
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def link_to_a_copy(path: Path) -> None:
+    copy = path.parents[1] / "copy.md"
+    copy.write_bytes(FILES["review.md"])
+    path.symlink_to(copy)
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+@pytest.mark.parametrize(
+    "plant",
+    [lambda path: None, link_to_a_copy, os.mkdir, os.mkfifo],
+    ids=["nothing", "symlink", "folder", "fifo"],
+)
+def test_an_unsafe_or_missing_file_is_refused(store, clock, signer, no_hang, plant, decision):
+    gate = add_gate(store)
+    draft = store.artifacts(gate) / "review.md"
+    draft.unlink()
+    plant(draft)
+    payload = signer.payload(gate, decision=decision)
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+def test_a_linked_artifacts_folder_is_refused(store, clock, signer, decision):
+    gate = add_gate(store)
+    artifacts = store.artifacts(gate)
+    artifacts.symlink_to(artifacts.rename(artifacts.with_name("moved")))
+    payload = signer.payload(gate, decision=decision)
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"review.md": FILES["review.md"]},
+        FILES | {"notes.txt": b"notes"},
+        FILES | {"run.json": RUN_JSON},
+    ],
+    ids=["too few", "too many", "a runner file"],
+)
+def test_a_map_of_other_files_than_the_gates_is_refused(store, clock, signer, files, decision):
+    gate = add_gate(store)
+    for name, data in files.items():  # they all match, so it is the paths that are refused
+        (store.artifacts(gate) / name).write_bytes(data)
+    payload = signer.payload(gate, decision=decision, artifacts=hashes(files))
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["known gate", "unknown gate"])
+@pytest.mark.parametrize(
+    "artifacts",
+    [
+        {},
+        [],
+        ["review.md"],
+        "review.md",
+        None,
+        *(hashes(FILES) | {"review.md": value} for value in (1, None, "a" * 63, "a" * 64 + "\n")),
+        {name: sha256.upper() for name, sha256 in hashes(FILES).items()},
+    ],
+    ids=repr,
+)
+def test_a_malformed_map_is_refused_before_any_lookup(store, clock, signer, artifacts, known):
+    gate = add_gate(store)
+    ids = gate if known else (UNKNOWN_ID, UNKNOWN_ID)
+    payload = signer.payload(ids, artifacts=artifacts)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.INVALID_STATE
+
+
+def test_a_path_that_is_signed_twice_is_not_canonical(store, clock, signer):
+    gate = add_gate(store)
+    right = signer.payload(gate)
+    other = b'"review.md":"' + b"0" * 64 + b'",'
+    payload = right.replace(b'"review.md":', other + b'"review.md":')
+    assert payload != right and json.loads(payload) == json.loads(right)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.BAD_SIGNATURE
+
+
+def test_paths_that_are_not_sorted_are_not_canonical(store, clock, signer):
+    gate = add_gate(store)
+    right = signer.payload(gate)
+    fields = json.loads(right)
+    fields["artifacts"] = dict(reversed(fields["artifacts"].items()))
+    payload = json.dumps(fields, separators=(",", ":")).encode("utf-8")
+    assert payload != right and json.loads(payload) == json.loads(right)
+    code = refused_until_corrected(store, clock, signer, gate, payload)
+    assert code is ErrorCode.BAD_SIGNATURE
+
+
+@pytest.mark.parametrize(("stored", "other"), [("NFC", "NFD"), ("NFD", "NFC")])
+def test_a_path_is_compared_without_normalizing_it(store, clock, signer, stored, other):
+    name, other_name = (unicodedata.normalize(form, "café.md") for form in (stored, other))
+    assert name != other_name
+    gate = add_gate(store, files={name: b"menu"})
+    # A file with each name, so it is the path that is refused.
+    (store.artifacts(gate) / other_name).write_bytes(b"menu")
+    payload = signer.payload(gate, artifacts=hashes({other_name: b"menu"}))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+    submit(store, clock, signer, signer.payload(gate, artifacts=hashes({name: b"menu"})))
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def test_the_gates_artifacts_are_the_class_outputs_of_its_attempt(conn, store):
+    add_gate(store, files={"other.md": b"of another attempt"})
+    add_gate(store)
+    attempt_id = rows(conn, "gates")[1]["attempt_id"]
+    assert gate_artifacts(conn, attempt_id) == hashes(FILES)
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+@pytest.mark.parametrize("files", [{}, {"run.json": RUN_JSON}, FILES], ids=["{}", "run", "review"])
+def test_a_gate_without_class_outputs_cannot_be_decided(
+    conn, store, clock, signer, files, decision
+):
+    gate = add_gate(store, files={})
+    for name, data in files.items():
+        (store.artifacts(gate) / name).write_bytes(data)
+    [row] = rows(conn, "gates")
+    assert gate_artifacts(conn, row["attempt_id"]) == {}
+    payload = signer.payload(gate, decision=decision, artifacts=hashes(files))
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+def test_an_extra_file_changes_nothing(store, clock, signer):
+    gate = add_gate(store)
+    (store.artifacts(gate) / "gate_note.txt").write_bytes(b"a note")
+    submit(store, clock, signer, signer.payload(gate))
+    assert store.get_task(gate[1]).state is TaskState.DONE
+
+
+def test_the_files_are_read_inside_the_transaction(conn, store, clock, signer, monkeypatch):
+    in_transaction = []
+
+    def match(*args, **kwargs):
+        in_transaction.append(conn.in_transaction)
+        return files_match(*args, **kwargs)
+
+    monkeypatch.setattr(gates, "files_match", match)
+    submit(store, clock, signer, signer.payload(add_gate(store)))
+    assert in_transaction == [True]
+
+
+@pytest.mark.parametrize(
+    ("decision", "files"),
+    [
+        ("accepted", {"review.md": CHANGED}),
+        ("accepted", FILES | {"review.md": CHANGED}),
+        ("edited", FILES | {"review.md": CHANGED}),
+    ],
+    ids=["other paths", "not the evidence", "not the files"],
+)
+def test_a_refusal_never_names_a_path_or_a_hash(store, clock, signer, decision, files):
+    payload = signer.payload(add_gate(store), decision=decision, artifacts=hashes(files))
+    with pytest.raises(EvalwrightError) as caught:
+        submit(store, clock, signer, payload)
+    assert caught.value.code is ErrorCode.INVALID_STATE
+    [event] = rows(store.conn, "audit")
+    told = f"{caught.value.message} {caught.value.data} {event}"
+    for name, sha256 in hashes(files).items():
+        assert name not in told and sha256 not in told
+
+
+@pytest.fixture
+def task_dir(tmp_path: Path) -> Path:
+    """A task folder with ``FILES``."""
+    artifacts = tmp_path / "task/artifacts"
+    artifacts.mkdir(parents=True)
+    for name, data in FILES.items():
+        (artifacts / name).write_bytes(data)
+    return tmp_path / "task"
+
+
+@pytest.mark.parametrize("purged", [False, True])
+def test_unchanged_files_match(task_dir, purged):
+    (task_dir / "artifacts/gate_note.txt").write_bytes(b"a note")
+    assert files_match(task_dir, hashes(FILES), purged=purged) is True
+
+
+@pytest.mark.parametrize("name", ["task/artifacts/review.md", "task/artifacts", "task"])
+def test_only_a_purged_tasks_files_may_be_missing(task_dir, name):
+    (task_dir.parent / name).rename(task_dir.parent / "moved")
+    assert files_match(task_dir, hashes(FILES), purged=True) is True
+    assert files_match(task_dir, hashes(FILES), purged=False) is False
+
+
+@pytest.mark.parametrize("others", ["there", "gone"])
+@pytest.mark.parametrize("purged", [False, True])
+@pytest.mark.parametrize(
+    "plant",
+    [lambda path: path.write_bytes(CHANGED), link_to_a_copy, os.mkdir, os.mkfifo],
+    ids=["changed", "symlink", "folder", "fifo"],
+)
+def test_a_file_that_is_there_must_match(task_dir, no_hang, plant, purged, others):
+    if others == "gone":
+        (task_dir / "artifacts/review.json").unlink()
+    draft = task_dir / "artifacts/review.md"
+    draft.unlink()
+    plant(draft)
+    assert files_match(task_dir, hashes(FILES), purged=purged) is False
+
+
+@pytest.mark.parametrize("purged", [False, True])
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "../run/prompt.md", "/etc/hostname", "nul\0", "x" * 300]
+)
+def test_a_name_that_no_artifact_can_have_does_not_match(task_dir, name, purged):
+    artifacts = hashes(FILES) | {name: "a" * 64}
+    assert files_match(task_dir, artifacts, purged=purged) is False

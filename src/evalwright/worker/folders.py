@@ -7,6 +7,8 @@ ready. ``snapshot_scope`` records what is in it.
 After it has exited come the runner's steps 1 and 3 of SPEC.md#finalize. ``stage_evidence`` and
 ``seal_evidence`` are separate calls, so the graders (step 2) can run between them.
 
+``hash_artifacts`` is for the gate that follows: a signed decision covers the class outputs.
+
 The harness can write to ``artifacts/`` and ``work/``, and a retry uses the same task folder. So
 nothing in there is trusted: every access goes through an open folder descriptor and never
 follows a symlink.
@@ -32,6 +34,11 @@ _UNSAFE_ERRNOS = frozenset(
         errno.EACCES,  # any type, with its read permission taken away
     }
 )
+
+RUNNER_FILES = frozenset(
+    {"scores.json", "trajectory.jsonl", "run.json", "grades.json", "scope.json"}
+)
+"""The evidence files the runner makes itself. Every other one is a class output."""
 
 
 @dataclass(frozen=True)
@@ -179,6 +186,26 @@ def seal_evidence(evidence_dir: Path) -> list[EvidenceEntry]:
     return entries
 
 
+def hash_artifacts(task_dir: Path, names: Iterable[str]) -> dict[str, str]:
+    """The sha256, in lower-case hex, of each named file in ``artifacts/``.
+
+    A file that doesn't exist is left out, so without ``artifacts/`` or the task folder the result
+    is empty. Other files in ``artifacts/`` are ignored.
+
+    Raises ``ValueError``, before anything is opened, if a name isn't a plain file name. Raises
+    ``OSError`` if one is there but isn't a regular file that can be read, or if the task folder
+    or ``artifacts/`` is not a real folder.
+    """
+    names = list(dict.fromkeys(names))  # asking for a file twice is harmless here
+    _check_names(names)
+    hashes = {}
+    with suppress(FileNotFoundError), _open_artifacts(task_dir) as artifacts:
+        for name in names:
+            with suppress(FileNotFoundError):
+                hashes[name] = _hash_regular_file(artifacts, name)
+    return hashes
+
+
 def _check_names(names: Iterable[str]) -> None:
     """Refuse a name that could reach outside its folder, or that would be written twice."""
     seen = set()
@@ -265,6 +292,18 @@ def _file_entry(folder: int, name: str) -> str:
         return "other"
     with open(fd, "rb") as file:
         return f"file:{hashlib.file_digest(file, 'sha256').hexdigest()}"
+
+
+def _hash_regular_file(folder: int, name: str) -> str:
+    # O_NONBLOCK: opening a fifo that has no writer would wait for one.
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", name)
+        with open(fd, "rb", closefd=False) as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    finally:
+        os.close(fd)
 
 
 def _copy_if_safe(source: int, target: int, name: str) -> bool:

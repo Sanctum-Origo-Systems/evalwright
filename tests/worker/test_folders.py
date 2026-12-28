@@ -2,7 +2,6 @@
 
 import hashlib
 import os
-import signal
 import socket
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from evalwright.worker.folders import (
     StagedEvidence,
     add_runner_file,
     empty_work_folder,
+    hash_artifacts,
     prepare_harness_folders,
     remove_run_files,
     seal_evidence,
@@ -55,20 +55,6 @@ def outside(short_tmp: Path) -> Path:
     for name in [*RUNNER_FILES, *CLASS_OUTPUTS, "grades.json"]:
         (folder / name).write_bytes(OUTSIDE)
     return folder
-
-
-@pytest.fixture
-def no_hang():
-    """Fail a test that blocks, instead of hanging the whole run."""
-
-    def fail(signum, frame):
-        raise AssertionError("the call blocked")
-
-    previous = signal.signal(signal.SIGALRM, fail)
-    signal.alarm(5)
-    yield
-    signal.alarm(0)
-    signal.signal(signal.SIGALRM, previous)
 
 
 def snapshot(folder: Path) -> dict[str, tuple[bytes, int, int]]:
@@ -551,3 +537,68 @@ def test_the_scope_of_a_locked_file_or_folder_is_no_error(used_task):
         ("work/files", "dir"),
         ("work/meta.json", "other"),
     ]
+
+
+def hashes(files: dict[str, bytes]) -> dict[str, str]:
+    return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+
+def test_only_the_named_artifacts_that_exist_are_hashed(task_dir):
+    (task_dir / "artifacts/extra.txt").write_bytes(b"extra")
+    (task_dir / "artifacts/linked").symlink_to("review.md")
+    names = iter(["review.md", "missing.md", "review.json", "review.md"])
+    assert hash_artifacts(task_dir, names) == hashes(CLASS_OUTPUTS)
+
+
+@pytest.mark.parametrize("name", ["task", "task/artifacts"])
+def test_without_the_folder_there_are_no_hashes(task_dir, name):
+    (task_dir.parent / name).rename(task_dir.parent / "moved")
+    assert hash_artifacts(task_dir, CLASS_OUTPUTS) == {}
+
+
+def plant_locked_file(path: Path) -> None:
+    path.write_bytes(CLASS_OUTPUTS["review.md"])
+    path.chmod(0)
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        plant_link,
+        plant_dangling_link,
+        os.mkfifo,
+        plant_locked_fifo,
+        os.mkdir,
+        plant_socket,
+        plant_locked_file,
+    ],
+)
+def test_hashing_an_unsafe_artifact_is_an_error(task_dir, outside, no_hang, plant):
+    (task_dir / "artifacts/review.md").unlink()
+    plant(task_dir / "artifacts/review.md")
+    with pytest.raises(OSError):
+        hash_artifacts(task_dir, CLASS_OUTPUTS)
+    # Only a named file has to be safe.
+    safe = {"review.json": CLASS_OUTPUTS["review.json"]}
+    assert hash_artifacts(task_dir, safe) == hashes(safe)
+
+
+@pytest.mark.parametrize("kind", ["link", "dangling link", "file"])
+@pytest.mark.parametrize("name", ["task", "task/artifacts"])
+def test_hashing_in_what_is_no_real_folder_is_an_error(task_dir, name, kind):
+    path = task_dir.parent / name
+    moved = path.rename(task_dir.parent / "moved")
+    if kind == "file":
+        path.write_bytes(b"not a folder")
+    else:
+        path.symlink_to(moved if kind == "link" else "nowhere")
+    with pytest.raises(OSError):
+        hash_artifacts(task_dir, CLASS_OUTPUTS)
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../run/prompt.md", "/etc/hostname"])
+def test_a_name_that_is_no_plain_file_name_is_refused_before_hashing(task_dir, name):
+    # Opening this one would be an OSError.
+    (task_dir / "artifacts/folder").mkdir()
+    with pytest.raises(ValueError, match="plain file name"):
+        hash_artifacts(task_dir, ["folder", name])

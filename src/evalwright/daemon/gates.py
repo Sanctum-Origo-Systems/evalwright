@@ -4,31 +4,67 @@ import base64
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
+from pathlib import Path
 
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskState
 from evalwright.security import signing
 from evalwright.store.repo import SqliteStore, append_audit, apply_transition, transaction
+from evalwright.worker.folders import RUNNER_FILES, hash_artifacts
 
 MAX_AGE_SECONDS = 300
 """How far a payload's ``ts`` may be from now, in either direction."""
 
 _KIND = "gate_decision"
 _COMMON_FIELDS = {"v", "kind", "key_id", "nonce", "ts"}  # every kind has these
-_FIELDS = _COMMON_FIELDS | {"gate_id", "task_id", "decision", "note_sha256"}
+_FIELDS = _COMMON_FIELDS | {"gate_id", "task_id", "decision", "note_sha256", "artifacts"}
 _DECISIONS = ("accepted", "edited", "rejected")
 _DECIDABLE = ("open", "tampered")
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
 
 
+def gate_artifacts(conn: sqlite3.Connection, attempt_id: int) -> dict[str, str]:
+    """The path and sha256 of each class output in the attempt's evidence.
+
+    These are the files its gate is about. The runner's own files are left out.
+    """
+    evidence = conn.execute(
+        "SELECT path, sha256 FROM evidence_files WHERE attempt_id = ? ORDER BY path", (attempt_id,)
+    )
+    return {path: sha256 for path, sha256 in evidence if path not in RUNNER_FILES}
+
+
+def files_match(task_dir: Path, artifacts: Mapping[str, str], *, purged: bool) -> bool:
+    """Whether the files in the task's ``artifacts/`` are as signed: each path with its sha256.
+
+    Only a purged task's files may be missing. One that is still there must match. A bad name or
+    an unsafe file is False, never an error.
+    """
+    try:
+        found = hash_artifacts(task_dir, artifacts)
+    except (OSError, ValueError):
+        return False
+    if not purged and len(found) != len(artifacts):
+        return False
+    return all(artifacts[name] == sha256 for name, sha256 in found.items())
+
+
 def decide(
-    store: SqliteStore, clock: Clock, public_key: str, payload: bytes, signature: bytes
+    store: SqliteStore,
+    clock: Clock,
+    public_key: str,
+    payload: bytes,
+    signature: bytes,
+    *,
+    home: Path,
 ) -> None:
     """Apply a signed ``gate_decision``: the gate becomes ``decided`` and its task ``done``.
 
     ``public_key`` is in the config form, ``ed25519:<base64>``. ``payload`` is the canonical JSON
-    exactly as signed and ``signature`` its raw Ed25519 signature.
+    exactly as signed and ``signature`` its raw Ed25519 signature. ``home`` is the evalwright home,
+    which has the task folders.
 
     The checks run in this order. A refusal writes one ``refused`` audit row and nothing else, so
     its nonce can still be used.
@@ -39,15 +75,19 @@ def decide(
     3. ``REPLAY``: the nonce belongs to a stored approval.
     4. ``INVALID_STATE``: not a gate decision, or a malformed one.
     5. ``NOT_FOUND`` for an unknown gate or task. ``INVALID_STATE`` if the gate isn't the task's
-       or can't be decided, or if the task is purged or not in ``waiting_gate``.
+       or can't be decided, or if the task is purged or not in ``waiting_gate``. Also if
+       ``artifacts`` doesn't name exactly the gate's artifacts, or doesn't match their files or,
+       for ``accepted``, the evidence.
     """
     now = clock.now()
     try:
         # The checks are in the transaction too, so nothing can change between them and the writes.
+        # The files are read in it as well, so a purge can't start halfway.
         with transaction(store.conn):
             fields = _verified_fields(public_key, payload, signature)
             _check_fields(store.conn, fields, now)
             attempt_id = _check_gate(store, fields["gate_id"], fields["task_id"])
+            _check_artifacts(store.conn, fields, home, attempt_id)
             _write(store.conn, fields, payload, signature, attempt_id=attempt_id, at=now)
     except EvalwrightError as refusal:
         with transaction(store.conn):
@@ -106,12 +146,17 @@ def _check_fields(conn: sqlite3.Connection, fields: dict[str, object], now: int)
         raise EvalwrightError(ErrorCode.INVALID_STATE, "the payload is not a gate decision")
     if not has_nonce or not _is_hex(fields.get("note_sha256"), 64):
         raise EvalwrightError(ErrorCode.INVALID_STATE, "nonce or note_sha256 is malformed")
+    artifacts = fields.get("artifacts")
+    if not isinstance(artifacts, dict) or not artifacts:
+        raise EvalwrightError(ErrorCode.INVALID_STATE, "artifacts names no files")
+    if not all(_is_sha256(value) for value in artifacts.values()):
+        raise EvalwrightError(ErrorCode.INVALID_STATE, "a hash in artifacts is malformed")
 
 
 def _check_gate(store: SqliteStore, gate_id: object, task_id: object) -> int:
-    """Check 5, except for the task's state, and the ID of the gate's attempt.
+    """Check 5 for the gate and its task. Returns the ID of the gate's attempt.
 
-    ``apply_transition`` checks the state.
+    ``_check_artifacts`` checks the files, and ``apply_transition`` the task's state.
     """
     if not _is_id(gate_id) or not _is_id(task_id):
         raise EvalwrightError(ErrorCode.NOT_FOUND, "there is no such gate or task")
@@ -130,6 +175,28 @@ def _check_gate(store: SqliteStore, gate_id: object, task_id: object) -> int:
     if task.purged_at is not None:
         raise EvalwrightError(ErrorCode.INVALID_STATE, f"task {task_id} was purged")
     return attempt_id
+
+
+def _check_artifacts(
+    conn: sqlite3.Connection, fields: dict[str, object], home: Path, attempt_id: int
+) -> None:
+    """The rest of check 5: the signed hashes are those of the gate's artifacts.
+
+    No message holds a path or a hash from the payload.
+    """
+    signed, evidence = fields["artifacts"], gate_artifacts(conn, attempt_id)
+    if signed.keys() != evidence.keys():
+        message = "the payload does not name exactly the gate's artifacts"
+        raise EvalwrightError(ErrorCode.INVALID_STATE, message)
+    if fields["decision"] == "accepted" and signed != evidence:
+        raise EvalwrightError(
+            ErrorCode.INVALID_STATE,
+            "the draft was changed after the attempt",
+            {"hint": "approve a changed draft with --edited"},
+        )
+    if not files_match(home / "tasks" / str(fields["task_id"]), signed, purged=False):
+        message = "the files are not the ones that were signed"
+        raise EvalwrightError(ErrorCode.INVALID_STATE, message)
 
 
 def _write(
@@ -180,6 +247,11 @@ def _write(
 
 def _is_hex(value: object, length: int) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(f"[0-9a-fA-F]{{{length}}}", value))
+
+
+def _is_sha256(value: object) -> bool:
+    """Whether it is a sha256 as the store writes one, in lower case."""
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
 
 
 def _is_id(value: object) -> bool:
