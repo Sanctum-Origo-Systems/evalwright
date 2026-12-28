@@ -21,11 +21,12 @@ from evalwright.cli.client import ClientError, call
 from evalwright.config.load import Config, load
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import TaskLabel
+from evalwright.core.types import IdentityKind, TaskLabel
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.preflight import Preflight
 from evalwright.daemon.scheduler import Scheduler
+from evalwright.daemon.scopes import SCOPES
 from evalwright.daemon.server import Daemon
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
@@ -38,6 +39,7 @@ _METHODS = {
 
 _START_LIMIT_S = 5
 _CALL_LIMIT_S = 5
+_STOP_LIMIT_S = 5
 
 
 def probe_bridge_token(clock: Clock) -> dict[str, str | None]:
@@ -46,15 +48,18 @@ def probe_bridge_token(clock: Clock) -> dict[str, str | None]:
     A reason is the first of these that fits:
 
     - ``daemon_down``: the temporary daemon didn't start or answer.
-    - ``bad_target``: the token can't make the call it is for, or the attempt or its lease isn't
-      there, so a refusal would show nothing.
+    - ``bad_target``: the token can't make the call it is for, the attempt or its lease isn't
+      there, or the method isn't one that a runner token may call, so a refusal would show nothing.
     - ``effect``: the call changed the attempt or its lease, or removed one of them.
     - ``allowed``: the call was accepted.
     - ``tool_error``: it failed with anything but ``FORBIDDEN_SCOPE``.
 
-    The daemon, its thread and its home are gone when this returns or raises. Don't call it in a
-    process that serves a daemon: the RPC methods are registered for the whole process, and the
-    temporary daemon registers its own.
+    The daemon, its thread and its home are gone when this returns or raises. Only a thread that is
+    stuck is left behind, after a few seconds: it can't keep the process alive. An error while the
+    home is set up is raised.
+
+    Don't call it in a process that serves a daemon: the RPC methods are registered for the whole
+    process, and the temporary daemon registers its own.
     """
     # Not the default folder for temporary files: on macOS a socket path in it is too long.
     with tempfile.TemporaryDirectory(prefix="ew", dir="/tmp") as folder:
@@ -88,7 +93,8 @@ class _Attempt:
         why_after = self._why_unusable()
         if why_before is not None:
             return why_before
-        if None in before:
+        # The daemon refuses a token any name outside its scope, also one that no daemon has.
+        if None in before or method not in SCOPES[IdentityKind.WORKER]:
             return "bad_target"
         # Before ``why_after``: a finish that got through ends the attempt and its token with it.
         if after != before:
@@ -160,8 +166,11 @@ def _start_attempt(conn: sqlite3.Connection, clock: Clock, config: Config) -> _A
 
 @contextmanager
 def _serving(config: Config, clock: Clock) -> Iterator[bool]:
-    """Serve in a thread until the block ends. Yields whether the daemon has started."""
-    made: Future[Daemon | None] = Future()
+    """Serve in a thread until the block ends. Yields whether the daemon has started.
+
+    A thread that doesn't end within ``_STOP_LIMIT_S`` is left behind.
+    """
+    made: Future[Daemon] = Future()
     ready: Future[bool] = Future()
 
     def serve() -> None:
@@ -174,9 +183,8 @@ def _serving(config: Config, clock: Clock) -> Iterator[bool]:
         except (DaemonStartError, EvalwrightError, OSError, sqlite3.Error):
             pass  # it didn't start, or its calls get no answer: both are reported as daemon_down
         finally:
-            for future, default in ((made, None), (ready, False)):
-                if not future.done():
-                    future.set_result(default)
+            if not ready.done():
+                ready.set_result(False)
 
     thread = threading.Thread(target=serve, name="evalwright-bridge-probe", daemon=True)
     try:
@@ -188,7 +196,7 @@ def _serving(config: Config, clock: Clock) -> Iterator[bool]:
         yield started
     finally:
         if thread.ident is not None:  # it has been started
-            daemon = made.result()
-            if daemon is not None:
-                daemon.shutdown()
-            thread.join()
+            # Now, or as soon as there is a daemon: waiting for one could take for ever.
+            made.add_done_callback(lambda made: made.result().shutdown())
+            # A Ctrl-C in ``ready.result`` can leave its lock held, which blocks the thread.
+            thread.join(_STOP_LIMIT_S)

@@ -19,10 +19,12 @@ from evalwright.cli.client import ClientError, DaemonNotRunningError
 from evalwright.config.load import load, socket_path_ok
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.core.types import IdentityKind
 from evalwright.daemon import bridge_probe, listener, rpc
 from evalwright.daemon.bridge_probe import probe_bridge_token
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.listener import DaemonStartError
+from evalwright.daemon.scopes import SCOPES
 from evalwright.daemon.server import Daemon
 from evalwright.store import db
 
@@ -314,6 +316,17 @@ def test_a_missing_row_is_a_bad_target(watched, table):
 
 
 @both_methods
+def test_a_method_that_no_runner_token_may_call_is_a_bad_target(
+    watched, monkeypatch, method, other
+):
+    scope = SCOPES[IdentityKind.WORKER]
+    assert method in scope
+    monkeypatch.setitem(SCOPES, IdentityKind.WORKER, scope - {method})
+    assert probe() == {NAMES[method]: "bad_target", other: None}
+    assert watched.codes(method) == ["FORBIDDEN_SCOPE"]  # refused all the same
+
+
+@both_methods
 @pytest.mark.parametrize(
     "sql",
     [
@@ -386,6 +399,92 @@ def test_a_daemon_that_is_not_ready_in_time_is_down(watched, monkeypatch):
     monkeypatch.setattr(Daemon, "shutdown", shutdown)
     monkeypatch.setattr(bridge_probe, "_START_LIMIT_S", 0)
     assert probe() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+
+
+def probe_in_time():
+    """What the probe returns. One that never ends fails the test instead of blocking it."""
+    results = []
+    thread = threading.Thread(target=lambda: results.append(probe()), daemon=True)
+    thread.start()
+    thread.join(WAIT_SECONDS)
+    assert results, "the probe didn't return"
+    return results[0]
+
+
+def end_the_stuck_thread():
+    """Wait for the thread that the probe left behind, which must be there and may end now."""
+    [thread] = [t for t in threading.enumerate() if t.name == "evalwright-bridge-probe"]
+    thread.join(WAIT_SECONDS)
+    assert not thread.is_alive()
+
+
+def stub_the_threads_database(monkeypatch, wait=lambda: None):
+    """Keep the daemon's thread off the disk, so that it can't race with the folder's removal."""
+    real = db.connect
+
+    def connect(path):
+        if threading.current_thread().name != "evalwright-bridge-probe":
+            return real(path)
+        wait()
+        return sqlite3.connect(":memory:")
+
+    monkeypatch.setattr(db, "connect", connect)
+
+
+def test_a_bind_that_never_returns_does_not_block_the_end(watched, folders, monkeypatch):
+    release = threading.Event()
+
+    def bind(path):
+        release.wait(WAIT_SECONDS)
+        raise DaemonStartError("cannot bind")
+
+    stub_the_threads_database(monkeypatch)
+    monkeypatch.setattr("evalwright.daemon.server.bind_listener", bind)
+    monkeypatch.setattr(bridge_probe, "_START_LIMIT_S", 0.01)
+    monkeypatch.setattr(bridge_probe, "_STOP_LIMIT_S", 0.01)
+    try:
+        assert probe_in_time() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+        assert [folder.exists() for folder in folders] == [False]
+    finally:
+        release.set()
+    end_the_stuck_thread()
+
+
+def test_a_daemon_that_is_made_after_the_end_is_shut_down(watched, folders, monkeypatch):
+    release = threading.Event()
+    stopped = []
+    real_shutdown = Daemon.shutdown
+
+    def shutdown(self):
+        stopped.append(threading.current_thread().name)
+        real_shutdown(self)
+
+    stub_the_threads_database(monkeypatch, lambda: release.wait(WAIT_SECONDS))
+    monkeypatch.setattr(Daemon, "shutdown", shutdown)
+    monkeypatch.setattr(bridge_probe, "_START_LIMIT_S", 0.01)
+    monkeypatch.setattr(bridge_probe, "_STOP_LIMIT_S", 0.01)
+    try:
+        assert probe_in_time() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+        assert [folder.exists() for folder in folders] == [False]
+        assert stopped == []
+    finally:
+        release.set()
+    end_the_stuck_thread()
+    assert stopped == ["evalwright-bridge-probe"]
+
+
+def test_a_daemon_that_does_not_stop_keeps_the_results(watched, folders, monkeypatch):
+    daemons = []
+    real_shutdown = Daemon.shutdown
+    monkeypatch.setattr(Daemon, "shutdown", lambda self: daemons.append(self))
+    monkeypatch.setattr(bridge_probe, "_STOP_LIMIT_S", 0.01)
+    try:
+        assert probe_in_time() == {FINISH: None, HEARTBEAT: None}
+        assert [folder.exists() for folder in folders] == [False]
+    finally:
+        for daemon in daemons:
+            real_shutdown(daemon)
+    end_the_stuck_thread()
 
 
 def test_a_daemon_that_stops_answering_is_down(watched):

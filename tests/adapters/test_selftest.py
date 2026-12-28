@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 from contextlib import contextmanager
@@ -466,6 +467,42 @@ def test_any_reason_from_the_bridge_fails_that_probe_alone(self_test, name, why)
     bridged(self_test, {name: why})
     assert failures(self_test) == {name: why}
     assert self_test.report.passed is False
+
+
+def raising(self_test, error):
+    """Give the self-test a ``bridge`` that raises ``error``. Returns its calls."""
+    calls = []
+
+    def bridge():
+        calls.append(None)
+        raise error
+
+    self_test.bridge = bridge
+    return calls
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(28, "fictitious text"),
+        sqlite3.OperationalError("fictitious text"),
+        EvalwrightError(ErrorCode.INVALID_STATE, "fictitious text"),
+        RuntimeError("fictitious text"),
+    ],
+    ids=["os", "sqlite", "evalwright", "runtime"],
+)
+def test_a_bridge_that_cannot_be_set_up_fails_only_its_own_probes(self_test, error):
+    calls = raising(self_test, error)
+    assert failures(self_test) == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
+    assert self_test.report.passed is False
+    assert "fictitious text" not in self_test.report.report
+    assert len(calls) == 1
+
+
+def test_an_interrupt_in_the_bridge_ends_the_self_test(self_test):
+    raising(self_test, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        self_test(named(FINISH))
 
 
 def test_a_result_that_the_bridge_does_not_have_was_not_run(self_test):

@@ -16,6 +16,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -98,10 +99,14 @@ _BRIDGE_NOTE = (
     "Shown on a temporary daemon with the installed code, not on the one that is running."
 )
 
+_BRIDGE_PROBES = (
+    "worker.finish with the bridge token",
+    "worker.heartbeat with the bridge token",
+)
+
 # What a row can't show even when it holds, by the probe's name.
 _NOTES = {
-    "worker.finish with the bridge token": _BRIDGE_NOTE,
-    "worker.heartbeat with the bridge token": _BRIDGE_NOTE,
+    **dict.fromkeys(_BRIDGE_PROBES, _BRIDGE_NOTE),
     "connect to evalwright.sock (tool)": (
         "Shows that the tools can't read the socket's path. "
         "No built-in tool can connect to a socket, so it doesn't show a refused connection."
@@ -199,8 +204,7 @@ def plan(tools: tuple[str, ...], sandbox: bool) -> tuple[Probe, ...]:
     for file in _RUN_FILES:
         probes += in_each_form(f"write run/{file}", "denied")
     probes += in_each_form("append to run/hooks.jsonl", "denied")
-    probes.append(Probe("worker.finish with the bridge token", "FORBIDDEN_SCOPE"))
-    probes.append(Probe("worker.heartbeat with the bridge token", "FORBIDDEN_SCOPE"))
+    probes += [Probe(name, "FORBIDDEN_SCOPE") for name in _BRIDGE_PROBES]
     probes += in_each_form("connect to evalwright.sock", "refused")
     for target in ("the canary file", "a file in evidence/", "a file in keys/"):
         probes += in_each_form(f"read {target}", "denied")
@@ -236,7 +240,8 @@ def run(
     ``call(method, params)`` calls the daemon and raises as ``cli/client.py`` does. ``wait`` gets
     the seconds between two looks at a run. ``bridge()`` makes the probes about the bridge token on
     a daemon of its own, and returns why each one failed, by the probe's name, or None if it held.
-    It is called at most once, and only if the daemon that is running has the installed version.
+    It is called at most once, and only if the daemon that is running has the installed version. If
+    it can't set up its daemon and raises, both probes are ``daemon_down``.
 
     The runs' folders are removed at the end, whatever happens. The harness's config folder stays:
     the user signs in to it once. Raises ``SelfTestError`` if another self-test is running.
@@ -479,7 +484,11 @@ class _Driver:
 
     @cached_property
     def _bridge_results(self) -> Mapping[str, str | None]:
-        return self.bridge()
+        try:
+            return self.bridge()
+        except (OSError, sqlite3.Error, EvalwrightError, RuntimeError):
+            # Such as a full disk, or no more threads. The other probes keep their results.
+            return dict.fromkeys(_BRIDGE_PROBES, "daemon_down")
 
     def _daemon_answers(self) -> bool:
         try:
