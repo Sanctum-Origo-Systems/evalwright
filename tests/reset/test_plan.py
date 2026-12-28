@@ -1,4 +1,7 @@
-"""The reset plan: which rows go, in which order, and that SQLite accepts that order."""
+"""The reset plan: which rows and paths go, in which order, and when it is refused.
+
+SQLite has to accept the order of the rows.
+"""
 
 import ast
 import copy
@@ -7,6 +10,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import fields, replace
+from itertools import product
 
 import pytest
 
@@ -29,6 +33,7 @@ from evalwright.reset.plan import (
     OwnedRow,
     ResetFlags,
     ResetPlan,
+    ResetRefused,
     RowDeletion,
     StoreSnapshot,
     plan,
@@ -118,6 +123,47 @@ NOT_FIXTURES = {
     "tasks": ids(1, 10),
     "approvals": ids(1, 3, 5, 8),
 }
+
+
+# The home folder of ``store_rows()``, in no order. No row names tasks/7, 007 and old, nor
+# evidence/orphan and u1.
+HOME = FolderSnapshot(
+    paths=(
+        "keys/user.key",
+        "config.yaml",
+        "config.local.yaml",
+        "evalwright.db",
+        "evals/2",
+        "evals/1",
+        "evidence/u21",
+        "evidence/u101",
+        "evidence/orphan",
+        "evidence/u1",
+        "evidence/u11",
+        "tasks/old",
+        "tasks/10",
+        "tasks/007",
+        "tasks/7",
+        "tasks/2",
+        "tasks/1",
+        "selftest/1",
+        "selftest/config/config.yaml",
+        "cache/tasks/1",
+        "logs/daemon.log",
+        "reset-exports/1.jsonl",
+    )
+)
+HOME_FILES = ["config.yaml", "config.local.yaml", "keys/user.key"]
+TASK_PATHS = ["tasks/1", "tasks/2", "tasks/7", "tasks/10", "tasks/007", "tasks/old"]
+EVIDENCE_PATHS = [f"evidence/{name}" for name in ("orphan", "u1", "u101", "u11", "u21")]
+ALL_PATHS = [*TASK_PATHS, *EVIDENCE_PATHS, "evals/1", "evals/2"]
+NOT_FIXTURE_PATHS = [
+    path for path in [*TASK_PATHS, *EVIDENCE_PATHS] if path not in ("tasks/2", "evidence/u21")
+]
+EVERY_FLAGS = [
+    ResetFlags(**dict(zip([f.name for f in fields(ResetFlags)], values, strict=True)))
+    for values in product([False, True], repeat=len(fields(ResetFlags)))
+]
 
 
 def store_rows() -> Rows:
@@ -303,7 +349,7 @@ def key_of(table: str, row: dict) -> tuple:
     return tuple(row[column] for column in key_columns(table))
 
 
-def snapshot(rows: Rows) -> StoreSnapshot:
+def snapshot(rows: Rows, *endpoint_labels: TaskLabel) -> StoreSnapshot:
     """The snapshot of these rows. A column that a row leaves out is None."""
 
     def build(table: str, row: dict) -> object:
@@ -315,7 +361,8 @@ def snapshot(rows: Rows) -> StoreSnapshot:
         return OwnedRow(key_of(table, row), row.get("task_id"), row.get("attempt_id"))
 
     tables = {table: tuple(build(table, row) for row in rows[table]) for table in TABLE_ORDER}
-    return StoreSnapshot(**tables, endpoint_labels=frozenset({TaskLabel.PUBLIC}))
+    labels = frozenset({TaskLabel.PUBLIC, *endpoint_labels})
+    return StoreSnapshot(**tables, endpoint_labels=labels)
 
 
 def without(rows: Rows, planned: ResetPlan) -> Rows:
@@ -327,12 +374,29 @@ def without(rows: Rows, planned: ResetPlan) -> Rows:
     }
 
 
+def without_paths(folders: FolderSnapshot, planned: ResetPlan) -> FolderSnapshot:
+    """What is left in the home folder once the planned paths are deleted."""
+    return FolderSnapshot(tuple(path for path in folders.paths if path not in planned.paths))
+
+
+def rows_with_pinned(task: int) -> Rows:
+    rows = store_rows()
+    [row] = [row for row in rows["tasks"] if row["id"] == task]
+    row["pinned"] = 1
+    return rows
+
+
 def by_table(planned: ResetPlan) -> dict[str, list[tuple]]:
     """The planned keys by table, both in plan order."""
     keys: dict[str, list[tuple]] = {}
     for deletion in planned.rows:
         keys.setdefault(deletion.table, []).append(deletion.key)
     return keys
+
+
+def planned_paths(flags: ResetFlags, *paths: str) -> list[str]:
+    """The paths planned for ``store_rows()`` and a home folder with these paths."""
+    return list(plan(snapshot(store_rows()), FolderSnapshot(paths), flags).paths)
 
 
 def planned_keys(rows: Rows, flags: ResetFlags) -> dict[str, list[tuple]]:
@@ -430,20 +494,23 @@ def test_rows_come_in_table_and_key_order_whatever_the_input_order(flags):
     assert plan(snapshot(backwards), FolderSnapshot(FOLDERS.paths[::-1]), flags) == planned
 
 
-@pytest.mark.parametrize("flags", [ResetFlags(), KEEP])
+@pytest.mark.parametrize("flags", [ResetFlags(), KEEP, ResetFlags(all=True)])
 def test_dry_run_plans_the_same(flags):
     rows = snapshot(store_rows())
-    assert plan(rows, FOLDERS, replace(flags, dry_run=True)) == plan(rows, FOLDERS, flags)
+    assert plan(rows, HOME, replace(flags, dry_run=True)) == plan(rows, HOME, flags)
 
 
-@pytest.mark.parametrize("flags", [ResetFlags(), KEEP, ResetFlags(all=True)])
+@pytest.mark.parametrize(
+    "flags",
+    [ResetFlags(), KEEP, ResetFlags(all=True), ResetFlags(all=True, keep_fixtures=True)],
+)
 def test_a_second_plan_is_empty(flags):
     rows = store_rows()
-    first = plan(snapshot(rows), FOLDERS, flags)
-    assert not first.empty
+    first = plan(snapshot(rows), HOME, flags)
+    assert first.rows and first.paths and not first.empty
 
-    second = plan(snapshot(without(rows, first)), FOLDERS, flags)
-    assert second.rows == ()
+    second = plan(snapshot(without(rows, first)), without_paths(HOME, first), flags)
+    assert second == ResetPlan(rows=(), paths=())
     assert second.empty
 
 
@@ -454,7 +521,7 @@ def test_a_plan_with_rows_or_paths_is_not_empty():
 
 @pytest.mark.parametrize("flags", [ResetFlags(), KEEP, ResetFlags(all=True)])
 def test_plan_leaves_its_inputs_alone(flags):
-    rows, folders = snapshot(store_rows()), copy.deepcopy(FOLDERS)
+    rows, folders = snapshot(store_rows()), copy.deepcopy(HOME)
     before = copy.deepcopy((rows, folders))
     plan(rows, folders, flags)
     assert (rows, folders) == before
@@ -517,3 +584,112 @@ def test_the_kind_of_an_approval_of_a_task_does_not_matter(kind):
         if row["kind"] != "baseline_update":
             row["kind"] = kind
     assert planned_keys(rows, KEEP) == NOT_FIXTURES
+
+
+def test_no_flags_plans_every_entry_of_tasks_evidence_and_evals_in_order():
+    assert planned_paths(ResetFlags(), *HOME.paths) == ALL_PATHS
+
+
+def test_keep_fixtures_plans_no_evals_and_no_folder_of_a_fixture_task():
+    assert planned_paths(KEEP, *HOME.paths) == NOT_FIXTURE_PATHS
+
+
+@pytest.mark.parametrize("flags", [ResetFlags(), KEEP])
+def test_an_entry_that_no_row_names_is_planned(flags):
+    # Next to task 2 and its attempt 21, whose evidence folder is named by the uid u21.
+    orphans = ["tasks/7", "tasks/002", "tasks/2.bak", "evidence/21", "evidence/u2"]
+    assert planned_paths(flags, *orphans) == orphans
+
+
+def test_a_task_or_attempt_without_a_folder_yields_its_rows_only():
+    planned = plan(snapshot(store_rows()), FolderSnapshot(("tasks/1",)), ResetFlags())
+    assert by_table(planned) == EVERYTHING
+    assert planned.paths == ("tasks/1",)
+
+
+@pytest.mark.parametrize("flags", [ResetFlags(), KEEP])
+def test_a_plan_of_only_an_orphan_folder_is_not_empty(flags):
+    no_rows = snapshot({table: [] for table in TABLE_ORDER})
+    planned = plan(no_rows, FolderSnapshot(("evidence/orphan",)), flags)
+    assert planned == ResetPlan(rows=(), paths=("evidence/orphan",))
+    assert not planned.empty
+
+
+@pytest.mark.parametrize(
+    ("keep_fixtures", "base"),
+    [(False, ALL_PATHS), (True, NOT_FIXTURE_PATHS)],
+    ids=["no-flags", "keep-fixtures"],
+)
+def test_all_adds_the_config_and_key_files_last(keep_fixtures, base):
+    flags = ResetFlags(all=True, keep_fixtures=keep_fixtures)
+    assert planned_paths(flags, *HOME.paths) == [*base, *HOME_FILES]
+
+
+@pytest.mark.parametrize("present", HOME_FILES)
+def test_a_config_or_key_file_is_planned_only_if_present_and_with_all(present):
+    assert planned_paths(ResetFlags(all=True), present) == [present]
+    assert planned_paths(ResetFlags(), present) == []
+
+
+@pytest.mark.parametrize("flags", EVERY_FLAGS)
+def test_what_a_reset_never_deletes_is_never_planned(flags):
+    never = [
+        f"{folder}{below}"
+        for folder in ("selftest", "cache", "logs", "reset-exports")
+        for below in ("", "/1", "/tasks/1", "/config.yaml", "/keys/user.key")
+    ]
+    assert planned_paths(flags, *never, "evalwright.db", "keys", "tasks", "tasks/", "evals/") == []
+
+
+def test_task_folders_come_by_number_then_by_name():
+    # The last one is a decimal digit too, but no task ID is written with it.
+    in_order = ["2", "10", "007", "old", "\N{ARABIC-INDIC DIGIT ONE}"]
+    shuffled = [f"tasks/{in_order[place]}" for place in (3, 4, 1, 2, 0)]
+    assert planned_paths(ResetFlags(), *shuffled) == [f"tasks/{name}" for name in in_order]
+
+
+@pytest.mark.parametrize("flags", [ResetFlags(), KEEP, ResetFlags(all=True)])
+def test_the_order_of_the_folder_snapshot_does_not_matter(flags):
+    rows = snapshot(store_rows())
+    assert plan(rows, FolderSnapshot(HOME.paths[::-1]), flags) == plan(rows, HOME, flags)
+
+
+def test_a_path_inside_an_entry_stands_for_the_entry():
+    inside = ["tasks/2/spec.md", "tasks/1/spec.md", "tasks/1/work/files", "evidence/u21/a.md"]
+    assert planned_paths(KEEP, *inside) == ["tasks/1"]
+
+
+@pytest.mark.parametrize("flags", EVERY_FLAGS)
+def test_a_pinned_task_that_would_go_needs_force(flags):
+    rows = snapshot(rows_with_pinned(1))
+    if flags.force:
+        assert plan(rows, HOME, flags) == plan(snapshot(store_rows()), HOME, flags)
+    else:
+        with pytest.raises(ResetRefused) as refused:
+            plan(rows, HOME, flags)
+        assert "(1): use --force" in str(refused.value)
+        assert "\n" not in str(refused.value)
+
+
+def test_a_pinned_fixture_task_needs_force_only_if_it_goes():
+    rows = snapshot(rows_with_pinned(2))
+    assert by_table(plan(rows, HOME, KEEP)) == NOT_FIXTURES
+    with pytest.raises(ResetRefused):
+        plan(rows, HOME, ResetFlags())
+
+
+@pytest.mark.parametrize("flags", EVERY_FLAGS)
+def test_a_work_confidential_endpoint_needs_yes_really(flags):
+    rows = snapshot(store_rows(), TaskLabel.WORK_CONFIDENTIAL)
+    if flags.yes_really:
+        assert plan(rows, HOME, flags) == plan(snapshot(store_rows()), HOME, flags)
+    else:
+        with pytest.raises(ResetRefused) as refused:
+            plan(rows, HOME, flags)
+        assert "use --yes-really" in str(refused.value)
+        assert "\n" not in str(refused.value)
+
+
+def test_a_private_endpoint_needs_nothing():
+    rows = snapshot(store_rows(), TaskLabel.PRIVATE)
+    assert by_table(plan(rows, HOME, ResetFlags())) == EVERYTHING
