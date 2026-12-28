@@ -348,9 +348,15 @@ def test_a_link_or_submodule_is_a_part_of_a_repository(repo, write, commands, de
     _assert_only_listed(commands, commit, dest)
 
 
-def test_a_repository_in_two_spellings_of_a_folder_is_refused(repo, write, commands, dest):
-    """A disk that ignores letter case makes one folder of them."""
-    commit = _nested(repo, "A/HEAD", "a/objects/x", "a/refs/x")
+@pytest.mark.parametrize(
+    ("one", "other"), [("A", "a"), ("caf\u00e9", "cafe\u0301"), ("CAF\u00c9", "cafe\u0301")]
+)
+@pytest.mark.parametrize("rest", [["objects/x", "refs/x"], ["commondir"]])
+def test_a_repository_in_two_spellings_of_a_folder_is_refused(
+    repo, write, commands, dest, one, other, rest
+):
+    """A disk that ignores letter case and Unicode form, as on a Mac, makes one folder of them."""
+    commit = _nested(repo, f"{one}/HEAD", *(f"{other}/{name}" for name in rest))
     with _refuses("snapshot_unsafe", GIT_FOLDER_HINT):
         write(commit)
     _assert_only_listed(commands, commit, dest)

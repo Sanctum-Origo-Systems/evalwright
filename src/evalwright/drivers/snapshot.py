@@ -9,6 +9,7 @@ import contextlib
 import errno
 import os
 import tempfile
+import unicodedata
 from collections.abc import Iterator, Set
 from itertools import groupby
 from pathlib import Path
@@ -35,8 +36,9 @@ _IGNORED_BY_HFS = dict.fromkeys(
 
 
 def fold_name(name: str) -> str:
-    """``name`` without letter case and without the characters that an HFS+ disk ignores."""
-    return name.translate(_IGNORED_BY_HFS).casefold()
+    """``name`` without letter case, Unicode form and the characters that an HFS+ disk ignores."""
+    decomposed = unicodedata.normalize("NFD", name.translate(_IGNORED_BY_HFS))
+    return unicodedata.normalize("NFD", decomposed.casefold())
 
 
 def find_repository(names: Set[str]) -> Literal["entry", "folder"] | None:
