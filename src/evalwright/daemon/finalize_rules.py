@@ -26,6 +26,7 @@ _NOT_RETRYABLE_CODES = frozenset(
         ErrorCode.LABEL_BLOCKED.name,
         ErrorCode.PREFLIGHT_FAILED.name,
         ErrorCode.SANDBOX_OFF.name,
+        ErrorCode.SELFTEST_REQUIRED.name,
     }
 )
 
@@ -115,13 +116,15 @@ def decide_finish(
 def _fail_reason(reason: TerminalReason, code: str | None, caps_hit: str | None) -> str:
     """The ``fail_reason`` of a task whose last attempt ended like this.
 
-    Missing evidence and a sandbox that was off come before a cap. A cap comes before any other
-    code, since it alone rules out a retry.
+    Missing evidence, a sandbox that was off and a missing self-test come before a cap. A cap comes
+    before any other code, since it alone rules out a retry.
     """
     if code == ErrorCode.EVIDENCE_MISSING.name:
         return FailReason.EVIDENCE_MISSING
     if code == ErrorCode.SANDBOX_OFF.name:
         return FailReason.SANDBOX_OFF
+    if code == ErrorCode.SELFTEST_REQUIRED.name:  # the runner refused the harness's version
+        return FailReason.PREFLIGHT_FAILED
     if reason is TerminalReason.CANCELLED:  # only the runner says so: the task isn't cancelled
         return FailReason.CANCELLED
     if reason is TerminalReason.TIMEOUT or caps_hit == "wall_clock":

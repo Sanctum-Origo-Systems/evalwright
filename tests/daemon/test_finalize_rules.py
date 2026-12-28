@@ -33,6 +33,7 @@ NOT_RETRYABLE_CODES = {
     "LABEL_BLOCKED": "harness_exit",
     "PREFLIGHT_FAILED": "harness_exit",
     "SANDBOX_OFF": "sandbox_off",
+    "SELFTEST_REQUIRED": "preflight_failed",
 }
 
 

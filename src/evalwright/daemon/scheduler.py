@@ -60,8 +60,9 @@ class Scheduler:
 
     It works only while ``tick`` runs. The number of worker slots, the lease TTL and the home
     folder are those of ``config``. ``harness_version`` is called once for each dispatch, because
-    the harness may be updated between two of them. ``rng(n)`` returns ``n`` random bytes. It makes
-    the tokens as well as the attempt's ``uid``, so outside tests it must be
+    the harness may be updated between two of them. If the self-test check looked up another
+    version, the task fails as if that check had failed. ``rng(n)`` returns ``n`` random bytes. It
+    makes the tokens as well as the attempt's ``uid``, so outside tests it must be
     ``secrets.token_bytes``.
 
     ``stops_within(seconds)`` waits until the daemon is stopping, but no longer than that, and
@@ -145,16 +146,11 @@ class Scheduler:
 
         Returns whether the tick goes on: the attempt has started, or the task was cancelled.
         """
-        version, failure = "", self._run_preflight(task)
-        if failure is None:
-            try:
-                version = self._harness_version()  # outside a transaction: it starts a process
-            except Exception as error:
-                failure = _bug(error)
-        # Not in the handler: an error raised there would carry the dropped one with it.
-        if failure is not None:
-            return self._fail(task.id, failure)
-        return self._start_attempt(task.id, version)
+        result = self._run_preflight(task)
+        # Not in one of its handlers: an error raised there would carry the dropped one with it.
+        if isinstance(result, _Failure):
+            return self._fail(task.id, result)
+        return self._start_attempt(task.id, result)
 
     def _pick(self) -> Task | None:
         """Move the first runnable task to ``preflight``. None if there is none, or no free slot.
@@ -189,16 +185,26 @@ class Scheduler:
             )
             return self._store.get_task(task_id)
 
-    def _run_preflight(self, task: Task) -> _Failure | None:
-        """Run the checks, outside a transaction, and return why they failed, or None."""
+    def _run_preflight(self, task: Task) -> str | _Failure:
+        """Run the checks and then read the harness version, outside a transaction.
+
+        Returns the version, or why the task can't run with it.
+        """
         try:
-            self._preflight.run(task, self._home / "tasks" / str(task.id))
+            self_test = self._preflight.run(task, self._home / "tasks" / str(task.id))
         except EvalwrightError as error:
             check = (error.data or {}).get("check")
             return _Failure(error.code, check if isinstance(check, str) else None)
         except Exception as error:
             return _bug(error)
-        return None
+        try:
+            version = self._harness_version()  # it starts a process
+        except Exception as error:
+            return _bug(error)
+        # The harness may have updated itself since the check, such as during a slow fetch.
+        if self_test is not None and version != self_test.harness_version:
+            return _Failure(ErrorCode.SELFTEST_REQUIRED, self_test.name)
+        return version
 
     def _fail(self, task_id: int, failure: _Failure) -> bool:
         """Fail the task. Returns False, or True if it was cancelled and so is left alone.
