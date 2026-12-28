@@ -35,7 +35,10 @@ def fixture_driver() -> FixtureDriver:
 class TaskDaemon:
     """A daemon that is serving, seen from the test."""
 
-    def __init__(self, config: Config, conn: sqlite3.Connection, clock: FakeClock) -> None:
+    def __init__(
+        self, daemon: Daemon, config: Config, conn: sqlite3.Connection, clock: FakeClock
+    ) -> None:
+        self.daemon = daemon
         self.config = config
         self.conn = conn  # the test's own connection to the daemon's database
         self.clock = clock
@@ -68,11 +71,11 @@ class TaskDaemon:
 def serve(home: Path, *, drivers: Sequence[SourceDriver] | None = None) -> Iterator[TaskDaemon]:
     """Serve on ``home`` until the block ends, by default with only the fixture driver.
 
-    What the daemon registers is gone afterwards.
+    What the daemon registers is gone afterwards. The home stays, and can be served again.
     """
     config = load(home)
     clock = FakeClock(NOW)
-    (home / "tasks").mkdir()  # as ``evalwright init`` does
+    (home / "tasks").mkdir(exist_ok=True)  # as ``evalwright init`` does
     with (
         mock.patch.object(rpc, "_methods", dict(rpc._methods)),
         closing(db.connect(config.db_path())) as conn,
@@ -91,7 +94,8 @@ def serve(home: Path, *, drivers: Sequence[SourceDriver] | None = None) -> Itera
         thread.start()
         try:
             assert ready.wait(WAIT_SECONDS), "the daemon did not start"
-            yield TaskDaemon(config, conn, clock)
+            yield TaskDaemon(daemon, config, conn, clock)
         finally:
             daemon.shutdown()
             thread.join(WAIT_SECONDS)
+            assert not thread.is_alive(), "the daemon did not stop"

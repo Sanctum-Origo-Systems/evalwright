@@ -2,6 +2,8 @@
 
 import hashlib
 import inspect
+import os
+import shutil
 import sqlite3
 import stat
 from contextlib import closing
@@ -11,6 +13,7 @@ import pytest
 from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
 
 from evalwright.core.clock import FakeClock
+from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 from evalwright.daemon import tasks
 from evalwright.daemon.identities import issue_tokens
@@ -54,6 +57,24 @@ def _rows(daemon, sql):
     return daemon.conn.execute(sql).fetchall()
 
 
+def _stored_values(daemon):
+    """Every value in every table."""
+    names = [name for (name,) in _rows(daemon, "SELECT name FROM sqlite_master WHERE type='table'")]
+    assert {"tasks", "labels", "audit"} <= set(names)
+    return [
+        value for name in names for row in _rows(daemon, f"SELECT * FROM {name}") for value in row
+    ]
+
+
+def _entries(path):
+    """What is at ``path``: a file's bytes, a symlink's target or a folder's entries by name."""
+    if path.is_symlink():
+        return ("symlink", os.readlink(path))
+    if path.is_dir():
+        return {child.name: _entries(child) for child in path.iterdir()}
+    return path.read_bytes()
+
+
 def _folders(home):
     return sorted(path.name for path in (home / "tasks").iterdir())
 
@@ -90,6 +111,36 @@ def test_the_spec_is_a_file_that_the_row_points_to(daemon):
     assert stat.S_IMODE(spec.parent.stat().st_mode) == 0o700
 
 
+def test_only_the_owner_can_read_the_spec_whatever_the_umask(short_tmp, conn):
+    before = os.umask(0)
+    try:
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+    finally:
+        os.umask(before)
+    folder = short_tmp / "tasks" / "1"
+    assert stat.S_IMODE((folder / "spec.md").stat().st_mode) == 0o600
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+
+
+def test_the_spec_and_its_folders_are_synced_before_the_commit(short_tmp, conn, monkeypatch):
+    synced = []
+
+    def fsync(fd):
+        status = os.fstat(fd)
+        size = status.st_size if stat.S_ISREG(status.st_mode) else None
+        synced.append((status.st_ino, size, conn.in_transaction))
+
+    monkeypatch.setattr(tasks.os, "fsync", fsync)
+    tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": TEXT}, owner="user")
+
+    folder = short_tmp / "tasks" / "1"
+    assert synced == [
+        ((folder / "spec.md").stat().st_ino, len(TEXT.encode()), True),
+        (folder.stat().st_ino, None, True),
+        (folder.parent.stat().st_ino, None, True),
+    ]
+
+
 def test_without_a_text_the_spec_is_empty(daemon):
     task_id = daemon.call("task.add", **MR)["result"]["task_id"]
     assert (daemon.task_dir(task_id) / "spec.md").read_bytes() == b""
@@ -98,11 +149,7 @@ def test_without_a_text_the_spec_is_empty(daemon):
 
 def test_the_store_never_holds_the_text(daemon):
     daemon.call("task.add", **MR, text=TEXT)
-    names = [name for (name,) in _rows(daemon, "SELECT name FROM sqlite_master WHERE type='table'")]
-    assert {"tasks", "labels", "audit"} <= set(names)
-    values = [
-        value for name in names for row in _rows(daemon, f"SELECT * FROM {name}") for value in row
-    ]
+    values = _stored_values(daemon)
     assert FIXTURE_URL in values  # so the scan does see what was added
     assert [value for value in values if MARKER in str(value)] == []
 
@@ -126,6 +173,31 @@ def test_each_task_gets_its_own_folder(daemon):
     assert [(daemon.task_dir(i) / "spec.md").read_text() for i in ids] == ["a", "b"]
 
 
+def test_a_task_is_still_there_when_the_home_is_served_again(short_tmp):
+    with serve(short_tmp) as daemon:
+        first = daemon.call("task.add", **MR, text="a")["result"]["task_id"]
+    with serve(short_tmp) as daemon:
+        assert daemon.store.get_task(first).source == FIXTURE_URL
+        assert (daemon.task_dir(first) / "spec.md").read_text() == "a"
+        assert daemon.call("task.add", **MR)["result"]["task_id"] != first
+
+
+@pytest.mark.parametrize("partial", [None, b"", b"an older text, cut o"], ids=ascii)
+def test_a_leftover_folder_is_replaced(daemon, partial):
+    first = daemon.call("task.add", **MR)["result"]["task_id"]
+    leftover = daemon.task_dir(first + 1)
+    leftover.mkdir()
+    if partial is not None:
+        (leftover / "spec.md").write_bytes(partial)
+
+    result = daemon.call("task.add", **MR, text="new")["result"]
+
+    assert result == {"task_id": first + 1, "label": "public"}
+    assert _entries(leftover) == {"spec.md": b"new"}
+    assert stat.S_IMODE(leftover.stat().st_mode) == 0o700
+    assert daemon.store.get_task(first + 1).spec_sha256 == hashlib.sha256(b"new").hexdigest()
+
+
 @pytest.mark.parametrize("visibility", ["private", "unknown"])
 def test_a_source_not_proven_public_is_private(short_tmp, visibility):
     with serve(short_tmp, drivers=[_fake_driver(visibility)]) as daemon:
@@ -133,6 +205,31 @@ def test_a_source_not_proven_public_is_private(short_tmp, visibility):
         assert result["label"] == "private"
         assert _rows(daemon, "SELECT label FROM tasks") == [("private",)]
         assert _rows(daemon, "SELECT to_label, rule FROM labels") == [("private", "unknown")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError(MARKER),
+        EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": MARKER, "hint": MARKER}),
+    ],
+    ids=["bug", "evalwright-error"],
+)
+def test_a_driver_that_raises_makes_the_task_private(short_tmp, monkeypatch, capsys, error):
+    driver = _fake_driver("public")
+
+    def visibility(url):
+        raise error
+
+    monkeypatch.setattr(driver, "visibility", visibility)
+    with serve(short_tmp, drivers=[driver]) as daemon:
+        response = daemon.call("task.add", **MR | {"source": OTHER_URL})
+        assert response["result"]["label"] == "private"
+        assert _rows(daemon, "SELECT label FROM tasks") == [("private",)]
+        assert _rows(daemon, "SELECT to_label, rule FROM labels") == [("private", "unknown")]
+        assert MARKER not in str(response)
+        assert [value for value in _stored_values(daemon) if MARKER in str(value)] == []
+    assert MARKER not in capsys.readouterr().err
 
 
 def test_the_first_driver_that_handles_the_source_decides(short_tmp):
@@ -179,6 +276,57 @@ def test_a_missing_param_adds_nothing(daemon, missing):
     params = {name: value for name, value in MR.items() if name != missing}
     assert daemon.call("task.add", **params)["error"]["code"] == INVALID_PARAMS
     _assert_nothing_added(daemon)
+
+
+@pytest.mark.parametrize("key", ["label", "txt", f"{MARKER} key"])
+def test_an_unknown_param_is_refused_before_a_driver_is_asked(short_tmp, monkeypatch, key):
+    driver = _fake_driver("public")
+    asked = []
+    for name in ("handles", "visibility"):
+        monkeypatch.setattr(driver, name, asked.append)
+    with serve(short_tmp, drivers=[driver]) as daemon:
+        response = daemon.call("task.add", **MR | {"source": OTHER_URL, key: "private"})
+        assert response["error"]["code"] == INVALID_PARAMS
+        assert MARKER not in str(response)
+        _assert_nothing_added(daemon)
+        assert daemon.audit() == []
+    assert asked == []
+
+
+def _plant_a_spec_and_another_file(folder, target):
+    folder.mkdir()
+    (folder / "spec.md").write_bytes(b"old")
+    (folder / "notes.md").write_bytes(b"notes")
+
+
+def _plant_a_symlinked_spec(folder, target):
+    folder.mkdir()
+    (folder / "spec.md").symlink_to(target / "spec.md")
+
+
+def _plant_a_symlinked_folder(folder, target):
+    folder.symlink_to(target)
+
+
+@pytest.mark.parametrize(
+    "plant", [_plant_a_spec_and_another_file, _plant_a_symlinked_spec, _plant_a_symlinked_folder]
+)
+def test_what_is_not_a_leftover_is_left_alone(daemon, plant):
+    # The target looks just like a leftover, so code that follows the symlink would remove it.
+    target = daemon.config.home / "elsewhere"
+    target.mkdir()
+    (target / "spec.md").write_bytes(b"keep")
+    taken = daemon.task_dir(1)
+    plant(taken, target)
+    before = _entries(taken)
+
+    response = daemon.call("task.add", **MR, text=TEXT)
+
+    assert response["error"]["code"] == INVALID_STATE
+    assert _entries(taken) == before
+    assert _entries(target) == {"spec.md": b"keep"}
+    assert _rows(daemon, "SELECT * FROM tasks") == []
+    assert daemon.audit() == []
 
 
 def test_an_existing_folder_is_left_alone(daemon):
@@ -246,13 +394,50 @@ def test_a_failed_write_leaves_neither_rows_nor_a_folder(short_tmp, conn, table)
     assert _folders(short_tmp) == [str(added["task_id"])]
 
 
-def test_a_failed_commit_leaves_neither_rows_nor_a_folder(short_tmp, conn):
+def test_the_clean_up_after_a_failure_holds_the_write_lock(short_tmp, conn, monkeypatch):
+    conn.execute(
+        "CREATE TRIGGER fail BEFORE INSERT ON labels BEGIN SELECT RAISE(ABORT, 'planted'); END"
+    )
+    in_transaction = []
+    rmtree = shutil.rmtree
+
+    def recording_rmtree(*args, **kwargs):
+        in_transaction.append(conn.in_transaction)
+        rmtree(*args, **kwargs)
+
+    monkeypatch.setattr(tasks.shutil, "rmtree", recording_rmtree)
+    with pytest.raises(sqlite3.IntegrityError, match="planted"):
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+    assert in_transaction == [True]
+    assert _folders(short_tmp) == []
+
+
+def test_without_the_write_lock_the_folder_stays_for_the_next_task(short_tmp, conn):
+    # RAISE(ROLLBACK) ends the transaction by itself, as a full disk can.
+    conn.execute(
+        "CREATE TRIGGER fail BEFORE INSERT ON labels BEGIN SELECT RAISE(ROLLBACK, 'planted'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="planted"):
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "first"}, owner="user")
+    assert conn.execute("SELECT * FROM tasks").fetchall() == []
+    assert _entries(short_tmp / "tasks") == {"1": {"spec.md": b"first"}}
+
+    conn.execute("DROP TRIGGER fail")
+    tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "second"}, owner="user")
+    assert _entries(short_tmp / "tasks") == {"1": {"spec.md": b"second"}}
+
+
+def test_after_a_failed_commit_no_row_is_left_and_the_next_task_is_added(short_tmp, conn):
     # A deferred foreign key is checked by COMMIT.
     conn.execute("CREATE TABLE late (id REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED)")
     conn.execute(
         "CREATE TRIGGER fail AFTER INSERT ON labels BEGIN INSERT INTO late VALUES (99); END"
     )
     with pytest.raises(sqlite3.IntegrityError):
-        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR, owner="user")
+        tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "first"}, owner="user")
     assert conn.execute("SELECT * FROM tasks").fetchall() == []
-    assert _folders(short_tmp) == []
+
+    conn.execute("DROP TRIGGER fail")
+    added = tasks.add_task(conn, FakeClock(NOW), short_tmp, MR | {"text": "second"}, owner="user")
+    assert conn.execute("SELECT id FROM tasks").fetchall() == [(added["task_id"],)]
+    assert _entries(short_tmp / "tasks") == {str(added["task_id"]): {"spec.md": b"second"}}

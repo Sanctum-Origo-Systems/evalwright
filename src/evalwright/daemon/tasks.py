@@ -5,9 +5,12 @@ SPEC.md#task-lifecycle and SPEC.md#labels-and-endpoints. The spec's text is only
 """
 
 import hashlib
+import os
 import shutil
 import sqlite3
+import stat
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from evalwright.core.clock import Clock
@@ -15,12 +18,13 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import LabelReason, TaskLabel
 from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.rpc import InvalidParamsError
-from evalwright.drivers.base import SourceDriver
+from evalwright.drivers.base import SourceDriver, Visibility
 from evalwright.store.repo import append_audit, insert_task_row, transaction
 
 _CLASS = "mr_review"  # the only class and template so far
 _TEMPLATE = "mr"
 _ACTOR = "user"
+_PARAMS = frozenset({"class", "template", "source", "text", "auth"})
 
 
 def add_task(
@@ -34,39 +38,43 @@ def add_task(
 ) -> dict[str, object]:
     """Queue a task and return its ``task_id`` and ``label``.
 
-    ``spec.md`` is exactly the ``text`` in UTF-8, so it is empty without one. The rows and the
-    task folder are made together: after any error, neither is left.
+    ``spec.md`` is exactly the ``text`` in UTF-8, so it is empty without one. After an error no
+    row is left. The folder may be, for example after a failed commit or when the daemon was
+    stopped. The next task gets the same ID and replaces it.
 
     Raises ``InvalidParamsError``, before writing anything, for params it can't use. Raises
-    ``INVALID_STATE`` if the new task's folder already exists, which is then left as it is.
+    ``INVALID_STATE`` if anything but such a leftover is where the new task's folder goes, which
+    is then left as it is.
     """
+    if params.keys() - _PARAMS:
+        # The message doesn't name the key, which may be any text.
+        raise InvalidParamsError("a param is not one of class, template, source, text and auth")
     source, driver = _source(params, drivers)
     spec = _spec(params.get("text"))
     # Asked before the transaction, because a driver may take a while to answer.
-    is_public = driver.visibility(source) == "public"
+    is_public = _visibility(driver, source) == "public"
     label = TaskLabel.PUBLIC if is_public else TaskLabel.PRIVATE
     rule = "proof:public" if is_public else "unknown"
-    made = None
-    try:
-        with transaction(conn):
-            now = clock.now()  # read under the write lock, which may take a while to get
-            task_id = insert_task_row(
-                conn,
-                at=now,
-                owner=owner,
-                class_=_CLASS,
-                template=_TEMPLATE,
-                spec_path="",  # it holds the task's ID, so it is set below
-                spec_sha256=hashlib.sha256(spec).hexdigest(),
-                label=label,
-                source=source,
-                source_key=source,
-            )
-            folder = home / "tasks" / str(task_id)
-            _make_folder(folder)
-            made = folder
+    with transaction(conn):
+        now = clock.now()  # read under the write lock, which may take a while to get
+        task_id = insert_task_row(
+            conn,
+            at=now,
+            owner=owner,
+            class_=_CLASS,
+            template=_TEMPLATE,
+            spec_path="",  # it holds the task's ID, so it is set below
+            spec_sha256=hashlib.sha256(spec).hexdigest(),
+            label=label,
+            source=source,
+            source_key=source,
+        )
+        folder = home / "tasks" / str(task_id)
+        _remove_leftover(folder)
+        _make_folder(folder)
+        try:
             spec_path = folder / "spec.md"
-            spec_path.write_bytes(spec)
+            _write_synced(spec_path, spec)
             conn.execute("UPDATE tasks SET spec_path = ? WHERE id = ?", (str(spec_path), task_id))
             conn.execute(
                 "INSERT INTO labels (task_id, to_label, reason, rule, at) VALUES (?, ?, ?, ?, ?)",
@@ -74,12 +82,12 @@ def add_task(
             )
             for action, meta in (("queued", {}), ("label_set", {"label": label, "rule": rule})):
                 append_audit(conn, at=now, task_id=task_id, actor=_ACTOR, action=action, meta=meta)
-    except BaseException:
-        # Out here, so that a failed commit is covered too. If the folder stayed, the next task
-        # would get the same ID and find it there.
-        if made is not None:
-            shutil.rmtree(made, ignore_errors=True)
-        raise
+        except BaseException:
+            # Only under the write lock: without it, another call may have got the same ID and
+            # made its own folder here. Some errors make SQLite roll back, and so unlock, by itself.
+            if conn.in_transaction:
+                shutil.rmtree(folder, ignore_errors=True)
+            raise
     return {"task_id": task_id, "label": label}
 
 
@@ -100,6 +108,15 @@ def _source(
     return source, driver
 
 
+def _visibility(driver: SourceDriver, source: str) -> Visibility:
+    """What the driver says, or ``unknown`` if it raises. The error may name the source, so it's
+    dropped."""
+    try:
+        return driver.visibility(source)
+    except Exception:
+        return "unknown"
+
+
 def _spec(text: object) -> bytes:
     if text is None:
         return b""
@@ -111,6 +128,25 @@ def _spec(text: object) -> bytes:
         raise InvalidParamsError("text is not valid Unicode") from None
 
 
+def _remove_leftover(folder: Path) -> None:
+    """Remove what a ``task.add`` that didn't commit left: a folder with at most a ``spec.md``.
+
+    Call it under the write lock, with the folder of an ID that no committed row has. Anything
+    else there stays, and so does a folder that can't be read or changed: ``_make_folder`` then
+    refuses it.
+    """
+    spec_path = folder / "spec.md"
+    with suppress(OSError):
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            return
+        entries = list(folder.iterdir())
+        if entries == [spec_path] and stat.S_ISREG(spec_path.lstat().st_mode):
+            spec_path.unlink()
+        elif entries:
+            return
+        folder.rmdir()
+
+
 def _make_folder(folder: Path) -> None:
     try:
         folder.mkdir(mode=0o700)
@@ -120,3 +156,22 @@ def _make_folder(folder: Path) -> None:
             f"the task folder tasks/{folder.name} already exists",
             {"hint": "move it out of the evalwright home, then add the task again"},
         ) from None
+
+
+def _write_synced(path: Path, data: bytes) -> None:
+    """Make a file only the owner can read, and sync it, its folder and the folder above to disk.
+
+    SQLite syncs its commit, so without this a power cut could leave a queued task with an empty
+    ``spec.md``, or none.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with open(os.open(path, flags, 0o600), "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    for folder in (path.parent, path.parent.parent):
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
