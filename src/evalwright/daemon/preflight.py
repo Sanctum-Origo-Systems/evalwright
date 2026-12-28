@@ -18,15 +18,9 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Check, Task
 from evalwright.daemon.selftests import SelfTestKey, latest_passed
 from evalwright.drivers.base import SourceDriver
-from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.registry import DRIVERS, find
 from evalwright.store.repo import SqliteStore
 from evalwright.worker.folders import empty_work_folder
-
-# The fixtures aren't part of the package, so they are only found in a source checkout.
-DRIVERS: tuple[SourceDriver, ...] = (
-    FixtureDriver(Path(__file__).resolve().parents[3] / "evals" / "fixtures"),
-)
-"""The source drivers. The first one that handles a task's source fetches it."""
 
 PreflightCheck = Callable[[Task, Path], Check]
 """Takes the arguments of ``Preflight.run``; returns whether the task may go on."""
@@ -94,9 +88,7 @@ def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DR
     A task without a source fails, as no driver handles it.
     """
     source = task.source
-    driver = None
-    if source is not None:
-        driver = next((driver for driver in drivers if driver.handles(source)), None)
+    driver = None if source is None else find(drivers, source)
     if source is None or driver is None:
         return Check(False, _FETCH_SOURCE, "no driver handles the task's source")
     try:

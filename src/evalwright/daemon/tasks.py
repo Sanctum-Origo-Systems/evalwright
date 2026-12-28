@@ -15,9 +15,9 @@ from pathlib import Path
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import GateStatus, LabelReason, TaskLabel, TaskState
-from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.drivers.base import SourceDriver, Visibility
+from evalwright.drivers.registry import DRIVERS, find
 from evalwright.store.repo import append_audit, apply_transition, insert_task_row, transaction
 
 _CLASS = "mr_review"  # the only class and template so far
@@ -155,7 +155,10 @@ def _close_gate(conn: sqlite3.Connection, task_id: int, now: int) -> None:
 def _source(
     params: Mapping[str, object], drivers: Sequence[SourceDriver]
 ) -> tuple[str, SourceDriver]:
-    """The source and the first driver that handles it, once class and template are checked."""
+    """The canonical source and the first driver that handles it.
+
+    Class and template are checked first.
+    """
     if params.get("class") != _CLASS:
         raise InvalidParamsError(f"class is not {_CLASS}")
     if params.get("template") != _TEMPLATE:
@@ -163,13 +166,13 @@ def _source(
     source = params.get("source")
     if not isinstance(source, str):
         raise InvalidParamsError("source is not a string")
-    driver = next((driver for driver in drivers if driver.handles(source)), None)
+    driver = find(drivers, source)
     if driver is None:
         # The message doesn't repeat the source, which may be any text.
         raise InvalidParamsError(
             "no driver handles the source: use a URL of the form fixture://<name>"
         )
-    return source, driver
+    return driver.canonical(source), driver
 
 
 def _visibility(driver: SourceDriver, source: str) -> Visibility:

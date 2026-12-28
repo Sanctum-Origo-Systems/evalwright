@@ -16,9 +16,9 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 from evalwright.daemon import tasks
 from evalwright.daemon.identities import issue_tokens
-from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.server import Daemon
 from evalwright.drivers.fake import FakeDriver, FakeSource
+from evalwright.drivers.registry import DRIVERS
 from evalwright.store import db
 from evalwright.store.repo import transaction
 
@@ -236,6 +236,36 @@ def test_the_first_driver_that_handles_the_source_decides(short_tmp):
     with serve(short_tmp, drivers=drivers) as daemon:
         result = daemon.call("task.add", **MR | {"source": OTHER_URL})["result"]
         assert result["label"] == "private"
+
+
+class _TwoSpellings(FakeDriver):
+    """Handles each URL with a slash at its end too. Records the URLs ``visibility`` gets."""
+
+    def __init__(self, fixtures):
+        super().__init__(fixtures)
+        self.asked = []
+
+    def handles(self, url):
+        return super().handles(url.removesuffix("/"))
+
+    def canonical(self, url):
+        return super().canonical(url.removesuffix("/"))
+
+    def visibility(self, url):
+        self.asked.append(url)
+        return super().visibility(url)
+
+
+def test_both_spellings_of_a_source_are_stored_as_the_canonical_one(short_tmp):
+    source = FakeSource("t", "b", "main", "topic", (), "", {}, "public")
+    driver = _TwoSpellings({OTHER_URL: source})
+    with serve(short_tmp, drivers=[driver]) as daemon:
+        for spelling in (OTHER_URL, f"{OTHER_URL}/"):
+            result = daemon.call("task.add", **MR | {"source": spelling})["result"]
+            assert result["label"] == "public"
+        stored = _rows(daemon, "SELECT source, source_key FROM tasks")
+    assert stored == [(OTHER_URL, OTHER_URL)] * 2
+    assert driver.asked == [OTHER_URL] * 2
 
 
 @pytest.mark.parametrize("function", [tasks.add_task, Daemon])

@@ -60,6 +60,22 @@ def test_handles_only_a_served_url(case):
     assert case.driver.handles(case.unserved) is False
 
 
+def test_the_canonical_url_of_a_served_url_is_handled(case):
+    assert case.driver.handles(case.driver.canonical(case.served)) is True
+
+
+def test_a_canonical_url_is_its_own_canonical_url(case):
+    canonical = case.driver.canonical(case.served)
+    assert case.driver.canonical(canonical) == canonical
+
+
+def test_canonical_of_an_unserved_url_raises_without_the_url(case):
+    with pytest.raises(ValueError) as caught:
+        case.driver.canonical(case.unserved)
+    assert str(caught.value)
+    assert case.unserved not in str(caught.value)
+
+
 def test_check_login_is_ok_for_the_host_of_a_served_url(case):
     check = case.driver.check_login(urlsplit(case.served).hostname)
     assert isinstance(check, Check)
@@ -103,6 +119,12 @@ def test_fetched_meta_is_meta_v1(case, tmp_path):
     assert set(meta) == {"schema", "source", "title", "body", "base", "head", "changed"}
     assert meta["schema"] == "meta.v1"
     assert meta["source"] == case.served
+
+
+def test_fetch_of_the_canonical_url_writes_it_as_the_source(case, tmp_path):
+    canonical = case.driver.canonical(case.served)
+    result = case.driver.fetch(canonical, tmp_path)
+    assert json.loads(result.meta.read_text(encoding="utf-8"))["source"] == canonical
 
 
 def test_fetch_of_an_unserved_url_raises_and_writes_nothing(case, tmp_path):
