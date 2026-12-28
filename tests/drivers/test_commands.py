@@ -1,9 +1,12 @@
 """``Commands`` with real child processes: git itself, and a stand-in for ``ssh``."""
 
+import contextlib
 import os
 import random
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -14,6 +17,7 @@ import pytest
 from drivers.git_host import HOST, GitHost
 
 from evalwright.core.clock import FakeClock
+from evalwright.drivers import commands as commands_module
 from evalwright.drivers.commands import Budget, CommandError, Commands
 
 PROJECT = "fox-team/brown-fox"
@@ -423,6 +427,287 @@ def test_a_folder_that_cannot_be_measured_is_full(clock, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(os, "scandir", refuse)
         assert Budget(clock, SECONDS, folder=tmp_path, max_bytes=100).exceeded() == "folder"
+
+
+# Memory
+
+MAX_MEMORY = 100_000_000
+# With what Python itself needs it's 200 MB. Zeros wouldn't do: they take no memory until written.
+TAKE_MEMORY = "taken = b'x' * 185_000_000"
+
+
+def _stand_in_for_git(host, code: str, *, in_a_child: bool = False) -> None:
+    """Make ``git`` run some Python, either itself or in a child that it waits for."""
+    python = shlex.join([sys.executable, "-I", "-c", code])
+    line = f"{python}; exit $?" if in_a_child else f"exec {python}"
+    git = host.bin / "git"
+    git.write_text(f"#!/bin/sh\n{line}\n")
+    git.chmod(0o755)
+
+
+@pytest.fixture
+def small(clock) -> Budget:
+    return Budget(clock, SECONDS, max_memory=MAX_MEMORY)
+
+
+@pytest.fixture
+def watcher_kills(monkeypatch) -> list[int]:
+    """The groups that were killed by the thread that watches them."""
+    killed: list[int] = []
+    real = os.killpg
+
+    def killpg(pgid, number):
+        if threading.current_thread() is not threading.main_thread():
+            killed.append(pgid)
+        real(pgid, number)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    return killed
+
+
+def test_the_memory_limit_is_3_gib_by_default(clock):
+    assert Budget(clock, SECONDS).max_memory == 3 * 1024**3
+
+
+@pytest.mark.parametrize("in_a_child", [False, True])
+def test_a_command_that_takes_too_much_memory_is_killed(
+    host, commands, small, started, watcher_kills, no_hang, in_a_child
+):
+    _stand_in_for_git(host, f"{TAKE_MEMORY}; open({str(host.gate)!r})", in_a_child=in_a_child)
+    with _raises("memory"):
+        commands.git([], small, max_output=100)
+    assert watcher_kills == [started[0].pid]  # ``started`` checks that nothing of it is left
+
+
+@pytest.mark.parametrize("part", [b"", b"part\n"])
+def test_a_stream_that_takes_too_much_memory_is_killed(host, commands, small, no_hang, part):
+    code = f"print({part.decode()!r}, end='', flush=True); {TAKE_MEMORY}; open({str(host.gate)!r})"
+    _stand_in_for_git(host, code)
+    with _raises("memory"), commands.git_stream([], small) as stream:
+        assert stream.read(len(part)) == part
+        assert stream.read() == b""
+
+
+@pytest.mark.parametrize("code", [0, 3])
+def test_a_command_under_the_memory_limit_ends_normally(
+    host, commands, small, started, monkeypatch, no_hang, code
+):
+    _stand_in_for_git(host, f"import sys; sys.stdin.read(); print('done'); sys.exit({code})")
+    real, looks, looked = commands_module._group_memory, [], threading.Event()
+
+    def group_memory(pgid, env):
+        looks.append((pgid, env, real(pgid, env)))
+        looked.set()
+        return looks[-1][-1]
+
+    monkeypatch.setattr(commands_module, "_group_memory", group_memory)
+    read_end, write_end = os.pipe()
+    with (
+        open(read_end, "rb") as stdin,
+        open(write_end, "wb") as hold,
+        _raises("exit", code) if code else contextlib.nullcontext(),
+        commands.git_stream([], small, stdin=stdin) as stream,
+    ):
+        assert looked.wait(4)
+        hold.close()
+        assert stream.read() == b"done\n"
+    pgid, env, size = looks[0]
+    assert pgid == started[0].pid
+    assert env == started[0].options["env"]
+    assert 0 < size < MAX_MEMORY
+
+
+@every_way
+@pytest.mark.parametrize("error", [PermissionError(MARKER), MemoryError(MARKER)])
+def test_memory_that_cannot_be_read_ends_the_command(
+    host, commands, budget, monkeypatch, capfd, caplog, no_hang, run, error
+):
+    up = threading.Event()
+
+    def group_memory(pgid, env):
+        if up.is_set():
+            raise error
+        return 0
+
+    monkeypatch.setattr(commands_module, "_group_memory", group_memory)
+    host.wait()
+    with host.once_up(up.set), pytest.raises(CommandError) as raised:
+        run(commands, budget)
+    assert (str(raised.value), repr(raised.value)) == ("memory", "CommandError('memory', None)")
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    out, err = capfd.readouterr()
+    assert MARKER not in out + err + caplog.text
+
+
+def test_a_command_that_ends_while_its_memory_is_read_has_not_failed(
+    host, commands, small, monkeypatch, no_hang
+):
+    _stand_in_for_git(host, "import sys; sys.stdin.read(); print('done')")
+    read_end, write_end = os.pipe()
+    watchers, looked = [], threading.Event()
+
+    def group_memory(pgid, env):
+        watchers.append(threading.current_thread())
+        looked.set()
+        os.close(write_end)
+        os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT)
+        raise LookupError
+
+    monkeypatch.setattr(commands_module, "_group_memory", group_memory)
+    with open(read_end, "rb") as stdin, commands.git_stream([], small, stdin=stdin) as stream:
+        assert looked.wait(4)
+        watchers[0].join(4)  # its verdict comes before the end of the stream is read
+        assert not watchers[0].is_alive()
+        assert stream.read() == b"done\n"
+
+
+@pytest.mark.parametrize(
+    ("sizes", "kind"), [([MAX_MEMORY + 1], "memory"), ([MAX_MEMORY, MAX_MEMORY + 1], "timeout")]
+)
+def test_time_and_memory_that_are_both_exceeded_are_one_error(
+    host, clock, small, monkeypatch, started, watcher_kills, no_hang, sizes, kind
+):
+    """The time is up during the first look. The second one, if any, finds both exceeded."""
+    left = iter(sizes)
+
+    def group_memory(pgid, env):
+        clock.advance(SECONDS)
+        return next(left)
+
+    monkeypatch.setattr("sys.platform", "linux")  # which reads the memory at every look
+    monkeypatch.setattr(commands_module, "_group_memory", group_memory)
+    commands = Commands(host.environ, poll_s=POLL_S)
+    with _raises(kind):
+        commands.git(_sh(f"read -r _ <{host.gate}"), small, max_output=100)
+    assert watcher_kills == [started[0].pid]
+
+
+@pytest.mark.parametrize(("platform", "reads"), [("linux", [1, 2, 3, 4, 5, 6]), ("darwin", [1, 6])])
+def test_macos_reads_the_memory_at_most_twice_a_second(
+    host, clock, monkeypatch, no_hang, platform, reads
+):
+    looks = 0
+    read_at: list[int] = []
+
+    class Counting(Budget):
+        def exceeded(self):
+            nonlocal looks
+            looks += 1
+            if looks > 7:  # the first one is before the start
+                clock.advance(SECONDS)
+            return super().exceeded()
+
+    def group_memory(pgid, env):
+        read_at.append(looks - 1)
+        return 0
+
+    monkeypatch.setattr("sys.platform", platform)
+    monkeypatch.setattr(commands_module, "_group_memory", group_memory)
+    with _raises("timeout"):
+        Commands(host.environ, poll_s=0.1).git(
+            _sh(f"read -r _ <{host.gate}"), Counting(clock, SECONDS), max_output=100
+        )
+    assert read_at == reads
+
+
+def test_the_memory_of_a_group_is_added_up_from_proc(tmp_path, monkeypatch):
+    def process(pid: int, stat: str | None, statm: str | None) -> None:
+        (tmp_path / str(pid)).mkdir()
+        for name, text in (("stat", stat), ("statm", statm)):
+            if text is not None:
+                (tmp_path / str(pid) / name).write_text(text)
+
+    process(10, "10 (git) S 1 10 10 0 -1 0", "900 30 20 1 0 5 0")
+    process(11, "11 (a) R 7 7) S 10 10 10 0 -1 0", "800 4 3 1 0 5 0")
+    process(12, "12 (git) S 1 12 10 0 -1 0", "700 1000 3 1 0 5 0")  # another group
+    process(13, None, None)  # it has just ended
+    process(14, "14 (git) S 10 10 10 0 -1 0", None)  # and this one in between
+    process(15, "15 (git) S 10 10 10 0 -1 0", "600 2000 3 1 0 5 0")  # so has this one
+    (tmp_path / "uptime").write_text("1.0 1.0")
+    real = Path.read_bytes
+
+    def read_bytes(path):
+        if path.parent.name == "15":
+            raise ProcessLookupError
+        return real(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("sys.platform", "linux")
+        patch.setattr(commands_module, "_PROC", str(tmp_path))
+        patch.setattr(Path, "read_bytes", read_bytes)
+        assert commands_module._group_memory(10, {}) == 34 * os.sysconf("SC_PAGE_SIZE")
+        with pytest.raises(LookupError):
+            commands_module._group_memory(99, {})
+        patch.setattr(commands_module, "_PROC", str(tmp_path / "gone"))
+        with pytest.raises(FileNotFoundError):
+            commands_module._group_memory(10, {})
+
+
+def test_a_process_of_another_group_that_cannot_be_read_does_not_count(tmp_path, monkeypatch):
+    """Linux can hide the processes of other users (``hidepid=1``): listed, not readable."""
+    own = os.getpgid(0)
+    with subprocess.Popen(["sleep", "60"], process_group=0) as other:
+        try:
+            for pid, stat in ((os.getpid(), f"1 (git) S 1 {own} 1"), (other.pid, "")):
+                (tmp_path / str(pid)).mkdir()
+                (tmp_path / str(pid) / "stat").write_text(stat)
+                (tmp_path / str(pid) / "statm").write_text("900 30 20 1 0 5 0")
+            real = Path.read_bytes
+
+            def read_bytes(path):
+                if path.parent.name == str(other.pid):
+                    raise PermissionError
+                return real(path)
+
+            with monkeypatch.context() as patch:
+                patch.setattr("sys.platform", "linux")
+                patch.setattr(commands_module, "_PROC", str(tmp_path))
+                patch.setattr(Path, "read_bytes", read_bytes)
+                assert commands_module._group_memory(own, {}) == 30 * os.sysconf("SC_PAGE_SIZE")
+                with pytest.raises(PermissionError):  # one of the group itself does count
+                    commands_module._group_memory(other.pid, {})
+        finally:
+            other.kill()
+
+
+def _stand_in_for_ps(folder: Path, monkeypatch, script: str) -> None:
+    ps = folder / "ps"
+    ps.write_text(f"#!/bin/sh\n{script}\n")
+    ps.chmod(0o755)
+    monkeypatch.setattr("sys.platform", "darwin")
+    monkeypatch.setattr(commands_module, "_PS", str(ps))
+
+
+def test_the_memory_of_a_group_is_added_up_from_ps(tmp_path, monkeypatch):
+    monkeypatch.setenv("BROWN_FOX", "jumps")
+    folder = shlex.quote(str(tmp_path))
+    script = f"""printf '%s\\n' "$@" >{folder}/args; env >{folder}/env
+printf '   10   300\\n   12 90000\\n   10      4\\n  110  7000\\n   10     0\\n'"""
+    _stand_in_for_ps(tmp_path, monkeypatch, script)
+    env = {"PATH": os.environ["PATH"], "LANG": "C"}
+    assert commands_module._group_memory(10, env) == 304 * 1024
+    assert (tmp_path / "args").read_text() == "-axo\npgid=,rss=\n"
+    seen = (tmp_path / "env").read_text().splitlines()
+    assert "LANG=C" in seen
+    assert "BROWN_FOX=jumps" not in seen
+
+
+@pytest.mark.parametrize(
+    ("script", "error"),
+    [
+        ("echo '10 300'; exit 1", subprocess.CalledProcessError),
+        ("echo '12 300'", LookupError),
+        ("echo '10 fox'", ValueError),
+        ("read -r _ <{gate}", subprocess.TimeoutExpired),
+    ],
+    ids=["failed", "unlisted", "nonsense", "hangs"],
+)
+def test_a_ps_that_does_not_tell_raises(host, tmp_path, monkeypatch, no_hang, script, error):
+    monkeypatch.setattr(commands_module, "_PS_TIMEOUT_S", 5 if "echo" in script else 0.01)
+    _stand_in_for_ps(tmp_path, monkeypatch, script.format(gate=shlex.quote(str(host.gate))))
+    with pytest.raises(error):
+        commands_module._group_memory(10, {})
 
 
 # Output
