@@ -1,12 +1,35 @@
 """The harness seam of SPEC.md#harness-adapter-contract: the protocol and the types it uses."""
 
+import errno
 import json
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import BinaryIO, Literal, Protocol
 
 UNAVAILABLE = "unavailable"  # in a trajectory's lines, a value the harness doesn't expose
+
+
+def open_run_file(path: Path) -> BinaryIO:
+    """Open a file that the harness could have replaced, for reading. It never blocks.
+
+    Raises ``OSError`` if it isn't a regular file, a symlink to one included.
+    """
+
+    def opener(name: str, flags: int) -> int:
+        # O_NONBLOCK: opening a fifo that has no writer would wait for one.
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    file = open(path, "rb", opener=opener)
+    try:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+    except BaseException:
+        file.close()
+        raise
+    return file
 
 
 @dataclass(frozen=True)
