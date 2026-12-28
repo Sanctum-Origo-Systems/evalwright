@@ -10,7 +10,6 @@ import signal
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import fields
-from enum import StrEnum
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
@@ -21,6 +20,7 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import (
     TERMINAL_TO_ATTEMPT_STATE,
     Attempt,
+    FailReason,
     Lease,
     Task,
     TaskState,
@@ -130,24 +130,6 @@ class FakeSpawner:
 
     def signal(self, pid_or_pgid: int, sig: int, group: bool) -> None:
         self.signals.append(Signalled(pid_or_pgid, sig, group))
-
-
-class FailReason(StrEnum):
-    """Why an attempt, or the preflight before it, failed."""
-
-    HARNESS_EXIT = "harness_exit"  # a non-zero exit
-    WORKER_LOST = "worker_lost"
-    LEASE_LOST = "lease_lost"
-    PROVIDER_ERROR = "provider_error"  # a transient one
-    OUTPUT_CHECK = "output_check"
-    PREFLIGHT_FAILED = "preflight_failed"
-    LABEL_BLOCKED = "label_blocked"
-    INVALID_SPEC = "invalid_spec"
-    WALL_CLOCK_CAP = "wall_clock_cap"
-    TURN_CAP = "turn_cap"
-    CANCELLED = "cancelled"
-    EVIDENCE_MISSING = "evidence_missing"
-    SANDBOX_OFF = "sandbox_off"
 
 
 # The attempt never finished, so a fixture task has no graded run from it.
@@ -402,7 +384,7 @@ class Leases:
                 (lease.task_id,),
             ).fetchone():
                 return
-            attempt, _ = self._attempt(lease)
+            attempt, reason = self._attempt(lease)
             event = {
                 "at": now,
                 "task_id": lease.task_id,
@@ -416,12 +398,14 @@ class Leases:
                 return
             apply_transition(self._conn, expected=state, new=TaskState.FAILED, **event)
             self._conn.execute(
-                "UPDATE tasks SET fail_code = ? WHERE id = ?",
-                (ErrorCode.LEASE_LOST.name, lease.task_id),
+                "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
+                (ErrorCode.LEASE_LOST.name, FailReason(reason), lease.task_id),
             )
 
     def retry_or_fail(self, task: Task, reason: FailReason) -> TaskState:
         """Requeue a task whose latest attempt failed, or fail it, and return its new state.
+
+        A task that fails gets ``reason`` as its ``fail_reason``.
 
         Call it inside ``transaction``: it is one step of ending an attempt, and the caller
         commits. The state comes from the store, as ``task`` may be out of date. A task that has
@@ -450,7 +434,9 @@ class Leases:
             action="failed" if delay is None else "requeued",
             meta={"attempt": attempt, "reason": reason},
         )
-        if delay is not None:
+        if delay is None:
+            self._conn.execute("UPDATE tasks SET fail_reason = ? WHERE id = ?", (reason, task.id))
+        else:
             self._conn.execute(
                 "UPDATE tasks SET not_before = ? WHERE id = ?", (now + delay, task.id)
             )

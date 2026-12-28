@@ -27,7 +27,13 @@ OK, ERROR, TIMEOUT, CANCELLED = OUTCOMES = (
 )
 CODES = {OK: None, ERROR: "output_schema", TIMEOUT: None, CANCELLED: None}
 GATES = (None, GATE, OUTSIDE)
-NOT_RETRYABLE_CODES = ["EVIDENCE_MISSING", "LABEL_BLOCKED", "PREFLIGHT_FAILED", "SANDBOX_OFF"]
+# Each with the ``fail_reason`` it gives. No runner sends the two that are a ``harness_exit``.
+NOT_RETRYABLE_CODES = {
+    "EVIDENCE_MISSING": "evidence_missing",
+    "LABEL_BLOCKED": "harness_exit",
+    "PREFLIGHT_FAILED": "harness_exit",
+    "SANDBOX_OFF": "sandbox_off",
+}
 
 
 def finish(**changes):
@@ -63,9 +69,15 @@ def cancelled_fixture(**changes):
     return fixture(**{"task_state": TaskState.CANCELLED} | changes)
 
 
-def decision(attempt, task, not_before=None, *, opens=False, ignored=False, void=False):
-    """The expected result. ``attempt`` is its terminal reason, state and error code."""
+def decision(
+    attempt, task, not_before=None, *, why=(None, None), opens=False, ignored=False, void=False
+):
+    """The expected result. ``attempt`` is its terminal reason, state and error code.
+
+    ``why`` is the ``fail_code`` and the ``fail_reason`` of a task that fails.
+    """
     reason, state, code = attempt
+    fail_code, fail_reason = why
     return FinishDecision(
         terminal_reason=TerminalReason(reason),
         attempt_state=AttemptState(state),
@@ -75,6 +87,8 @@ def decision(attempt, task, not_before=None, *, opens=False, ignored=False, void
         open_gate=opens,
         gate_ignored=ignored,
         void_grades=void,
+        fail_code=fail_code,
+        fail_reason=fail_reason,
     )
 
 
@@ -85,6 +99,10 @@ SENT_CANCELLED = ("cancelled", "cancelled", None)
 NO_GATE = ("error", "error", "gate_request")
 FIXTURE_GATE = ("error", "error", "INVALID_STATE")
 UNVERIFIED = ("error", "error", "EVIDENCE_MISSING")
+
+NO_GATE_WHY = (None, "output_check: gate_request")
+TIMEOUT_WHY = (None, "wall_clock_cap")
+UNVERIFIED_WHY = ("EVIDENCE_MISSING", "evidence_missing")
 
 FAILING = {"outcome": ERROR, "error_code": "output_schema"}
 BAD_EVIDENCE = {"evidence_verified": False}
@@ -110,7 +128,10 @@ TABLE = {
         real(gate_artifacts=None, attempt=3),
         decision(NO_GATE, "queued", NOW + 1500),
     ),
-    "real-ok-no-gate-4": (real(gate_artifacts=None, attempt=4), decision(NO_GATE, "failed")),
+    "real-ok-no-gate-4": (
+        real(gate_artifacts=None, attempt=4),
+        decision(NO_GATE, "failed", why=NO_GATE_WHY),
+    ),
     "real-ok-outside-gate-1": (
         real(gate_artifacts=OUTSIDE),
         decision(NO_GATE, "queued", NOW + 60),
@@ -125,11 +146,11 @@ TABLE = {
     ),
     "real-ok-outside-gate-4": (
         real(gate_artifacts=OUTSIDE, attempt=4),
-        decision(NO_GATE, "failed"),
+        decision(NO_GATE, "failed", why=NO_GATE_WHY),
     ),
     "real-ok-no-gate-cap-hit": (
         real(gate_artifacts=None, caps_hit="turns"),
-        decision(NO_GATE, "failed"),
+        decision(NO_GATE, "failed", why=(None, "turn_cap")),
     ),
     # The delays are the caller's.
     "one-delay-1": (
@@ -138,9 +159,12 @@ TABLE = {
     ),
     "one-delay-2": (
         real(gate_artifacts=None, retry_delays=(120,), attempt=2),
-        decision(NO_GATE, "failed"),
+        decision(NO_GATE, "failed", why=NO_GATE_WHY),
     ),
-    "no-delays": (real(gate_artifacts=None, retry_delays=()), decision(NO_GATE, "failed")),
+    "no-delays": (
+        real(gate_artifacts=None, retry_delays=()),
+        decision(NO_GATE, "failed", why=NO_GATE_WHY),
+    ),
     # Real, not ok.
     "real-error-1": (
         real(**FAILING, gate_artifacts=None),
@@ -156,7 +180,7 @@ TABLE = {
     ),
     "real-error-4": (
         real(**FAILING, gate_artifacts=None, attempt=4),
-        decision(SENT_ERROR, "failed"),
+        decision(SENT_ERROR, "failed", why=(None, "output_check: output_schema")),
     ),
     "real-error-no-code": (
         real(outcome=ERROR, gate_artifacts=None),
@@ -164,26 +188,26 @@ TABLE = {
     ),
     "real-error-turns": (
         real(**FAILING, gate_artifacts=None, caps_hit="turns"),
-        decision(SENT_ERROR, "failed"),
+        decision(SENT_ERROR, "failed", why=(None, "turn_cap")),
     ),
     "real-error-wall-clock": (
         real(**FAILING, gate_artifacts=None, caps_hit="wall_clock"),
-        decision(SENT_ERROR, "failed"),
+        decision(SENT_ERROR, "failed", why=TIMEOUT_WHY),
     ),
     **{
         f"real-error-{code}": (
             real(outcome=ERROR, error_code=code, gate_artifacts=None),
-            decision(("error", "error", code), "failed"),
+            decision(("error", "error", code), "failed", why=(code, reason)),
         )
-        for code in NOT_RETRYABLE_CODES
+        for code, reason in NOT_RETRYABLE_CODES.items()
     },
     "real-timeout": (
         real(outcome=TIMEOUT, gate_artifacts=None),
-        decision(SENT_TIMEOUT, "failed"),
+        decision(SENT_TIMEOUT, "failed", why=TIMEOUT_WHY),
     ),
     "real-cancelled": (
         real(outcome=CANCELLED, gate_artifacts=None),
-        decision(SENT_CANCELLED, "failed"),
+        decision(SENT_CANCELLED, "failed", why=(None, "cancelled")),
     ),
     "real-error-gate": (
         real(**FAILING),
@@ -191,7 +215,7 @@ TABLE = {
     ),
     "real-timeout-gate": (
         real(outcome=TIMEOUT),
-        decision(SENT_TIMEOUT, "failed", ignored=True),
+        decision(SENT_TIMEOUT, "failed", why=TIMEOUT_WHY, ignored=True),
     ),
     # Fixture.
     "fixture-ok-1": (fixture(), decision(SENT_OK, "graded")),
@@ -203,7 +227,10 @@ TABLE = {
         fixture(outcome=TIMEOUT, attempt=4),
         decision(SENT_TIMEOUT, "graded"),
     ),
-    "fixture-cancelled": (fixture(outcome=CANCELLED), decision(SENT_CANCELLED, "failed")),
+    "fixture-cancelled": (
+        fixture(outcome=CANCELLED),
+        decision(SENT_CANCELLED, "failed", why=(None, "cancelled")),
+    ),
     **{
         f"fixture-{outcome}-gate": (
             fixture(outcome=outcome, error_code=CODES[outcome], gate_artifacts=GATE),
@@ -214,15 +241,15 @@ TABLE = {
     # The evidence failed verification.
     "real-ok-gate-unverified": (
         real(**BAD_EVIDENCE),
-        decision(UNVERIFIED, "failed", void=True),
+        decision(UNVERIFIED, "failed", why=UNVERIFIED_WHY, void=True),
     ),
     "real-ok-no-gate-unverified": (
         real(**BAD_EVIDENCE, gate_artifacts=None),
-        decision(UNVERIFIED, "failed", void=True),
+        decision(UNVERIFIED, "failed", why=UNVERIFIED_WHY, void=True),
     ),
     "real-error-gate-unverified": (
         real(**BAD_EVIDENCE, **FAILING),
-        decision(UNVERIFIED, "failed", ignored=True, void=True),
+        decision(UNVERIFIED, "failed", why=UNVERIFIED_WHY, ignored=True, void=True),
     ),
     "fixture-ok-unverified": (
         fixture(**BAD_EVIDENCE),
@@ -320,7 +347,8 @@ def test_failed_evidence_decides_every_finish(make, task, outcome, gate, attempt
     )
 
     # Whether the gate counts as ignored depends on what was sent, not on the evidence.
-    assert replace(result, gate_ignored=False) == decision(UNVERIFIED, task, void=True)
+    why = UNVERIFIED_WHY if task == "failed" else (None, None)
+    assert replace(result, gate_ignored=False) == decision(UNVERIFIED, task, why=why, void=True)
 
 
 @pytest.mark.parametrize("gate", GATES)
@@ -337,8 +365,70 @@ def test_a_cancelled_task_stays_cancelled_and_its_attempt_is_decided_as_usual(
     result = decide_finish(**args | {"task_state": TaskState.CANCELLED})
 
     assert result == replace(
-        running, task_state=TaskState.CANCELLED, not_before=None, open_gate=False
+        running,
+        task_state=TaskState.CANCELLED,
+        not_before=None,
+        open_gate=False,
+        fail_code=None,
+        fail_reason=None,
     )
+
+
+# How the last attempt of a task ended -> the task's ``fail_code`` and ``fail_reason``. The daemon
+# alone ends one as ``worker_lost`` or ``lease_lost``: see ``test_leases.py``.
+WHY = {
+    "turn-cap": ({"caps_hit": "turns"}, (None, "turn_cap")),
+    "wall-clock-cap": ({"outcome": TIMEOUT, "caps_hit": "wall_clock"}, (None, "wall_clock_cap")),
+    "timeout-alone": ({"outcome": TIMEOUT}, (None, "wall_clock_cap")),
+    "gate-request": ({"error_code": "gate_request"}, (None, "output_check: gate_request")),
+    "artifact-unsafe": ({"error_code": "artifact_unsafe"}, (None, "output_check: artifact_unsafe")),
+    "another-check": ({"error_code": "check_2"}, (None, "output_check: check_2")),
+    "evidence-missing": (
+        {"error_code": "EVIDENCE_MISSING"},
+        ("EVIDENCE_MISSING", "evidence_missing"),
+    ),
+    "sandbox-off": ({"error_code": "SANDBOX_OFF"}, ("SANDBOX_OFF", "sandbox_off")),
+    "no-code": ({}, (None, "harness_exit")),
+    "another-code": (
+        {"error_code": "TRAJECTORY_INCOMPLETE"},
+        ("TRAJECTORY_INCOMPLETE", "harness_exit"),
+    ),
+    # The runner says so on its own, as the task isn't cancelled.
+    "cancelled": ({"outcome": CANCELLED}, (None, "cancelled")),
+    # No name of a check or of an ``ErrorCode``, so it stays out of the task's row.
+    "text": ({"error_code": "the harness said no"}, (None, "harness_exit")),
+    "two-lines": ({"error_code": "gate_request\nmore"}, (None, "harness_exit")),
+    "not-ascii": ({"error_code": "pr\u00fcfung"}, (None, "harness_exit")),
+    "unknown-code": ({"error_code": "NO_SUCH_CODE"}, (None, "harness_exit")),
+    # Two at once.
+    "sandbox-off-and-cap": (
+        {"error_code": "SANDBOX_OFF", "caps_hit": "turns"},
+        ("SANDBOX_OFF", "sandbox_off"),
+    ),
+    "unverified-and-cap": ({"evidence_verified": False, "caps_hit": "turns"}, UNVERIFIED_WHY),
+    "incomplete-and-cap": (
+        {"error_code": "TRAJECTORY_INCOMPLETE", "caps_hit": "turns"},
+        ("TRAJECTORY_INCOMPLETE", "turn_cap"),
+    ),
+    "timeout-after-the-turn-cap": (
+        {"outcome": TIMEOUT, "caps_hit": "turns"},
+        (None, "wall_clock_cap"),
+    ),
+}
+
+
+@pytest.mark.parametrize(("ending", "why"), WHY.values(), ids=WHY)
+def test_a_task_that_fails_says_why(ending, why):
+    args = {"outcome": ERROR, "gate_artifacts": None, "attempt": 4} | ending
+
+    result = decide_finish(**real(**args))
+
+    assert result.task_state is TaskState.FAILED
+    assert (result.fail_code, result.fail_reason) == why
+
+    result = decide_finish(**cancelled(**args))
+
+    assert (result.fail_code, result.fail_reason) == (None, None)
 
 
 @pytest.mark.parametrize("attempt", [1, 2, 3, 4])

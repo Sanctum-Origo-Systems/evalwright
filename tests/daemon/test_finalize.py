@@ -236,6 +236,11 @@ class Queue:
         row = self.attempt(run)
         return row["terminal_reason"], row["state"], row["error_code"]
 
+    def why(self, run):
+        """The task's ``(fail_code, fail_reason)``."""
+        task = self.task(run)
+        return task.fail_code, task.fail_reason
+
     def audit(self, run, *actions):
         """The ``(action, meta)`` of the task's events with these actions."""
         rows = self.rows("audit", task_id=run.task_id)
@@ -415,6 +420,7 @@ def test_a_fixture_finish_is_graded(queue, outcome, state):
     assert queue.ending(run) == (outcome, state, None)
     assert queue.task(run).state == "graded"
     assert queue.task(run).finished_at == NOW
+    assert queue.why(run) == (None, None)
     assert queue.rows("gates") == queue.rows("leases") == []
     assert queue.audit(run, "graded", "requeued") == [("graded", {"attempt": 1, "reason": outcome})]
 
@@ -537,6 +543,8 @@ def assert_evidence_failed(queue, run, result):
     assert queue.ending(run) == ("error", "error", "EVIDENCE_MISSING")
     task = queue.task(run)
     assert (task.state, task.not_before, task.finished_at) == (state, 0, NOW)
+    why = (None, None) if run.fixture else ("EVIDENCE_MISSING", "evidence_missing")
+    assert queue.why(run) == why
     assert queue.audit(run, "requeued", "failed", "graded") == [
         (state, {"attempt": 1, "reason": "error"})
     ]
@@ -752,6 +760,63 @@ def test_the_retries_are_those_of_the_config(queue, backoff):
     assert len(queue.audit(run, "requeued")) == 1
 
 
+TURN_CAP = {"outcome": "error", "gate": None, "trajectory": TRAJECTORY | {"caps_hit": "turns"}}
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        (TURN_CAP, (None, "turn_cap")),
+        ({"outcome": "timeout", "gate": None}, (None, "wall_clock_cap")),
+        ({"outcome": "error", "error_code": "SANDBOX_OFF"}, ("SANDBOX_OFF", "sandbox_off")),
+    ],
+    ids=["turn-cap", "timeout", "sandbox-off"],
+)
+def test_a_task_that_fails_says_why(queue, changes, why):
+    run = queue.run()
+    assert queue.finish(run, **changes)["state"] == "failed"
+    assert queue.why(run) == why
+    # The audit says only how the attempt ended.
+    reason = changes["outcome"]
+    assert queue.audit(run, "failed") == [("failed", {"attempt": 1, "reason": reason})]
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        ({"gate": None}, (None, "output_check: gate_request")),
+        ({"outcome": "error"}, (None, "harness_exit")),
+        (
+            {"trajectory": TRAJECTORY | {"complete": 0}},
+            ("TRAJECTORY_INCOMPLETE", "harness_exit"),
+        ),
+    ],
+    ids=["no-gate", "error", "incomplete"],
+)
+def test_only_the_last_failure_of_a_task_says_why(queue, changes, why):
+    queue.restart(queue.conn, "scheduler: { retries: 1, backoff_minutes: [1] }")
+    run = queue.run()
+    assert queue.finish(run, **changes)["state"] == "queued"
+    assert queue.why(run) == (None, None)
+
+    queue.clock.advance(60)
+    run = queue.start()
+    assert queue.finish(run, **changes)["state"] == "failed"
+    assert queue.why(run) == why
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [TURN_CAP, {"outcome": "timeout"}, {"outcome": "error", "error_code": "SANDBOX_OFF"}],
+    ids=["turn-cap", "timeout", "sandbox-off"],
+)
+def test_a_cancelled_task_gets_no_reason(queue, changes):
+    run = queue.run()
+    queue.cancel(run.task_id)
+    assert queue.finish(run, **changes)["state"] == "cancelled"
+    assert queue.why(run) == (None, None)
+
+
 def test_a_fixture_finish_with_a_gate_is_graded_as_an_error(queue):
     run = queue.run(fixture=True)
     assert queue.finish(run, gate=GATE) == {"state": "graded", "terminal_reason": "error"}
@@ -815,6 +880,26 @@ def test_a_failure_inside_the_transaction_leaves_nothing(queue, write):
 
     queue.conn.execute("DROP TRIGGER fail")
     assert queue.finish(run)["state"] == "waiting_gate"
+
+
+def test_a_failed_commit_leaves_the_task_without_a_reason(queue):
+    run = queue.run()
+    # The key is deferred, so every write goes in and only the COMMIT fails.
+    queue.write("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+    queue.write("CREATE TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED)")
+    queue.write(
+        "CREATE TRIGGER broken AFTER UPDATE OF fail_reason ON tasks "
+        "BEGIN INSERT INTO child VALUES (1); END"
+    )
+    before = queue.snapshot()
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        queue.finish(run, **TURN_CAP)
+    assert queue.snapshot() == before
+    assert (queue.task(run).state, *queue.why(run)) == ("running", None, None)
+
+    queue.write("DROP TRIGGER broken")
+    assert queue.finish(run, **TURN_CAP)["state"] == "failed"
+    assert queue.why(run) == (None, "turn_cap")
 
 
 def test_startup_revokes_the_tokens_after_a_crash_behind_the_commit(queue, second, monkeypatch):

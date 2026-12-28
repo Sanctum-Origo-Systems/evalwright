@@ -44,6 +44,24 @@ class TerminalReason(StrEnum):
     LEASE_LOST = "lease_lost"
 
 
+class FailReason(StrEnum):
+    """Why an attempt, or the preflight before it, failed."""
+
+    HARNESS_EXIT = "harness_exit"  # a non-zero exit
+    WORKER_LOST = "worker_lost"
+    LEASE_LOST = "lease_lost"
+    PROVIDER_ERROR = "provider_error"  # a transient one
+    OUTPUT_CHECK = "output_check"
+    PREFLIGHT_FAILED = "preflight_failed"
+    LABEL_BLOCKED = "label_blocked"
+    INVALID_SPEC = "invalid_spec"
+    WALL_CLOCK_CAP = "wall_clock_cap"
+    TURN_CAP = "turn_cap"
+    CANCELLED = "cancelled"
+    EVIDENCE_MISSING = "evidence_missing"
+    SANDBOX_OFF = "sandbox_off"
+
+
 class GateStatus(StrEnum):
     OPEN = "open"
     DECIDED = "decided"

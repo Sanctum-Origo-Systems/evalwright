@@ -265,6 +265,7 @@ def test_a_real_task_is_retried_three_times_with_growing_delays(conn, clock, sto
         task = store.get_task(task_id)
         assert (task.state, task.not_before) == (TaskState.QUEUED, clock.now() + delay)
         assert task.finished_at is None
+        assert (task.fail_code, task.fail_reason) == (None, None)
         meta = {"attempt": n, "reason": "harness_exit"}
         assert _last_audit(conn) == (clock.now(), task_id, "core", "requeued", meta)
 
@@ -272,6 +273,7 @@ def test_a_real_task_is_retried_three_times_with_growing_delays(conn, clock, sto
     assert _fail(conn, store, leases, task_id, FailReason.HARNESS_EXIT) is TaskState.FAILED
     task = store.get_task(task_id)
     assert (task.state, task.finished_at) == (TaskState.FAILED, clock.now())
+    assert (task.fail_code, task.fail_reason) == (None, "harness_exit")
     meta = {"attempt": 4, "reason": "harness_exit"}
     assert _last_audit(conn) == (clock.now(), task_id, "core", "failed", meta)
 
@@ -296,6 +298,7 @@ def test_any_other_reason_fails_the_task_at_once(conn, store, leases, reason, fi
     assert _fail(conn, store, leases, task_id, reason) is TaskState.FAILED
     task = store.get_task(task_id)
     assert (task.state, task.not_before) == (TaskState.FAILED, 0)
+    assert (task.fail_code, task.fail_reason) == (None, reason)
     meta = {"attempt": 1, "reason": reason}
     assert _last_audit(conn) == (NOW, task_id, "core", "failed", meta)
 
@@ -321,6 +324,41 @@ def test_a_cancelled_task_stays_cancelled(conn, store, leases, reason):
     assert _contents(conn) == before
 
 
+@pytest.mark.parametrize("alive", [False, True], ids=["worker-lost", "lease-lost"])
+def test_a_lost_worker_whose_retries_are_used_up_says_so(conn, store, leases, spawner, alive):
+    task_id = _add_task(conn, store)
+    for n in (1, 2, 3, 4):
+        assert store.get_task(task_id).fail_reason is None
+        attempt_id = _start(conn, store, task_id, n)
+        _add_lease(conn, attempt_id, task_id)
+        if alive:
+            spawner.processes[1001] = 7
+        leases.expire(NOW + TTL, spawner)
+        spawner.processes.clear()
+        leases.expire(NOW + TTL, spawner)
+    task = store.get_task(task_id)
+    assert task.state is TaskState.FAILED
+    assert (task.fail_code, task.fail_reason) == (None, "lease_lost" if alive else "worker_lost")
+
+
+@pytest.mark.parametrize("alive", [False, True], ids=["worker-lost", "lease-lost"])
+def test_a_stuck_lease_says_how_its_attempt_was_lost(conn, store, leases, spawner, alive):
+    task_id = _add_task(conn, store)
+    _add_lease(conn, _start(conn, store, task_id), task_id)
+    with transaction(conn):
+        conn.execute("UPDATE leases SET harness_pgid = 5000000, harness_started_at = 77")
+    spawner.groups_gone[5_000_000] = False  # the harness outlives every signal
+    if alive:
+        spawner.processes[1001] = 7
+    leases.expire(NOW + TTL, spawner)
+    assert store.get_task(task_id).fail_reason is None
+    leases.expire(NOW + TTL + 90, spawner)
+    task = store.get_task(task_id)
+    assert task.state is TaskState.FAILED
+    reason = "lease_lost" if alive else "worker_lost"
+    assert (task.fail_code, task.fail_reason) == ("LEASE_LOST", reason)
+
+
 @pytest.mark.parametrize("reason", LOST)
 def test_a_fixture_task_is_retried_when_its_attempt_never_finished(conn, store, leases, reason):
     task_id = _add_task(conn, store, fixture=True)
@@ -331,6 +369,7 @@ def test_a_fixture_task_is_retried_when_its_attempt_never_finished(conn, store, 
         assert store.get_task(task_id).not_before == NOW + delay
     _start(conn, store, task_id, 4)
     assert _fail(conn, store, leases, task_id, reason) is TaskState.FAILED
+    assert store.get_task(task_id).fail_reason == reason
 
 
 @pytest.mark.parametrize("reason", [reason for reason in RETRYABLE if reason not in LOST])
