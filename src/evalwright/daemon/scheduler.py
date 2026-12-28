@@ -89,10 +89,10 @@ class Scheduler:
 
         Call it outside a transaction. What a check raises fails the task and is not raised here.
         Nor is what the spawner raises when it starts a runner: one that can't be started is a
-        lost worker, so its attempt has ended and the retry rule applies. An error from the
-        database, or from the spawner while a lease is handled, is raised. A database error while
-        an attempt is being started leaves no attempt, and the task stays in ``preflight`` until
-        the next daemon start.
+        lost worker, so its attempt has ended and the retry rule applies. What it raises while a
+        lease is handled is logged. An error from the database is raised. One while an attempt is
+        being started leaves no attempt, and the task stays in ``preflight`` until the next daemon
+        start.
         """
         if not self._preflight_reset:
             self._reset_preflight()

@@ -8,6 +8,7 @@ import itertools
 import os
 import signal
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import fields
 from enum import StrEnum
 from pathlib import Path
@@ -24,6 +25,7 @@ from evalwright.core.types import (
     TaskState,
     TerminalReason,
 )
+from evalwright.daemon.log import log
 from evalwright.store.repo import (
     SqliteStore,
     append_audit,
@@ -219,6 +221,10 @@ class Leases:
         Call it on every tick and at daemon start, outside a transaction. It never waits: what is
         still alive gets a signal, and a later call looks again. How far a stop has come is only
         in the store, so a restarted daemon goes on with it.
+
+        What the spawner or the harness's file raises for one lease is logged, and the others are
+        still handled. That lease isn't released on such a call, as its processes may still run.
+        An error from the store is raised.
         """
         for lease in self._select("expires_at <= ? AND stop_started_at IS NULL", now):
             self._end_attempt(lease, now, spawner)
@@ -231,7 +237,12 @@ class Leases:
 
     def _end_attempt(self, lease: Lease, now: int, spawner: Spawner) -> None:
         """End the attempt and start its stop, unless it was ended or extended in the meantime."""
-        alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
+        failures = []
+        with _collect(failures):
+            alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
+        if failures:  # the terminal reason isn't known, so a later call ends the attempt
+            _log_failure(lease, failures)
+            return
         reason = TerminalReason.LEASE_LOST if alive else TerminalReason.WORKER_LOST
         with transaction(self._conn):
             updated = self._conn.execute(
@@ -263,12 +274,23 @@ class Leases:
         ).fetchone()
 
     def _stop(self, lease: Lease, now: int, spawner: Spawner) -> None:
-        """Signal what is left of an ended attempt, or release its lease if nothing is."""
+        """Signal what is left of an ended attempt, or release its lease if nothing is.
+
+        If a check fails, what is left isn't known. The lease then stays, and becomes stuck as if
+        something were.
+        """
+        failures = []
+        pid = pgid = None
+        group_gone = False
         # The runner is checked first, so a harness it started just before it died is still seen.
-        alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
-        pid = lease.holder_pid if alive else None
-        pgid = self._live_group(lease, now, spawner)
-        if pid is None and pgid is None:
+        with _collect(failures):
+            if spawner.process_alive(lease.holder_pid, lease.holder_started_at):
+                pid = lease.holder_pid
+        with _collect(failures):
+            pgid, group_gone = self._look_at_group(lease, spawner)
+        if group_gone:
+            self._record_group_gone(lease, now)
+        if pid is None and pgid is None and not failures:
             self._release(lease)
             return
         stopping_s = now - lease.stop_started_at
@@ -277,41 +299,57 @@ class Leases:
         sig = signal.SIGTERM if stopping_s < _KILL_AFTER_S else signal.SIGKILL
         for target, group in ((pid, False), (pgid, True)):
             if target is not None:
-                with contextlib.suppress(ProcessLookupError):  # it has just exited
+                # ProcessLookupError: it has just exited.
+                with _collect(failures), contextlib.suppress(ProcessLookupError):
                     spawner.signal(target, sig, group)
+        if failures:
+            _log_failure(lease, failures)
         if stopping_s >= _STUCK_AFTER_S:
             self._mark_stuck(lease, now, pid, pgid)
 
-    def _live_group(self, lease: Lease, now: int, spawner: Spawner) -> int | None:
-        """The attempt's harness group, or None if it is gone or none is recorded.
+    def _look_at_group(self, lease: Lease, spawner: Spawner) -> tuple[int | None, bool]:
+        """The attempt's harness group if it is alive, and whether it was seen gone just now.
 
-        The first time a group is seen gone, ``harness_gone_at`` is set, and no group is looked
-        for again. Having none on record doesn't set it: a live runner may still start one.
+        ``(None, False)`` means that no group is recorded, or that it was seen gone before: then
+        it isn't looked for again.
         """
         if lease.harness_gone_at is not None:
-            return None
+            return None, False
         recorded = self._recorded_group(lease)
         if recorded is None:
-            return None
+            return None, False
         pgid, started_at = recorded
         leader = spawner.process_started_at(pgid)
         # An ID isn't reused while its group exists, so another leader means the group is gone.
         # Without a leader, its children may still run.
         if leader == started_at or (leader is None and not spawner.group_gone(pgid)):
-            return pgid
+            return pgid, False
+        return None, True
+
+    def _record_group_gone(self, lease: Lease, now: int) -> None:
+        """Set ``harness_gone_at``, so that no group is looked for again.
+
+        Having no group on record isn't enough for it: a live runner may still start one.
+        """
         with transaction(self._conn):
             self._conn.execute(
                 "UPDATE leases SET harness_gone_at = ? WHERE attempt_id = ?",
                 (now, lease.attempt_id),
             )
-        return None
 
     def _recorded_group(self, lease: Lease) -> tuple[int, int] | None:
-        """The harness group's ID and its leader's start time, from the lease or else the file."""
+        """The harness group's ID and its leader's start time, from the lease or else the file.
+
+        Raises ``OSError`` or ``UnicodeDecodeError`` if there is a file that can't be read: it may
+        be the launcher's, so it doesn't count as missing.
+        """
         if lease.harness_pgid is not None and _may_be_harness(lease.harness_pgid):
             return lease.harness_pgid, lease.harness_started_at
         path = self._home / "tasks" / str(lease.task_id) / "run" / "harness.pgid"
-        recorded = _read_pgid_file(path)
+        try:
+            recorded = _parse_pgid(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
         return recorded if recorded and _may_be_harness(recorded[0]) else None
 
     def _release(self, lease: Lease) -> None:
@@ -327,8 +365,17 @@ class Leases:
                 self.retry_or_fail(task, FailReason(reason))
 
     def _mark_stuck(self, lease: Lease, now: int, pid: int | None, pgid: int | None) -> None:
-        """Fail the task and record what survives, the first time only. The lease stays."""
+        """Fail the task and record what survives, the first time only. The lease stays.
+
+        Changes nothing if the lease was released after it was read: the task may already have a
+        new attempt.
+        """
         with transaction(self._conn):
+            if not self._conn.execute(
+                "SELECT 1 FROM leases WHERE attempt_id = ? AND stop_started_at = ?",
+                (lease.attempt_id, lease.stop_started_at),
+            ).fetchone():
+                return
             # A stuck attempt is its task's last one, so a task has at most one such event.
             if self._conn.execute(
                 "SELECT 1 FROM audit WHERE task_id = ? AND action = 'lease_stuck'",
@@ -400,13 +447,41 @@ def _may_be_harness(pgid: int) -> bool:
 
 
 def _read_pgid_file(path: Path) -> tuple[int, int] | None:
-    """The ``<pgid> <started_at>`` that ``evalwright launch`` wrote, or None if it wrote none.
+    """What ``_parse_pgid`` finds in the file, or None if it is missing or isn't ASCII."""
+    try:
+        return _parse_pgid(path.read_text(encoding="ascii"))
+    except (FileNotFoundError, UnicodeDecodeError):
+        return None
+
+
+def _parse_pgid(text: str) -> tuple[int, int] | None:
+    """The ``<pgid> <started_at>`` that ``evalwright launch`` wrote, or None for any other text.
 
     The launcher puts the whole file in place in one step before it starts the harness. So a file
     with anything else in it isn't the launcher's, and counts as missing.
     """
-    try:
-        pgid, started_at = path.read_text(encoding="ascii").split()
-        return int(pgid), int(started_at)
-    except (FileNotFoundError, ValueError):
+    if not text.isascii():  # int() takes the digits of other scripts too
         return None
+    try:
+        pgid, started_at = text.split()
+        return int(pgid), int(started_at)
+    except ValueError:
+        return None
+
+
+@contextlib.contextmanager
+def _collect(failures: list[Exception]) -> Iterator[None]:
+    """Add what the block raises to ``failures`` instead of raising it.
+
+    Only for looking at processes and signalling them. A store error must end the round, so no
+    store call goes in the block.
+    """
+    try:
+        yield
+    except Exception as error:
+        failures.append(error)
+
+
+def _log_failure(lease: Lease, failures: list[Exception]) -> None:
+    """Log one line for the lease, with the first failure's type. Its message may hold a path."""
+    log(f"lease of attempt {lease.attempt_id} failed: {type(failures[0]).__name__}")

@@ -14,7 +14,6 @@ import os
 import selectors
 import signal
 import socket
-import sys
 import threading
 from collections.abc import Callable, Sequence
 
@@ -27,6 +26,7 @@ from evalwright.daemon.finalize import finalize
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import Leases
 from evalwright.daemon.listener import bind_listener
+from evalwright.daemon.log import log
 from evalwright.daemon.preflight import DRIVERS
 from evalwright.daemon.task_views import list_tasks, show_task
 from evalwright.daemon.tasks import add_task, cancel_task
@@ -187,7 +187,7 @@ class Daemon:
             if error.errno not in _SHORTAGES:
                 raise
             if not self._in_shortage:
-                _log(f"accept failed: {errno.errorcode[error.errno]}: will keep trying")
+                log(f"accept failed: {errno.errorcode[error.errno]}: will keep trying")
             self._in_shortage = True
             return
         self._in_shortage = False
@@ -200,7 +200,7 @@ class Daemon:
         try:
             thread.start()
         except RuntimeError as error:  # out of threads
-            _log(f"thread start failed: {type(error).__name__}: closed the connection")
+            log(f"thread start failed: {type(error).__name__}: closed the connection")
             self._release(conn)
 
     def _is_same_user(self, conn: socket.socket) -> bool:
@@ -210,7 +210,7 @@ class Daemon:
                 return True
             self._audit_refusal("core", {"reason": "peer_uid"})
         except Exception as error:  # whatever went wrong, refuse the peer and keep serving
-            _log(f"peer check failed: {type(error).__name__}: closed the connection")
+            log(f"peer check failed: {type(error).__name__}: closed the connection")
         return False
 
     def _take_slot(self, conn: socket.socket) -> bool:
@@ -260,7 +260,7 @@ class Daemon:
             return json.dumps(response, allow_nan=False).encode() + b"\n"
         except Exception as bug:
             # Neither the message nor the params, which may be private.
-            _log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
+            log(f"{_log_name(line)} failed: {type(bug).__name__}: closed the connection")
             return None
 
     def _add_task(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
@@ -365,20 +365,3 @@ def _log_name(line: bytes) -> str:
     """What the log calls a request that parsed: its method, if that is a known name."""
     name = json.loads(line.decode("utf-8"))["method"]
     return name if rpc.is_known(name) else "an unknown method"
-
-
-def _log(message: str) -> None:
-    """Write one line to stderr, or drop it if stderr can't be written."""
-    line = f"evalwright: {message}\n"
-    stream = sys.stderr
-    if stream is None:  # it was closed before Python started
-        return
-    with contextlib.suppress(OSError, ValueError):  # ValueError: the stream is closed
-        # Past the buffer, if there is one: it would keep a line that failed, and Python would
-        # flush it again at exit, fail and exit 120.
-        raw = getattr(getattr(stream, "buffer", None), "raw", None)
-        # One write, so that lines from two threads don't mix.
-        if raw is None:
-            stream.write(line)
-        else:
-            raw.write(line.encode())
