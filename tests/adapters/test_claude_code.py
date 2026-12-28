@@ -172,6 +172,18 @@ def test_the_policy_hash_changes_with_a_deny_entry_of_the_template(tmp_path, mon
     assert policy_hash(PARSED_ONLY, False) != before
 
 
+def test_the_policy_hash_changes_with_the_instruction_files_of_the_template(tmp_path, monkeypatch):
+    before = policy_hash(PARSED_ONLY, False)
+    template = resources.files("evalwright.adapters").joinpath("claude_settings.json.tmpl")
+    text = template.read_text(encoding="utf-8")
+    assert text.count('"claude-md"') == 1
+    patched = tmp_path / "claude_settings.json.tmpl"
+    patched.write_text(text.replace('"claude-md"', '"managed-only"'), encoding="utf-8")
+    # An absolute path replaces the package folder it's joined to.
+    monkeypatch.setattr(claude_settings, "_TEMPLATE", str(patched))
+    assert policy_hash(PARSED_ONLY, False) != before
+
+
 # ClaudeCode
 
 STREAMS = Path(__file__).resolve().parents[2] / "tests/fixtures/streams"
@@ -849,7 +861,7 @@ def test_collect_reports_the_version_from_the_start_and_runs_nothing(run, launch
 
 
 def test_every_probe_gets_the_settings_and_variables_of_any_other_run(
-    tmp_path, launched, monkeypatch
+    short_tmp, launched, monkeypatch
 ):
     class Probed(FakeLauncher):
         """Ends at once. It keeps the settings, since the self-test removes its folders."""
@@ -861,12 +873,12 @@ def test_every_probe_gets_the_settings_and_variables_of_any_other_run(
 
     launched.kind = Probed
     for name in ("evidence", "keys", "selftest"):
-        (tmp_path / name).mkdir()
+        (short_tmp / name).mkdir()
     # No version in the answer, so the bridge-token probes set up no daemon of their own.
     monkeypatch.setattr(claude_code, "call", lambda *args, **options: {"ok": True})
     clock = FakeClock(1000)
-    adapter = ClaudeCode(tmp_path, PARENT_ENV, clock, sleep=clock.advance)
-    adapter.self_test(tmp_path, PARSED_ONLY, False)
+    adapter = ClaudeCode(short_tmp, PARENT_ENV, clock, sleep=clock.advance)
+    adapter.self_test(short_tmp, PARSED_ONLY, False)
 
     probes = claude_code.selftest.plan(PARSED_ONLY, False)
     assert len(launched) == sum(probe.expected != "FORBIDDEN_SCOPE" for probe in probes)
