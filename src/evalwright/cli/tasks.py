@@ -1,5 +1,7 @@
 """The task commands: thin clients of the daemon's ``task.*`` methods (FR-13).
 
+``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape`` and ``report`` too.
+
 What a command raises, ``main`` prints as one line and turns into the exit code.
 """
 
@@ -8,8 +10,9 @@ import json
 import os
 import sys
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from pathlib import Path
 
 from evalwright.cli.client import ClientError, NoUsableAnswerError, call
 from evalwright.cli.text import one_line
@@ -94,9 +97,9 @@ def add_commands(
 def _cmd_add_mr(args: argparse.Namespace) -> int:
     params = {"class": "mr_review", "template": "mr", "source": args.url}
     try:
-        with _without_an_answer(_MAYBE_ADDED):
+        with without_an_answer(_MAYBE_ADDED):
             result = call("task.add", params, home=args.home, timeout=CALL_SECONDS)
-            _report(
+            report(
                 args,
                 result,
                 lambda: [f"task {result['task_id']} added, label {result['label']}"],
@@ -115,21 +118,21 @@ def _cmd_add_mr(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     result = call("task.list", {}, home=args.home, timeout=CALL_SECONDS)
-    _report(args, result, lambda: _status_lines(result["tasks"], args.clock))
+    report(args, result, lambda: _status_lines(result["tasks"], args.clock))
     return 0
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
-    result = _call_for_task("task.show", args)
-    _report(args, result, lambda: _show_lines(result, args.clock))
+    result = call_for_task("task.show", args)
+    report(args, result, lambda: _show_lines(result, args.clock, args.home))
     return 0
 
 
 def _cmd_cancel(args: argparse.Namespace) -> int:
     maybe = f"the task may have been cancelled: look with evalwright show {args.task_id}"
-    with _without_an_answer(maybe):
-        result = _call_for_task("task.cancel", args)
-        _report(
+    with without_an_answer(maybe):
+        result = call_for_task("task.cancel", args)
+        report(
             args,
             result,
             lambda: [f"task {result['task_id']} {result['state']}"],
@@ -138,15 +141,26 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
-def _call_for_task(method: str, args: argparse.Namespace) -> dict[str, object]:
-    """Call a method on the task the user named. A refusal names that task and gets a hint."""
+def call_for_task(
+    method: str,
+    args: argparse.Namespace,
+    params: dict[str, object] | None = None,
+    more_hints: Mapping[ErrorCode, str] | None = None,
+) -> dict[str, object]:
+    """Call a method on the task the user named. A refusal names that task and gets a hint.
+
+    Without ``params``, the only one is the task's ID.
+    """
     task_id = args.task_id
+    if params is None:
+        params = {"task_id": task_id}
     hints = {
         ErrorCode.NOT_FOUND: "list the tasks with evalwright status",
         ErrorCode.INVALID_STATE: f"look at the task with evalwright show {task_id}",
+        **(more_hints or {}),
     }
     try:
-        return call(method, {"task_id": task_id}, home=args.home, timeout=CALL_SECONDS)
+        return call(method, params, home=args.home, timeout=CALL_SECONDS)
     except EvalwrightError as error:
         if error.code not in hints:
             raise
@@ -156,7 +170,7 @@ def _call_for_task(method: str, args: argparse.Namespace) -> dict[str, object]:
 
 
 @contextmanager
-def _without_an_answer(maybe: str) -> Iterator[None]:
+def without_an_answer(maybe: str) -> Iterator[None]:
     """Around a call that changes something: if no usable answer comes, the error says ``maybe``."""
     try:
         yield
@@ -166,7 +180,20 @@ def _without_an_answer(maybe: str) -> Iterator[None]:
         raise ClientError(f"{error.what}: {maybe}") from error
 
 
-def _report(
+@contextmanager
+def expected_shape() -> Iterator[None]:
+    """Around reading an answer: one of the wrong shape is a ``NoUsableAnswerError``."""
+    try:
+        yield
+    except (KeyError, TypeError, AttributeError) as error:
+        raise NoUsableAnswerError(
+            "the daemon's answer has the wrong shape: "
+            "it may be another version of evalwright, so restart it",
+            "then try again",
+        ) from error
+
+
+def report(
     args: argparse.Namespace,
     result: dict[str, object],
     lines: Callable[[], Iterable[str]],
@@ -180,14 +207,8 @@ def _report(
     if args.json:
         output = [json.dumps(result, sort_keys=True)]
     else:
-        try:
+        with expected_shape():
             output = [one_line(line) for line in lines()]
-        except (KeyError, TypeError, AttributeError) as error:
-            raise NoUsableAnswerError(
-                "the daemon's answer has the wrong shape: "
-                "it may be another version of evalwright, so restart it",
-                "then try again",
-            ) from error
     try:
         for line in output:
             print(line)
@@ -230,8 +251,11 @@ def _status_lines(tasks: list[dict[str, object]], clock: Clock) -> list[str]:
     ]
 
 
-def _show_lines(task: dict[str, object], clock: Clock) -> list[str]:
-    """The task, then each attempt: a line for each value it has and for each of its files."""
+def _show_lines(task: dict[str, object], clock: Clock, home: Path) -> list[str]:
+    """The task, then each attempt: a line for each value it has and for each of its files.
+
+    If the task waits for a decision, the last two lines say what to do next.
+    """
     now = clock.now()
     attempts = task["attempts"]
     lines = [f"task {task['task_id']}", *_value_lines(task, _TASK_FIELDS, now)]
@@ -240,6 +264,14 @@ def _show_lines(task: dict[str, object], clock: Clock) -> list[str]:
     lines.append(f"  attempts: {len(attempts)}")
     for attempt in attempts:
         lines += [f"attempt {attempt['n']}", *_value_lines(attempt, _ATTEMPT_FIELDS, now)]
+    if task["state"] == "waiting_gate":
+        task_id = task["task_id"]
+        is_tampered = task["gate_status"] == "tampered"
+        decide = "the decision has to be made again" if is_tampered else "then decide"
+        lines += [
+            f"read the files in {home}/tasks/{task_id}/artifacts/",
+            f"{decide}: evalwright approve {task_id} or evalwright reject {task_id}",
+        ]
     # Escaped before it is wrapped: an escape is longer than its character.
     return [piece for line in lines for piece in _wrap(one_line(line))]
 
