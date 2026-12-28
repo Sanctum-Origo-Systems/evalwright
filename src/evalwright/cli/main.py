@@ -10,15 +10,18 @@ import sys
 import traceback
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
+from typing import NoReturn
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
+from evalwright.cli import tasks
 from evalwright.cli.client import DEFAULT_HOME, ClientError, load_config
 from evalwright.cli.hook import EVENTS, hook
 from evalwright.cli.init import InitError, init_home
 from evalwright.cli.launch import launch
 from evalwright.config.schema import ConfigError
-from evalwright.core.clock import SystemClock
+from evalwright.core.clock import Clock, SystemClock
 from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
@@ -154,10 +157,11 @@ def _cmd_mcp_worker(args: argparse.Namespace) -> int:
 
 
 class _CommandParser(argparse.ArgumentParser):
-    """A command's parser. With ``takes_child_argv``, its arguments end in ``-- <argv...>``.
+    """A parser whose usage errors are one line. All parsers here are of this class.
 
-    What follows the first ``--`` is another program's argument list. It goes into
-    ``child_argv`` without argparse seeing it, so no flag or further ``--`` is taken from it.
+    With ``takes_child_argv``, a command's arguments end in ``-- <argv...>``. What follows the
+    first ``--`` is another program's argument list. It goes into ``child_argv`` without argparse
+    seeing it, so no flag or further ``--`` is taken from it.
     """
 
     takes_child_argv = False
@@ -172,6 +176,9 @@ class _CommandParser(argparse.ArgumentParser):
         if not namespace.child_argv:
             self.error("a program to run is required after --")
         return namespace, extra
+
+    def error(self, message: str) -> NoReturn:
+        self.exit(2, f"{self.prog}: {_one_line(message)}: see {self.prog} --help\n")
 
 
 def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
@@ -195,13 +202,11 @@ def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CommandParser(
         prog="evalwright", description="A local agent runtime with built-in evals."
     )
     _global_flags(parser, top=True)
-    commands = parser.add_subparsers(
-        dest="command", metavar="<command>", parser_class=_CommandParser
-    )
+    commands = parser.add_subparsers(dest="command", metavar="<command>")
     commands.required = True
     init = commands.add_parser("init", help="set up the home folder; safe to run again")
     _global_flags(init, top=False)
@@ -215,6 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--foreground", action="store_true", required=True, help="stay in this terminal"
     )
     daemon.set_defaults(func=_cmd_daemon)
+    tasks.add_commands(commands, partial(_global_flags, top=False))
     launch_command = commands.add_parser(
         "launch",
         help="internal: record a new process group, then run a program in it",
@@ -240,16 +246,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(
-    argv: Sequence[str] | None = None, *, platform: str = sys.platform, tty: Tty | None = None
+    argv: Sequence[str] | None = None,
+    *,
+    platform: str = sys.platform,
+    tty: Tty | None = None,
+    clock: Clock | None = None,
 ) -> int:
     """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
-    real one.
+    real one. ``clock`` is what ``status`` measures ages with, by default the machine's.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
     args.tty = RealTty() if tty is None else tty
+    args.clock = SystemClock() if clock is None else clock
     try:
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.

@@ -24,10 +24,16 @@ _RETRY_SECONDS = 0.05  # the wait before connecting again to a daemon whose back
 class ClientError(Exception):
     """A call failed for a reason that has no ``ErrorCode``.
 
-    The message says what failed, then how to fix it.
+    The text says what failed, then how to fix it. If the daemon answered with a JSON-RPC error,
+    ``code`` and ``message`` are the ones it sent. Otherwise both are None.
     """
 
     exit_code = 1
+
+    def __init__(self, text: str, *, code: int | None = None, message: str | None = None) -> None:
+        super().__init__(text)
+        self.code = code
+        self.message = message
 
 
 class DaemonNotRunningError(ClientError):
@@ -192,6 +198,8 @@ def _error(code: int, message: str, data: object) -> Exception:
     except ValueError:  # JSON-RPC's own, or from a newer daemon
         return ClientError(
             f"the daemon refused the call: {message} ({code}): "
-            "it may be another version of evalwright, so restart it"
+            "it may be another version of evalwright, so restart it",
+            code=code,
+            message=message,
         )
     return EvalwrightError(known, message, data if isinstance(data, dict) else None)

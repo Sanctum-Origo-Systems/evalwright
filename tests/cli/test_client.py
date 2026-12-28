@@ -166,6 +166,24 @@ def test_a_package_error_keeps_its_code_and_data(short_tmp, serve):
     assert caught.value.data == data
 
 
+def test_a_json_rpc_error_has_its_code_and_message(short_tmp, serve):
+    serve(_error(-32602))
+    with pytest.raises(ClientError) as caught:
+        call("task.add", {}, home=short_tmp)
+    assert (caught.value.code, caught.value.message) == (-32602, "it was refused")
+    assert caught.value.exit_code == 1
+    assert str(caught.value) == (
+        "the daemon refused the call: it was refused (-32602): "
+        "it may be another version of evalwright, so restart it"
+    )
+
+
+def test_a_failure_without_an_answer_has_no_code(short_tmp):
+    with pytest.raises(DaemonNotRunningError) as caught:
+        call("task.add", {}, home=short_tmp)
+    assert (caught.value.code, caught.value.message) == (None, None)
+
+
 def test_the_hint_of_an_error_is_printed(serve, run_main, capsys):
     serve(_error(1010, data={"hint": "free some space"}))
     assert run_main() == 1
