@@ -22,6 +22,8 @@ _FILES = (b"100644", b"100755", b"120000")  # a symlink is written as a file too
 
 # Linux opens no longer path. Without a limit, a few packed bytes of names could fill the memory.
 _MAX_PATH = 4096
+# What is written must be removable, and `empty_work_folder` goes one call deeper for each folder.
+_MAX_PARTS = 200
 _CHUNK = 1 << 16
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY
 
@@ -71,15 +73,23 @@ def write_snapshot(
 def _read_listing(
     commands: Commands, repo: Path, commit: str, budget: Budget, max_files: int, max_bytes: int
 ) -> list[_Entry]:
-    """Every entry of the commit, all of them checked. Stops at the first that is refused."""
+    """Every entry of the commit, all of them checked. Stops at the first that is refused.
+
+    git lists no folders, and a few shared trees can ask for millions. So they are counted too,
+    apart from the files: each entry adds the folders that it doesn't share with the one before.
+    """
     entries: list[_Entry] = []
-    total = 0
+    total = folders = 0
+    before: list[bytes] = []
     with commands.git_stream(["ls-tree", "-r", "-z", "-l", commit], budget, repo=repo) as stream:
         for record in _records(stream):
             entry = _parse(record)
             entries.append(entry)
             total += entry.size
-            if len(entries) > max_files or total > max_bytes:
+            parents = entry.path.split(b"/")[:-1]
+            folders += len(parents) - len(os.path.commonprefix([before, parents]))
+            before = parents
+            if len(entries) > max_files or folders > max_files or total > max_bytes:
                 refuse("snapshot_too_large", "the repository has over 50,000 files or 1 GiB")
     return entries
 
@@ -102,7 +112,7 @@ def _parse(record: bytes) -> _Entry:
     mode, _, object_id, size = fields.split()
     if mode != _SUBMODULE and mode not in _FILES:
         _refuse_unsafe()
-    if len(path) > _MAX_PATH:
+    if len(path) > _MAX_PATH or path.count(b"/") >= _MAX_PARTS:
         raise _too_long()
     try:
         path.decode("utf-8")

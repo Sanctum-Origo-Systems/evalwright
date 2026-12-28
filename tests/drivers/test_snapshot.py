@@ -17,6 +17,7 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.drivers import snapshot
 from evalwright.drivers.commands import Budget, CommandError, Commands
 from evalwright.drivers.snapshot import write_snapshot
+from evalwright.worker.folders import empty_work_folder
 
 MARKER = "the-lazy-dog-said-this"
 SECONDS = 30
@@ -572,3 +573,74 @@ def test_no_wrong_answer_names_a_path(repo, write, commands):
     with pytest.raises(ValueError, match="doesn't match") as raised:
         write(repo.files(MARKER))
     _assert_no_marker(raised.value)
+
+
+# Folders
+
+
+def test_folders_count_too(repo, write, commands, dest):
+    """A few KB of trees can ask for millions of folders, each of which takes a block on disk."""
+    deep = repo.tree((FILE, "f", repo.blob(b"")))
+    for _ in range(9):
+        deep = repo.tree((TREE, "a", deep))
+    commit = repo.commit(*((TREE, f"{n:03}", deep) for n in range(100)))  # 100 files, 1,000 folders
+    with _refuses("snapshot_too_large"):
+        write(commit, max_files=999)
+    _assert_only_listed(commands, commit, dest)
+    write(commit, max_files=1000)
+
+
+def test_a_folder_of_many_files_counts_once(repo, write, dest):
+    x = repo.blob(b"x")
+    inner = repo.tree((FILE, "one", x), (FILE, "two", x))
+    write(repo.commit((TREE, "a", repo.tree((TREE, "b", inner), (FILE, "c", x)))), max_files=3)
+    assert _found(dest) == {"a": None, "a/b": None, "a/b/one": b"x", "a/b/two": b"x", "a/c": b"x"}
+
+
+def test_a_path_too_deep_to_remove_is_refused(repo, commands, clock, tmp_path):
+    def nested(parts: int) -> str:
+        tree = repo.tree((FILE, "f", repo.blob(b"x")))
+        for _ in range(parts - 2):
+            tree = repo.tree((TREE, "a", tree))
+        return repo.commit((TREE, "a", tree))
+
+    work = tmp_path / "work"
+    work.mkdir()
+    dest = work / "files"
+    budget = Budget(clock, SECONDS)
+    commit = nested(201)
+    with pytest.raises(OSError, check=lambda error: error.errno == errno.ENAMETOOLONG):
+        write_snapshot(commands, repo.path, commit, dest, budget)
+    _assert_only_listed(commands, commit, dest)
+    write_snapshot(commands, repo.path, nested(200), dest, budget)
+    assert dest.joinpath(*["a"] * 199, "f").read_bytes() == b"x"
+    empty_work_folder(tmp_path)
+    assert list(work.iterdir()) == []
+
+
+def test_a_folder_that_became_a_link_is_not_followed(tmp_path):
+    """Linux says "not a directory" and macOS "too many links". Both are fine."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "link").symlink_to(outside)
+    folder = os.open(tmp_path, os.O_RDONLY)
+    try:
+        with pytest.raises((EvalwrightError, OSError)):
+            os.close(snapshot._make_folder(folder, b"link"))
+    finally:
+        os.close(folder)
+
+
+def test_a_new_dest_swapped_for_a_link_is_not_followed(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = os.mkdir
+
+    def mkdir(name, mode=0o777, *, dir_fd=None):
+        real(name, mode, dir_fd=dir_fd)
+        os.rmdir(name, dir_fd=dir_fd)
+        os.symlink(outside, name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(snapshot.os, "mkdir", mkdir)
+    with pytest.raises(OSError), snapshot._new_folder(tmp_path / "files"):
+        pass
