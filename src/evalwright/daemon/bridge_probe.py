@@ -7,11 +7,13 @@ it is used directly.
 """
 
 import hashlib
+import os
 import secrets
 import sqlite3
 import tempfile
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -40,9 +42,15 @@ _METHODS = {
 _START_LIMIT_S = 5
 _CALL_LIMIT_S = 5
 _STOP_LIMIT_S = 5
+# Together, the pauses between the tries to remove the home take 2 seconds. The tries' own time
+# comes on top.
+_REMOVE_PAUSE_S = 0.05
+_REMOVE_TRIES = 40
 
 
-def probe_bridge_token(clock: Clock) -> dict[str, str | None]:
+def probe_bridge_token(
+    clock: Clock, wait: Callable[[float], object] = time.sleep
+) -> dict[str, str | None]:
     """Why each of the two probes failed, by the probe's name, or None if it held.
 
     A reason is the first of these that fits:
@@ -54,16 +62,25 @@ def probe_bridge_token(clock: Clock) -> dict[str, str | None]:
     - ``allowed``: the call was accepted.
     - ``tool_error``: it failed with anything but ``FORBIDDEN_SCOPE``.
 
-    The daemon, its thread and its home are gone when this returns or raises. Only a thread that is
-    stuck is left behind, after a few seconds: it can't keep the process alive. An error while the
-    home is set up is raised.
+    The daemon, its thread and its home are gone when this returns or raises, with two exceptions.
+    A thread that is stuck is left behind after a few seconds: it can't keep the process alive. And
+    the home's folder can stay behind in ``/tmp``:
+
+    - if the first removal fails and a fixed number of further tries do too. The pauses before them
+      add up to 2 seconds, and the time that the tries themselves take comes on top. That replaces
+      neither the results nor an exception.
+    - if a Ctrl-C comes during the further tries or their pauses, also a second one. The probe then
+      ends at once with ``KeyboardInterrupt``. After one during the first removal, it still tries.
+
+    An error while the home is set up is raised.
+
+    ``wait`` gets the seconds between two tries to remove the folder.
 
     Don't call it in a process that serves a daemon: the RPC methods are registered for the whole
     process, and the temporary daemon registers its own.
     """
-    # Not the default folder for temporary files: on macOS a socket path in it is too long.
-    with tempfile.TemporaryDirectory(prefix="ew", dir="/tmp") as folder:
-        config = load(Path(folder))
+    with _temporary_home(wait) as home:
+        config = load(home)
         with closing(db.connect(config.db_path())) as conn:
             db.migrate(conn)
             attempt = _start_attempt(conn, clock, config)
@@ -71,6 +88,40 @@ def probe_bridge_token(clock: Clock) -> dict[str, str | None]:
                 if not started:
                     return dict.fromkeys(_METHODS, "daemon_down")
                 return {name: attempt.probe(method) for name, method in _METHODS.items()}
+
+
+@contextmanager
+def _temporary_home(wait: Callable[[float], object]) -> Iterator[Path]:
+    """A new folder, removed when the block ends. A failed removal is tried again, never raised.
+
+    It can fail because the thread of a connection may still add a file of the database, such as
+    ``evalwright.db-wal``, while the folder is emptied.
+    """
+    # Not the default folder for temporary files: on macOS a socket path in it is too long.
+    folder = tempfile.TemporaryDirectory(prefix="ew", dir="/tmp", ignore_cleanup_errors=True)
+    # While this is open, no other folder can get the same inode, so a new one of that name differs.
+    fd = os.open(folder.name, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with folder as name:
+            yield Path(name)
+    finally:
+        try:
+            for _ in range(_REMOVE_TRIES):
+                if not _is_folder_at(fd, folder.name):
+                    break
+                wait(_REMOVE_PAUSE_S)
+                if _is_folder_at(fd, folder.name):  # another folder can have the name by now
+                    folder.cleanup()
+        finally:
+            os.close(fd)
+
+
+def _is_folder_at(fd: int, path: str) -> bool:
+    """Whether ``path`` is still the folder that is open as ``fd``."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.lstat(path))
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)

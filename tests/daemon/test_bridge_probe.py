@@ -2,6 +2,7 @@
 
 import os
 import select
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -133,8 +134,8 @@ def assert_nothing_left(folders, threads):
         assert thread.name != "evalwright-bridge-probe"
 
 
-def probe():
-    return probe_bridge_token(FakeClock(1000))
+def probe(**options):
+    return probe_bridge_token(FakeClock(1000), **options)
 
 
 def test_the_names_are_those_of_the_plan():
@@ -205,6 +206,122 @@ def test_nothing_is_left_after_an_exception_between_the_two_calls(watched, folde
         probe()
     assert during == [True, True, "evalwright-bridge-probe"]
     assert_nothing_left(folders, threads)
+
+
+@pytest.fixture
+def removals(monkeypatch, folders):
+    """What to call in place of each removal of the probe's emptied folder, in order."""
+    real = os.rmdir
+    steps = []
+
+    def rmdir(path, **options):
+        if steps and Path(path) in folders:
+            return steps.pop(0)(real, path)
+        return real(path, **options)
+
+    monkeypatch.setattr(os, "rmdir", rmdir)
+    return steps
+
+
+def add_a_file_first(rmdir, path):
+    """What a connection's thread can do. The removal fails with a real ``OSError``."""
+    (Path(path) / "evalwright.db-wal").touch()
+    rmdir(path)
+
+
+def test_a_failed_removal_does_not_replace_an_interrupt(watched, folders, removals):
+    def interrupt(config):
+        raise KeyboardInterrupt
+
+    waits = []
+    removals.append(add_a_file_first)
+    watched.instead["worker.finish"] = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        probe(wait=waits.append)
+    assert removals == []
+    assert len(waits) >= 1
+    assert [folder.exists() for folder in folders] == [False]
+
+
+def test_a_failed_removal_does_not_replace_the_results(watched, folders, removals):
+    waits = []
+    removals.append(add_a_file_first)
+    assert probe(wait=waits.append) == {FINISH: None, HEARTBEAT: None}
+    assert removals == []
+    assert len(waits) >= 1
+    assert [folder.exists() for folder in folders] == [False]
+
+
+def test_an_interrupt_during_the_first_removal_leaves_no_folder(watched, folders, removals):
+    def interrupt(rmdir, path):
+        raise KeyboardInterrupt
+
+    removals.append(interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        probe(wait=lambda seconds: None)
+    assert removals == []
+    assert [folder.exists() for folder in folders] == [False]
+
+
+def test_a_folder_that_cannot_be_removed_is_left_after_two_seconds(watched, folders, removals):
+    waits = []
+    removals.extend([add_a_file_first] * 1000)
+    assert probe(wait=waits.append) == {FINISH: None, HEARTBEAT: None}
+    assert sum(waits) == pytest.approx(2)
+    assert len(removals) < 1000 - 1  # it was tried again
+    [folder] = folders
+    assert folder.exists()
+    removals.clear()
+    shutil.rmtree(folder)
+
+
+def test_a_new_folder_of_the_same_name_is_not_removed(watched, folders, removals):
+    def replace(rmdir, path):
+        removals.append(replace)  # for the next try, if a connection's thread makes this one fail
+        rmdir(path)
+        removals.clear()
+        os.mkdir(path)
+
+    removals.append(replace)
+    assert probe(wait=lambda seconds: None) == {FINISH: None, HEARTBEAT: None}
+    assert removals == []
+    [folder] = folders
+    folder.rmdir()  # fails if it isn't there
+
+
+def test_a_folder_that_takes_the_name_during_a_pause_is_not_removed(watched, folders, removals):
+    def replace(seconds):
+        [folder] = folders
+        folder.rename(f"{folder}-moved")
+        folder.mkdir()
+        (folder / "note.txt").write_text("fictitious text")
+
+    removals.append(add_a_file_first)
+    assert probe(wait=replace) == {FINISH: None, HEARTBEAT: None}
+    [folder] = folders
+    shutil.rmtree(f"{folder}-moved")
+    assert (folder / "note.txt").read_text() == "fictitious text"
+    shutil.rmtree(folder)
+
+
+def test_no_descriptor_of_the_folder_stays_open(watched, folders, monkeypatch):
+    real_open, real_close = os.open, os.close
+    still_open = set()
+
+    def open_(path, *args, **options):
+        fd = real_open(path, *args, **options)
+        if isinstance(path, str) and Path(path) in folders:
+            still_open.add(fd)
+        return fd
+
+    def close(fd):
+        still_open.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", open_)
+    monkeypatch.setattr(os, "close", close)
+    assert probe() == {FINISH: None, HEARTBEAT: None}
+    assert still_open == set()
 
 
 def snapshot(home):
