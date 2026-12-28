@@ -29,6 +29,10 @@ class SelfTestKey(NamedTuple):
     auth_path: str  # the endpoint's ``auth``
 
 
+class NewerFailureError(Exception):
+    """A failure for the same key was stored while a passing result waited for its row."""
+
+
 def record(
     store: SqliteStore,
     endpoint: str,
@@ -39,18 +43,26 @@ def record(
     cost_usd: float | None,
     *,
     home: Path,
+    after: int | None = None,
 ) -> None:
     """Save the report as ``<home>/selftest/<its sha256>.json`` and add its row.
 
     ``home`` is the evalwright home. A ``cost_usd`` of None, which the harness didn't report, is
-    stored as NULL.
+    stored as NULL. ``after`` is the ``newest_id`` from before the first try: a report that passed
+    adds no row, and raises ``NewerFailureError``, if its key has a failing row newer than that.
     """
     data = canonical(json.loads(report.report))
     sha256 = hashlib.sha256(data).hexdigest()
     # The file first, so that no row names a report that isn't there.
     _save(home / "selftest" / f"{sha256}.json", data)
     key = SelfTestKey(endpoint, harness_version, policy_hash, auth_path)
-    _add_row(store, key, passed=report.passed, report_sha256=sha256, cost_usd=cost_usd)
+    _add_row(store, key, passed=report.passed, report_sha256=sha256, cost_usd=cost_usd, after=after)
+
+
+def newest_id(store: SqliteStore) -> int:
+    """The ID of the newest row of any key, or 0 if there is none."""
+    [newest] = store.conn.execute("SELECT COALESCE(MAX(id), 0) FROM selftests").fetchone()
+    return newest
 
 
 def retry_while_locked(
@@ -119,13 +131,27 @@ def _add_row(
     passed: bool,
     report_sha256: str,
     cost_usd: float | None,
+    after: int | None = None,
 ) -> None:
     with transaction(store.conn):
+        # In the transaction, so that no failure can be stored between the check and the row.
+        if passed and after is not None and _failed_since(store, key, after):
+            raise NewerFailureError("a failure for the same key was stored in the meantime")
         store.conn.execute(
             "INSERT INTO selftests (endpoint, harness_version, policy_hash, auth_path, "
             "passed, report_sha256, cost_usd, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (*key, int(passed), report_sha256, cost_usd, store.clock.now()),
         )
+
+
+def _failed_since(store: SqliteStore, key: SelfTestKey, after: int) -> bool:
+    """Whether exactly this key has a failing row with an ID higher than ``after``."""
+    row = store.conn.execute(
+        "SELECT 1 FROM selftests WHERE endpoint = ? AND harness_version = ? "
+        "AND policy_hash = ? AND auth_path = ? AND passed = 0 AND id > ? LIMIT 1",
+        (*key, after),
+    ).fetchone()
+    return row is not None
 
 
 def _save(path: Path, data: bytes) -> None:

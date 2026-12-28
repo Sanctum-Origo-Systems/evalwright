@@ -11,8 +11,10 @@ import pytest
 from evalwright.adapters.base import SelfTestReport
 from evalwright.core.clock import FakeClock
 from evalwright.daemon.selftests import (
+    NewerFailureError,
     SelfTestKey,
     latest_passed,
+    newest_id,
     record,
     record_sandbox_off,
     retry_while_locked,
@@ -117,6 +119,24 @@ def test_only_the_newest_row_counts(store, clock, tmp_path):
     assert latest_passed(store, KEY) is True
 
 
+def test_a_pass_is_not_stored_after_a_newer_failure(store, tmp_path):
+    after = newest_id(store)
+    assert after == 0
+    record_sandbox_off(store, KEY, 7)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path)  # a newer pass doesn't undo the failure
+    with pytest.raises(NewerFailureError):
+        record(store, *KEY, PASSING, 0.25, home=tmp_path, after=after)
+    assert [row[4] for row in rows(store)] == [0, 1]
+    record(store, *KEY, FAILING, 0.25, home=tmp_path, after=after)
+    assert [row[4] for row in rows(store)] == [0, 1, 0]
+
+
+def test_a_pass_is_stored_after_an_older_failure(store, tmp_path):
+    record_sandbox_off(store, KEY, 7)
+    record(store, *KEY, PASSING, 0.25, home=tmp_path, after=newest_id(store))
+    assert latest_passed(store, KEY) is True
+
+
 @pytest.mark.parametrize("seconds", [0, -60], ids=["same-second", "clock-set-back"])
 def test_the_newest_row_is_the_one_inserted_last(store, clock, tmp_path, seconds):
     record(store, *KEY, PASSING, 0.25, home=tmp_path)
@@ -141,5 +161,8 @@ def test_the_newest_row_is_the_one_inserted_last(store, clock, tmp_path, seconds
 def test_a_row_counts_only_for_exactly_its_key(store, tmp_path, other):
     record(store, *KEY, PASSING, 0.25, home=tmp_path)
     assert latest_passed(store, KEY._replace(**other)) is False
+    after = newest_id(store)
     record_sandbox_off(store, KEY._replace(**other), 7)
     assert latest_passed(store, KEY) is True
+    record(store, *KEY, PASSING, 0.25, home=tmp_path, after=after)
+    assert len(rows(store)) == 3

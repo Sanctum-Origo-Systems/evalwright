@@ -13,6 +13,7 @@ from selftest_agent import Agent, raise_at
 
 from evalwright import __version__
 from evalwright.adapters import selftest
+from evalwright.adapters.base import SelfTestReport
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.selftest import SelfTestError, plan
 from evalwright.classes import loader
@@ -305,6 +306,47 @@ def test_a_lock_that_is_never_released_is_an_error_after_a_minute(
     assert clock.now() == 1060
     lock.execute("ROLLBACK")
     assert rows(store) == []
+
+
+@pytest.mark.parametrize("newer", ["sandbox off", "self-test"])
+def test_a_pass_that_waited_never_hides_a_newer_failure(doctor, harness, store, lock, newer):
+    key = SelfTestKey(
+        "claude-max", VERSION, harness.policy_hash(PARSED_ONLY, False), "subscription_login"
+    )
+    failed = SelfTestReport(False, '{"probes":[]}', 0.25)
+    clock = FakeClock(1000)
+
+    def wait(seconds):
+        clock.advance(seconds)
+        if lock.in_transaction:
+            lock.execute("ROLLBACK")
+            if newer == "sandbox off":
+                main_module.selftests.record_sandbox_off(store, key, 7)
+            else:
+                main_module.selftests.record(store, *key, failed, 0.25, home=harness.agent.home)
+
+    code, _, err = doctor(clock=clock, wait=wait)
+    assert latest_passed(store, key) is False
+    assert [row[4] for row in rows(store)] == [0]
+    assert (code, err) == (1, [LOCKED, NOT_STORED[True]])
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_failure_stored_during_the_first_try_stops_only_a_pass(
+    doctor, harness, store, monkeypatch, passed
+):
+    if not passed:
+        allow_evidence(harness.agent)
+    record = main_module.selftests.record
+
+    def record_after_a_failure(own_store, *args, **options):
+        main_module.selftests.record_sandbox_off(store, SelfTestKey(*args[:4]), 7)
+        record(own_store, *args, **options)
+
+    monkeypatch.setattr(main_module.selftests, "record", record_after_a_failure)
+    code, _, err = doctor()
+    assert (code, err) == (1, [NOT_STORED[True]] if passed else [])
+    assert [row[4] for row in rows(store)] == ([0] if passed else [0, 0])
 
 
 def test_the_result_is_stored_even_if_the_lock_cannot_be_shown(

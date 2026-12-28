@@ -189,7 +189,8 @@ def _store_result(
 ) -> None:
     """Add the self-test's row, if need be once the database is no longer locked.
 
-    Raises ``SelfTestError`` if it can't be added.
+    Raises ``SelfTestError`` if it can't be added, or if it passed and a failure for the same key
+    was stored meanwhile: the older pass would hide it.
     """
 
     def on_locked() -> None:
@@ -202,6 +203,8 @@ def _store_result(
 
     write = partial(selftests.record, store, *key, report, report.cost_usd, home=home)
     try:
+        if report.passed:  # a failure is always stored, so nothing is read for it
+            write = partial(write, after=selftests.newest_id(store))
         selftests.retry_while_locked(store, write, wait=wait, on_locked=on_locked)
     except Exception as error:
         problem = "the result of the self-test was not stored"
