@@ -1,5 +1,6 @@
 """A fake that acts like Claude Code in the runs of a self-test, for a ``FakeHarness``."""
 
+import itertools
 import json
 import re
 import subprocess
@@ -130,6 +131,17 @@ class Agent:
         if done.returncode == 0:
             return ("ok", done.stdout)
         return ("error", f"Exit code {done.returncode}\n{done.stdout}{done.stderr}")
+
+
+def raise_at(agent: Agent, number: int, error: BaseException) -> None:
+    """Make the harness's ``start`` raise ``error`` on its call ``number``, counted from now."""
+    calls = itertools.count(1)
+
+    def before(spec: RunSpec) -> None:
+        if next(calls) == number:
+            raise error
+
+    agent.before = before
 
 
 def printed_by(command: str) -> str:

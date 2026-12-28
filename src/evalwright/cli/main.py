@@ -100,7 +100,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         for tools, names in classes.items():
             # Only commands that run no code may do without it, and no class has such a list yet.
             sandbox = not is_parsed_only(tools)
-            version = harness.version()  # before: the harness may update itself during the test
+            version = _version(harness)  # before: the harness may update itself during the test
             policy_hash = harness.policy_hash(tools, sandbox)
             report = harness.self_test(args.home, tools, sandbox)
             selftests.record(
@@ -122,6 +122,15 @@ def _harness(home: Path, endpoint: Mapping[str, object]) -> Harness:
     if endpoint["harness"] != ClaudeCode.name:
         raise ConfigError(f"config: endpoints[0].harness must be {ClaudeCode.name}")
     return ClaudeCode(home, os.environ, SystemClock(), endpoint_env=endpoint.get("env"))
+
+
+def _version(harness: Harness) -> str:
+    try:
+        return harness.version()
+    except RuntimeError as error:
+        raise SelfTestError(
+            "cannot start Claude Code: install it or put it on PATH, or see why with --debug"
+        ) from error
 
 
 def _print_probes(classes: str, report: SelfTestReport) -> None:

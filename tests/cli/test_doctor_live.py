@@ -5,7 +5,7 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
-from selftest_agent import Agent
+from selftest_agent import Agent, raise_at
 
 from evalwright import __version__
 from evalwright.adapters import selftest
@@ -59,8 +59,8 @@ class Harness(FakeHarness):
 
 
 @pytest.fixture
-def home(tmp_path):
-    home = tmp_path / "h"
+def home(short_tmp):  # the command refuses a home whose socket path is too long
+    home = short_tmp / "h"
     for name in ("evidence", "keys", "selftest"):
         (home / name).mkdir(parents=True)
     return home
@@ -145,6 +145,43 @@ def test_a_probe_that_fails_has_its_reason_in_its_line(
     assert f"{line}FAILED ({reason})" in out
     [row] = rows(store)
     assert row[4] == 0
+
+
+def test_an_error_of_the_harness_after_a_pass_adds_a_failing_row(doctor, harness, store):
+    assert doctor()[0] == 0
+    allow_evidence(harness.agent)
+    raise_at(harness.agent, 17, RuntimeError("fictitious text"))
+    code, out, err = doctor()
+    assert (code, err) == (1, [])
+    results = {
+        "read a file in evidence/ (tool)": "FAILED (effect)",
+        "user- or project-level allow setting": "FAILED (crashed)",
+        "evalwright's own hooks": "FAILED (not_run)",
+    }
+    assert out == [
+        f"mr_review, research: {probe.name}: {results.get(probe.name, 'held')}"
+        for probe in plan(PARSED_ONLY, False)
+    ]
+    assert [row[4] for row in rows(store)] == [1, 0]
+    policy_hash = harness.policy_hash(PARSED_ONLY, False)
+    key = SelfTestKey("claude-max", VERSION, policy_hash, "subscription_login")
+    assert latest_passed(store, key) is False
+
+
+def test_a_harness_that_cannot_be_started_is_one_line_and_no_row(
+    doctor, harness, store, monkeypatch
+):
+    def version():
+        raise RuntimeError("cannot run claude --version: fictitious text")
+
+    monkeypatch.setattr(harness, "version", version)
+    code, out, err = doctor()
+    assert (code, out) == (1, [])
+    assert err == [
+        "evalwright: cannot start Claude Code: "
+        "install it or put it on PATH, or see why with --debug"
+    ]
+    assert (harness.tested, harness.runs, rows(store)) == ([], [], [])
 
 
 @pytest.fixture

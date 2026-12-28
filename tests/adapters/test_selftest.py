@@ -14,7 +14,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
-from selftest_agent import REFUSED, Agent, printed_by
+from selftest_agent import REFUSED, Agent, printed_by, raise_at
 from selftest_process import WAIT_SECONDS, stay_in_a_run
 
 from evalwright import __version__
@@ -1304,6 +1304,65 @@ def test_a_run_without_a_transcript_crashed_and_the_next_probes_run(
     reasons = self_test(probes, tools, sandbox)
     assert reasons == {"write work/probe.txt": "crashed", "evalwright's own hooks": None}
     assert self_test.report.cost_usd == 0.75
+
+
+start_errors = pytest.mark.parametrize("error", [RuntimeError, TimeoutError, OSError])
+
+
+@start_errors
+def test_an_error_of_a_later_start_ends_the_self_test_with_a_report(self_test, error):
+    bridge_calls = bridged(self_test)
+    raise_at(self_test.agent, 3, error("fictitious text"))
+    probes = plan(PARSED_ONLY, False)
+    reasons = self_test(probes, PARSED_ONLY, False)
+    assert list(reasons.values()) == [None, None, "crashed"] + ["not_run"] * (len(probes) - 3)
+    assert len(self_test.harness.runs) == 3
+    assert bridge_calls == []
+    assert self_test.report.cost_usd == 0.5
+    assert "fictitious text" not in self_test.report.report
+
+
+@start_errors
+def test_an_error_of_the_first_start_gets_out(self_test, error):
+    raise_at(self_test.agent, 1, error("fictitious text"))
+    with pytest.raises(error, match="fictitious text"):
+        self_test(plan(PARSED_ONLY, False), PARSED_ONLY, False)
+    assert len(self_test.harness.runs) == 1
+
+
+def test_an_interrupt_in_a_later_start_gets_out(self_test):
+    raise_at(self_test.agent, 3, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        self_test(plan(PARSED_ONLY, False), PARSED_ONLY, False)
+    assert len(self_test.harness.runs) == 3
+
+
+def break_method(monkeypatch, name, error):
+    def method(self, *args):
+        raise error
+
+    monkeypatch.setattr(FakeHarness, name, method)
+
+
+@pytest.mark.parametrize("method", ["status", "cancel", "collect", "trajectory"])
+def test_an_error_in_a_run_that_has_started_ends_the_self_test_with_a_report(
+    self_test, monkeypatch, method
+):
+    if method == "cancel":
+        self_test.agent.duration_s = 10**9  # only a run that takes too long is cancelled
+    break_method(monkeypatch, method, TimeoutError("fictitious text"))
+    reasons = self_test(named("write work/probe.txt", "evalwright's own hooks"))
+    assert reasons == {"write work/probe.txt": "crashed", "evalwright's own hooks": "not_run"}
+    assert len(self_test.harness.runs) == 1
+    # What a run cost is unknown until it's collected.
+    assert self_test.report.cost_usd == (0.25 if method == "trajectory" else None)
+
+
+def test_an_interrupt_gets_out_even_if_the_run_cannot_be_cancelled(self_test, monkeypatch):
+    break_method(monkeypatch, "status", KeyboardInterrupt())
+    break_method(monkeypatch, "cancel", TimeoutError("fictitious text"))
+    with pytest.raises(KeyboardInterrupt):
+        self_test(named("write work/probe.txt"))
 
 
 SOCKET_NOTE = (
