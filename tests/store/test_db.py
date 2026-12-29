@@ -100,6 +100,32 @@ def test_version_two_keeps_a_self_test_and_adds_an_empty_column(conn, monkeypatc
     assert selected.fetchall() == [(*row, None)]
 
 
+def test_version_three_keeps_an_attempt_and_adds_an_empty_column(conn, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "SCHEMA_VERSION", 2)
+        assert db.migrate(conn) == 2
+    conn.execute(
+        "INSERT INTO tasks (id, owner, class, template, spec_path, spec_sha256, label, state, "
+        "created_at) VALUES (7, 'user', 'research', 'research', 'spec.md', ?, 'public', 'failed', "
+        "0)",
+        ("a" * 64,),
+    )
+    conn.execute(
+        "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, state, "
+        "started_at, evidence_dir) VALUES (41, 'uid-1', 7, 1, 'fake', 'fake', '1', 'error', 0, 'e')"
+    )
+    conn.commit()
+    [row] = conn.execute("SELECT * FROM attempts").fetchall()
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 3)
+    assert db.migrate(conn) == 3
+    assert _versions(conn) == [(3,)]
+    selected = conn.execute("SELECT * FROM attempts")
+    assert selected.description[-1][0] == "selftest_id"
+    assert selected.fetchall() == [(*row, None)]
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        conn.execute("UPDATE attempts SET selftest_id = 1")  # there is no such self-test
+
+
 def test_a_second_migrate_changes_nothing(conn):
     db.migrate(conn)
     before = _schema(conn), _versions(conn)

@@ -58,7 +58,6 @@ def build_context(
         attempt_uid=attempt.uid,
         n=attempt.n,
         home=config.home,
-        db_path=config.db_path(),
         run_spec=RunSpec(
             task_dir=task_dir,
             prompt=_prompt(spec.prompt_template, task_dir),

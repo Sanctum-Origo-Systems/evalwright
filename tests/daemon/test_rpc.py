@@ -15,7 +15,7 @@ from evalwright.daemon import rpc
 
 SPEC = Path(__file__).resolve().parents[2] / "SPEC.md"
 LIMIT = 1_048_576
-PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 2}
+PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 3}
 
 
 def _identity(kind: IdentityKind) -> Identity:

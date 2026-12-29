@@ -16,7 +16,6 @@ import os
 import subprocess
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -40,10 +39,7 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.patch import FilePatch, PatchError, parse_patch
 from evalwright.core.types import TerminalReason
 from evalwright.daemon.leases import _read_pgid_file
-from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
 from evalwright.mcp.worker_server import ATTEMPT_VARIABLE, TOKEN_VARIABLE
-from evalwright.store import db
-from evalwright.store.repo import SqliteStore
 from evalwright.worker.folders import (
     UnsafeOutputError,
     add_runner_file,
@@ -106,7 +102,6 @@ class AttemptContext:
     attempt_uid: str
     n: int  # which attempt of the task it is, from 1
     home: Path  # the evalwright home, not the user's
-    db_path: Path  # the daemon's database, used only to record a run without its sandbox
     run_spec: RunSpec = field(repr=False)  # its endpoint_env may be private
     fixture: bool  # a fixture task: graded, and never opens a gate
     class_outputs: tuple[str, ...]  # the files the class writes to artifacts/
@@ -145,15 +140,15 @@ def run_attempt(
     ``ok`` run becomes an ``error`` if its review fails the check or its class outputs can't be
     staged safely.
 
-    If the sandbox wasn't confirmed, a failing self-test row is added for the run's key before the
-    finish, so that no other task is dispatched with that key in between.
+    If the sandbox isn't confirmed, a heartbeat tells the daemon before the harness is stopped. Then
+    the daemon knows it even if this process ends before the finish.
 
     If the lease is lost while the harness runs, the harness is stopped, and there is no evidence
     and no finish. An error or an interrupt while the harness runs stops the harness as well, even
     if more interrupts follow, and is then raised. If the sandbox wasn't confirmed and the
     harness's ``collect`` or ``trajectory`` fails, the finish has an empty usage and trajectory.
-    Any other error from the daemon, its database or the harness is raised, and so is one that
-    leaves no valid evidence to send. The process then ends, and so the daemon ends the attempt.
+    Any other error from the daemon or the harness is raised, and so is one that leaves no valid
+    evidence to send. The process then ends, and so the daemon ends the attempt.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
@@ -203,8 +198,6 @@ def run_attempt(
     except BaseException:  # an interrupt too: nobody else would stop the harness
         _stop(harness, handle)
         raise
-    if end.sandbox_off:
-        _record_sandbox_off(ctx, version, clock)
     scope = None
     if ctx.fixture:
         after = snapshot_scope(ctx.run_spec.task_dir)
@@ -240,13 +233,6 @@ def run_attempt(
         review=review,
         started=True,
     )
-
-
-def _record_sandbox_off(ctx: AttemptContext, version: str, clock: Clock) -> None:
-    """Add the failing self-test row, so that the next dispatch with the run's key is refused."""
-    key = SelfTestKey(ctx.endpoint, version, ctx.policy_hash, ctx.auth_path, ctx.endpoint_sha256)
-    with closing(db.connect(ctx.db_path)) as conn:
-        record_sandbox_off(SqliteStore(conn, clock), key, ctx.attempt_id)
 
 
 def _stop(harness: Harness, handle: RunHandle) -> None:
@@ -377,11 +363,11 @@ class _Daemon:
         """Whether the last accepted heartbeat is longer ago than the lease lasts."""
         return self._clock.monotonic_ms() - self._accepted_ms > self._ttl_ms
 
-    def heartbeat(self, **group: int) -> dict[str, object]:
-        """Send one ``worker.heartbeat``, with the harness's process group once there is one."""
+    def heartbeat(self, **report: int) -> dict[str, object]:
+        """Send one ``worker.heartbeat``, with what there is to report about the harness."""
         # The daemon extends the lease before its reply arrives, so the time is the one before.
         sent_ms = self._clock.monotonic_ms()
-        result = self._client.call("worker.heartbeat", {**self._attempt, **group})
+        result = self._client.call("worker.heartbeat", {**self._attempt, **report})
         self._accepted_ms = sent_ms
         return result
 
@@ -494,10 +480,14 @@ def _watch(
     cancelled, if the sandbox isn't confirmed, or if the run isn't over at ``cap_ms``, on the
     monotonic clock. No heartbeat follows the one that says the task is cancelled. Returns as
     soon as the lease is lost.
+
+    If the sandbox isn't confirmed, one more heartbeat says so before the cancel. It isn't sent
+    again if it gets no reply, because the harness mustn't run on until there is one.
     """
     run_dir = ctx.run_spec.task_dir / "run"
     sandbox = _Sandbox(run_dir / "harness.jsonl", clock) if ctx.run_spec.sandbox else None
     group: tuple[int, int] | None = None
+    named: dict[str, int] = {}  # the group, as a heartbeat names it
     next_ms = clock.monotonic_ms()
     end = _End()
     stopped = False
@@ -508,11 +498,12 @@ def _watch(
         # group, and the stream gets no more lines.
         running = harness.status(handle).state == "running"
         group = group or _read_pgid_file(run_dir / "harness.pgid")
+        if group is not None:
+            named = {"harness_pgid": group[0], "harness_started_at": group[1]}
         due = now_ms >= next_ms and not end.cancelled
-        if group is not None and due and not daemon.lease_ran_out():
-            pgid, leader_started_at = group
+        if named and due and not daemon.lease_ran_out():
             try:
-                result = daemon.heartbeat(harness_pgid=pgid, harness_started_at=leader_started_at)
+                result = daemon.heartbeat(**named)
                 end.cancelled = result.get("cancelled") is True
             except ClientError:
                 pass  # no reply: the run goes on until the lease has run out
@@ -523,9 +514,20 @@ def _watch(
             next_ms = now_ms + 1000 * ctx.heartbeat_s
         if daemon.lease_ran_out():
             return _End(lease_lost=True)
-        if sandbox is not None and not end.cancelled:  # a cancelled run may have no first line
+        # A cancelled run may have no first line.
+        if sandbox is not None and not end.cancelled and not end.sandbox_off:
             sandbox.look(running=running)
-            end.sandbox_off = sandbox.off
+            if sandbox.off:
+                end.sandbox_off = True
+                try:
+                    result = daemon.heartbeat(**named, sandbox_off=True)
+                    end.cancelled = result.get("cancelled") is True
+                except ClientError:
+                    pass  # no reply: the finish says it too
+                except EvalwrightError as error:
+                    if error.code in _LOST_CODES:
+                        return _End(lease_lost=True)
+                    # Not raised: without a finish, this would count as a lost worker.
         over = not running and (group is None or _group_gone(*group))
         if not stopped:
             stopped = end.cancelled or end.sandbox_off

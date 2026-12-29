@@ -32,7 +32,7 @@ from evalwright.store.repo import SqliteStore
 WAIT_SECONDS = 5
 LIMIT = 1_048_576
 NOW = 1000
-PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 2}
+PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 3}
 
 
 @pytest.fixture(autouse=True)

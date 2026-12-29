@@ -21,7 +21,7 @@ from evalwright.daemon.listener import _lock
 from evalwright.daemon.log import log
 from evalwright.daemon.preflight import Preflight, fetch_source, no_git_in_work
 from evalwright.daemon.scheduler import Scheduler
-from evalwright.daemon.selftests import SelfTestKey, endpoint_sha256, latest_passed
+from evalwright.daemon.selftests import SelfTestKey, endpoint_sha256, passing_id
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.registry import DRIVERS
 from evalwright.security.endpoints import Endpoint, allows, choose, endpoints
@@ -121,6 +121,7 @@ class EndpointChooser:
         self._store = store
         self._harness = harness
         self._tested_version: str | None = None
+        self._selftest_id: int | None = None
 
     def choose_endpoint(self, task: Task) -> str:
         """The ID of the endpoint for the task. Raises what ``choose`` does."""
@@ -141,6 +142,10 @@ class EndpointChooser:
         """
         return self._tested_version
 
+    def selftest_id(self) -> int | None:
+        """The ID of that self-test's row, or None if there is none that passed."""
+        return self._selftest_id
+
     def _passed(self, class_: str, endpoint: Endpoint) -> bool:
         """Whether the newest self-test passed for what a task of the class would run with."""
         tools = class_spec(class_).allowed_tools
@@ -148,7 +153,8 @@ class EndpointChooser:
         version = self._tested_version = self._harness.version()
         settings = endpoint_sha256(endpoint.harness, endpoint.env)
         key = SelfTestKey(endpoint.id, version, policy_hash, endpoint.auth, settings)
-        return latest_passed(self._store, key)
+        self._selftest_id = passing_id(self._store, key)
+        return self._selftest_id is not None
 
 
 @contextmanager
@@ -180,5 +186,6 @@ def open_scheduler(
             harness=harness.name,
             harness_version=harness.version,
             tested_version=chooser.tested_version,
+            selftest_id=chooser.selftest_id,
             rng=secrets.token_bytes,
         )

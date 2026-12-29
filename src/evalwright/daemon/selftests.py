@@ -17,7 +17,7 @@ from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.classes.loader import class_names, class_spec
 from evalwright.config.load import Config
 from evalwright.security.signing import canonical
-from evalwright.store.repo import SqliteStore, transaction
+from evalwright.store.repo import SqliteStore, _require_transaction, transaction
 
 # For how long ``retry_while_locked`` tries again.
 RETRY_SECONDS = 60
@@ -159,20 +159,41 @@ def _is_locked(error: sqlite3.OperationalError) -> bool:
 
 def record_sandbox_off(store: SqliteStore, key: SelfTestKey, attempt_id: int) -> None:
     """Add a failing row for ``key``, whose attempt ``attempt_id`` ran without its sandbox."""
-    report = canonical({"reason": "SANDBOX_OFF", "attempt": attempt_id})
-    sha256 = hashlib.sha256(report).hexdigest()
-    _add_row(store, key, passed=False, report_sha256=sha256, cost_usd=0)
+    with transaction(store.conn):
+        _insert_sandbox_off(store.conn, key, attempt_id, store.clock.now())
+
+
+def record_sandbox_off_in(conn: sqlite3.Connection, attempt_id: int, *, at: int) -> None:
+    """``record_sandbox_off`` as part of the transaction on ``conn`` that ends the attempt.
+
+    The key is that of the row in the attempt's ``selftest_id``, whatever the config and the
+    harness are by now. An attempt without one gets no row. Committing is up to the caller.
+    Raises ``RuntimeError`` if no transaction is open.
+    """
+    _require_transaction(conn)
+    row = conn.execute(
+        "SELECT s.endpoint, s.harness_version, s.policy_hash, s.auth_path, s.endpoint_sha256 "
+        "FROM attempts AS a JOIN selftests AS s ON s.id = a.selftest_id WHERE a.id = ?",
+        (attempt_id,),
+    ).fetchone()
+    if row is not None:
+        _insert_sandbox_off(conn, SelfTestKey(*row), attempt_id, at)
 
 
 def latest_passed(store: SqliteStore, key: SelfTestKey) -> bool:
     """Whether the newest row for exactly this key passed. False if there is none."""
+    return passing_id(store, key) is not None
+
+
+def passing_id(store: SqliteStore, key: SelfTestKey) -> int | None:
+    """The ID of the newest row for exactly this key, or None if it failed or there is none."""
     # By ID and not by time: a clock that was set back must not hide a later failure.
     row = store.conn.execute(
-        "SELECT passed FROM selftests WHERE endpoint = ? AND harness_version = ? "
+        "SELECT id, passed FROM selftests WHERE endpoint = ? AND harness_version = ? "
         "AND policy_hash = ? AND auth_path = ? AND endpoint_sha256 = ? ORDER BY id DESC LIMIT 1",
         tuple(key),
     ).fetchone()
-    return row is not None and row[0] == 1
+    return row[0] if row is not None and row[1] == 1 else None
 
 
 def _add_row(
@@ -188,12 +209,30 @@ def _add_row(
         # In the transaction, so that no failure can be stored between the check and the row.
         if passed and after is not None and _failed_since(store, key, after):
             raise NewerFailureError("a failure for the same key was stored in the meantime")
-        store.conn.execute(
-            "INSERT INTO selftests (endpoint, harness_version, policy_hash, auth_path, "
-            "endpoint_sha256, passed, report_sha256, cost_usd, at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (*key, int(passed), report_sha256, cost_usd, store.clock.now()),
-        )
+        _insert(store.conn, key, passed, report_sha256, cost_usd, store.clock.now())
+
+
+def _insert_sandbox_off(
+    conn: sqlite3.Connection, key: SelfTestKey, attempt_id: int, at: int
+) -> None:
+    report = canonical({"reason": "SANDBOX_OFF", "attempt": attempt_id})
+    _insert(conn, key, False, hashlib.sha256(report).hexdigest(), 0, at)
+
+
+def _insert(
+    conn: sqlite3.Connection,
+    key: SelfTestKey,
+    passed: bool,
+    report_sha256: str,
+    cost_usd: float | None,
+    at: int,
+) -> None:
+    conn.execute(
+        "INSERT INTO selftests (endpoint, harness_version, policy_hash, auth_path, "
+        "endpoint_sha256, passed, report_sha256, cost_usd, at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (*key, int(passed), report_sha256, cost_usd, at),
+    )
 
 
 def _failed_since(store: SqliteStore, key: SelfTestKey, after: int) -> bool:

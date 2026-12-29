@@ -429,6 +429,18 @@ def test_a_later_endpoint_is_used_if_only_that_one_has_passed(make_home):
     assert home.rows("SELECT endpoint FROM attempts") == [("two",)]
 
 
+def test_an_attempt_has_the_id_of_the_newest_self_test_of_its_endpoint(make_home):
+    home = make_home(BOTH_PUBLIC, passed=False)
+    pass_self_test(home.store, home.config, index=1)
+    pass_self_test(home.store, home.config, index=1)
+    pass_self_test(home.store, home.config, report=FAILING)  # another endpoint's is the newest
+    home.add_task()
+    home.run()
+    assert home.rows("SELECT endpoint, selftest_id FROM attempts") == [("two", 2)]
+    [spawned] = home.spawner.spawns
+    assert spawned.attempt.selftest_id == 2
+
+
 def test_an_endpoint_that_never_passed_runs_nothing(make_home):
     home = make_home(ONE_EACH)  # the endpoint that did pass doesn't allow the label
     task_id = home.add_task(label=TaskLabel.WORK_CONFIDENTIAL)

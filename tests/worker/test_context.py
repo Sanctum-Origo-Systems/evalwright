@@ -31,7 +31,6 @@ CTX = AttemptContext(
     attempt_uid="01FICTITIOUSATTEMPTUID0001",
     n=2,
     home=HOME,
-    db_path=HOME / "evalwright.db",
     run_spec=RUN_SPEC,
     fixture=True,
     class_outputs=("review.md", "review.json"),

@@ -1,5 +1,6 @@
 """Lease expiry: ending, stopping and releasing an attempt (SPEC.md#leases-retries-and-caps)."""
 
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,8 @@ ATTEMPT = 41
 RUNNER, RUNNER_STARTED = 1001, 7
 GROUP, GROUP_STARTED = 500, 77
 OTHER_GROUP = 600
+SELFTEST = 8  # the passing self-test that dispatch found
+KEY = ("claude-max", "1.2.3", "ab" * 32, "subscription_login", "ef" * 32)  # and its key
 # The test process's own group stands in for the daemon's. Its start time is up to the fake.
 NEVER_SIGNALLED = [0, 1, os.getpgrp()]
 NEVER_SIGNALLED_IDS = ["zero", "one", "own"]
@@ -118,6 +121,24 @@ class Daemon:
     def write_pgid_file(self, text):
         self.pgid_file().write_text(text, encoding="utf-8")
 
+    def sandbox_was_off(self, *, dispatched_by=SELFTEST):
+        """Leave the attempt as its dispatch and a heartbeat with ``sandbox_off`` do."""
+        self.write(
+            "INSERT INTO selftests (id, endpoint, harness_version, policy_hash, auth_path, "
+            "endpoint_sha256, passed, report_sha256, at) VALUES (?, ?, ?, ?, ?, ?, 1, 'r', 0)",
+            *(SELFTEST, *KEY),
+        )
+        self.write(
+            "UPDATE attempts SET selftest_id = ?, error_code = 'SANDBOX_OFF' WHERE id = ?",
+            *(dispatched_by, ATTEMPT),
+        )
+
+    def failed_selftests(self):
+        return self.conn.execute(
+            "SELECT endpoint, harness_version, policy_hash, auth_path, endpoint_sha256, "
+            "report_sha256, cost_usd, at FROM selftests WHERE passed = 0"
+        ).fetchall()
+
     def end_runner(self):
         del self.spawner.processes[RUNNER]
 
@@ -161,7 +182,7 @@ class Daemon:
         return [(*row, json.loads(meta)) for *row, meta in rows]
 
     def contents(self):
-        tables = ("leases", "attempts", "tasks", "identities", "audit")
+        tables = ("leases", "attempts", "tasks", "identities", "audit", "selftests")
         return [self.conn.execute(f"SELECT * FROM {table}").fetchall() for table in tables]
 
 
@@ -489,6 +510,105 @@ def test_an_attempt_found_gone_after_90_seconds_was_not_stuck(daemon):
     assert daemon.lease() is None
     assert daemon.task.state is TaskState.QUEUED
     assert daemon.events("lease_stuck") == []
+
+
+# A heartbeat said that the sandbox was off
+
+
+OFF_REPORT = hashlib.sha256(b'{"attempt":41,"reason":"SANDBOX_OFF"}').hexdigest()
+
+
+def _error_code(daemon):
+    return daemon.conn.execute(
+        "SELECT error_code FROM attempts WHERE id = ?", (ATTEMPT,)
+    ).fetchone()
+
+
+@pytest.mark.parametrize("fixture", [False, True], ids=["real", "fixture"])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("alive", [False, True], ids=["worker-lost", "lease-lost"])
+def test_a_run_without_its_sandbox_fails_its_task_for_good(daemon, alive, restart, fixture):
+    daemon.sandbox_was_off()
+    if fixture:
+        daemon.write(
+            "INSERT INTO eval_runs (id, mode, suite, k, endpoint, harness_version, started_at) "
+            "VALUES (3, 'replay', 'mvp-v1', 1, 'fake', '1', 0)"
+        )
+        daemon.write("UPDATE tasks SET eval_run_id = 3")
+    if not alive:
+        daemon.end_runner()
+    if restart:
+        daemon.restart()
+    daemon.expire()
+    assert daemon.attempt() == ("error", "error", NOW)
+    assert _error_code(daemon) == ("SANDBOX_OFF",)
+    assert daemon.failed_selftests() == [(*KEY, OFF_REPORT, 0.0, NOW)]
+    assert daemon.revoked_at() == [NOW, NOW]
+    meta = {"attempt": 1, "terminal_reason": "error"}
+    assert daemon.events("attempt_ended") == [(NOW, daemon.task_id, "core", meta)]
+    assert daemon.task.state is TaskState.RUNNING  # until the group is gone
+
+    if restart:
+        daemon.restart()
+    daemon.spawner.processes.clear()
+    daemon.end_group()
+    daemon.expire(10)
+    task = daemon.task
+    assert daemon.lease() is None
+    assert (task.state, task.finished_at) == (TaskState.FAILED, NOW + 10)
+    assert (task.fail_code, task.fail_reason) == ("SANDBOX_OFF", "sandbox_off")
+    assert daemon.events("requeued") == []
+    assert len(daemon.failed_selftests()) == 1
+
+
+def test_a_cancelled_run_without_its_sandbox_adds_the_row_and_the_task_stays_cancelled(daemon):
+    daemon.sandbox_was_off()
+    daemon.cancel()
+    cancelled = daemon.task
+    daemon.end_runner()
+    daemon.end_group()
+    daemon.expire()
+    assert daemon.attempt() == ("error", "error", NOW)
+    assert daemon.failed_selftests() == [(*KEY, OFF_REPORT, 0.0, NOW)]
+    assert (daemon.lease(), daemon.task) == (None, cancelled)
+
+
+def test_a_run_without_its_sandbox_whose_group_survives_is_stuck(daemon):
+    daemon.sandbox_was_off()
+    daemon.end_runner()
+    for after in (0, 90, 120):
+        daemon.expire(after)
+    failed = daemon.task
+    assert (failed.state, failed.fail_code) == (TaskState.FAILED, "LEASE_LOST")
+    assert failed.fail_reason == "sandbox_off"
+    meta = {"attempt": 1, "pid": None, "pgid": GROUP}
+    assert daemon.events("lease_stuck") == [(NOW + 90, daemon.task_id, "core", meta)]
+    daemon.end_group()
+    daemon.expire(130)
+    assert (daemon.lease(), daemon.task) == (None, failed)
+    assert len(daemon.failed_selftests()) == 1
+
+
+def test_an_attempt_that_knows_no_self_test_adds_no_row(daemon):
+    daemon.sandbox_was_off(dispatched_by=None)
+    daemon.end_runner()
+    daemon.end_group()
+    daemon.expire()
+    assert daemon.attempt() == ("error", "error", NOW)
+    assert daemon.failed_selftests() == []
+    assert (daemon.task.state, daemon.task.fail_code) == (TaskState.FAILED, "SANDBOX_OFF")
+
+
+def test_a_row_that_cannot_be_added_leaves_the_attempt_running(daemon):
+    daemon.sandbox_was_off()
+    daemon.write(
+        "CREATE TRIGGER fail BEFORE INSERT ON selftests BEGIN SELECT RAISE(ABORT, 'injected'); END"
+    )
+    before = daemon.contents()
+    with pytest.raises(sqlite3.IntegrityError, match="injected"):
+        daemon.expire()
+    assert daemon.contents() == before
+    assert daemon.attempt() == (None, "running", None)
 
 
 def _run_before_marking_stuck(daemon, step):
