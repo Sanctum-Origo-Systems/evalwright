@@ -51,7 +51,7 @@ class SchedulerLoop:
     stopping daemon's socket is gone before its process is, so without the lock a new daemon could
     requeue a task that the old one is still checking.
 
-    ``after_tick`` is called after each tick.
+    ``after_tick`` is called after each tick, in the same thread: no tick starts before it returns.
     """
 
     def __init__(
@@ -102,6 +102,10 @@ class SchedulerLoop:
         """Let no further tick start, and make ``run`` return. Doesn't wait for it."""
         self._stopped.set()
         self._wake.set()
+
+    def stopping(self) -> bool:
+        """Whether ``stop`` was called. Any thread may ask."""
+        return self._stopped.is_set()
 
     def _rest(self) -> None:
         """Wait for the next round, and clear the event before that starts.

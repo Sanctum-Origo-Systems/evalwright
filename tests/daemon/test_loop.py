@@ -184,6 +184,24 @@ def test_no_tick_starts_after_a_stop():
     assert during.events == ["open", "tick", "close"]
 
 
+@pytest.mark.usefixtures("no_hang")
+def test_it_is_stopping_from_the_stop_on_and_not_after_a_wake():
+    seen = []
+
+    def after_tick():
+        seen.append(loop.stopping())
+        loop.wake()
+        seen.append(loop.stopping())
+        loop.stop()
+        seen.append(loop.stopping())
+
+    loop = SchedulerLoop(RecordingScheduler().open, NEVER_S, after_tick=after_tick)
+    assert not loop.stopping()
+    loop.run()
+    assert seen == [False, False, True]
+    assert loop.stopping()
+
+
 # What it survives
 
 

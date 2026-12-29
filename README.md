@@ -4,8 +4,7 @@ A local agent runtime with built-in evals.
 
 > **Status: pre-alpha.** It installs from a checkout, reviews a merge request with Claude Code and
 > takes your signed decision on the draft: see [First run](#first-run). Interfaces may still change.
-> Not there yet: GitHub pull requests, research and plan tasks, the eval command, and the automatic
-> deletion of old files.
+> Not there yet: GitHub pull requests, research and plan tasks, and the eval command.
 
 ## What it is
 
@@ -125,16 +124,18 @@ The change is compared with the project's default branch. For another target, ad
 ### Old files
 
 The files of a task that is over are kept for a while, how long depends on its label. Then they are
-due, but today they go only when you say so. The first command lists what is due, and the second one
-has the daemon delete it:
+due, and the daemon deletes them: after its start and once a day, at `sweep_time` under `retention`
+in `~/evalwright/config.yaml`, by default 09:00. The first command lists what is due, and the second
+one has the daemon delete it at once:
 
 ```sh
 evalwright clean --dry-run
 evalwright clean
 ```
 
-`evalwright pin <id>` keeps a task's files until you run `evalwright unpin <id>`. The rules are in
-[Retention](SPEC.md#retention).
+`evalwright pin <id>` keeps a task's files until you run `evalwright unpin <id>`. Pin what you
+want to keep before it is due: what became due while the daemon wasn't running goes right after its
+start, without a question. The rules are in [Retention](SPEC.md#retention).
 
 ### If a task fails
 
