@@ -330,12 +330,12 @@ def append_audit(
     conn.execute(
         "INSERT INTO audit (seq, at, task_id, actor, action, meta, prev_hash, hash) "
         "VALUES (:seq, :at, :task_id, :actor, :action, :meta, :prev_hash, :hash)",
-        row | {"hash": _audit_hash(row)},
+        row | {"hash": audit_hash(row)},
     )
     return row["seq"]
 
 
-def _audit_hash(row: dict[str, object]) -> str:
+def audit_hash(row: dict[str, object]) -> str:
     """The ``hash`` of an audit row, given as its other columns by name."""
     return hashlib.sha256(f"{row['prev_hash']}{_canonical_json(row)}".encode()).hexdigest()
 
