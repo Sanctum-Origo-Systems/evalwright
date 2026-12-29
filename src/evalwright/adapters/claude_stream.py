@@ -50,6 +50,9 @@ _REFUSED = re.compile(
 # program's version or an address. Some builds print their name first.
 _VERSION = re.compile(r"(?:claude +)?(\d+\.\d+\.\d+[-+.\w]*)")
 
+# What an error category looks like. Anything else could be a text that names something private.
+_CATEGORY = re.compile(r"[a-z_]{1,40}")
+
 type _Line = dict[str, object]
 
 
@@ -162,6 +165,46 @@ def read_exit_code(harness_jsonl: Path) -> int | None:
     """
     result = _final_result(_read_file(harness_jsonl))
     return None if result is None else int(result.get("is_error") is True)
+
+
+def unanswered(events: list[_Line]) -> str | None:
+    """Why the model gave no answer in the run with these events, or None if it gave one.
+
+    The cause has at most the HTTP status and the category of the error. The harness's own text is
+    never part of it: that may name an account, a path or a token.
+    """
+    answer, result = _last(events, "assistant"), _last(events, "result") or {}
+    status = result.get("api_error_status")
+    if answer is not None and answer.get("error") is None and type(status) not in (int, float):
+        return None
+    cause = _cause(status, (answer or {}).get("error"))
+    if answer is None and not cause:
+        retry = _last(events, "system", "api_retry") or {}
+        cause = _cause(retry.get("error_status"), retry.get("error"))
+    return cause or "no reason given"
+
+
+def last_result_text(events: list[_Line]) -> str | None:
+    """The text of the last ``result`` event. It may hold anything: redact it to show it."""
+    return _text((_last(events, "result") or {}).get("result"))
+
+
+def _last(events: list[_Line], kind: str, subtype: str | None = None) -> _Line | None:
+    """The last event of this type, and of this subtype if one is given."""
+    for event in reversed(events):
+        if event.get("type") == kind and subtype in (None, event.get("subtype")):
+            return event
+    return None
+
+
+def _cause(status: object, category: object) -> str:
+    """The parts that can be shown, or an empty string."""
+    parts = []
+    if type(status) is int and 100 <= status <= 599:
+        parts.append(f"API error {status}")
+    if isinstance(category, str) and _CATEGORY.fullmatch(category):
+        parts.append(category)
+    return ", ".join(parts)
 
 
 def _read_file(path: Path) -> list[_Line]:

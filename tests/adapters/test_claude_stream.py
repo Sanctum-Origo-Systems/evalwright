@@ -18,6 +18,7 @@ from evalwright.adapters.claude_stream import (
     StreamTrajectory,
     read_usage,
     to_trajectory,
+    unanswered,
     version_in,
 )
 from evalwright.core.errors import ErrorCode
@@ -837,6 +838,108 @@ def test_huge_counts_whose_sum_has_too_many_digits_can_be_written(build):
 def test_a_count_and_a_sum_have_the_same_limit(build, changed, tokens):
     end = build(INIT, _assistant("m1", _text(), usage={**USAGE, **changed})).events[-1]
     assert (end["input_tokens"], end["output_tokens"]) == tokens
+
+
+# Whether the model answered
+
+ANSWER = _assistant("m1", _text())
+
+
+def _failed(category="server_error"):
+    return {**ANSWER, "error": category}
+
+
+def _ended(status=None):
+    return {**RESULT, "is_error": True, "api_error_status": status}
+
+
+def _retry(status=None, category="overloaded"):
+    return {"type": "system", "subtype": "api_retry", "error_status": status, "error": category}
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [INIT, ANSWER],
+        [INIT, ANSWER, RESULT],
+        [INIT, ANSWER, _ended()],
+        [INIT, {**ANSWER, "error": None}, RESULT],
+        [INIT, _retry(529), ANSWER],
+        [INIT, ANSWER, _retry(529)],
+        [INIT, _failed(), ANSWER, RESULT],
+        [INIT, _ended(500), ANSWER, RESULT],
+        [INIT, ANSWER, _ended(True)],
+        [INIT, ANSWER, _ended("400")],
+    ],
+)
+def test_a_run_in_which_the_model_answered_has_no_cause(events):
+    assert unanswered(events) is None
+
+
+@pytest.mark.parametrize(
+    ("events", "cause"),
+    [
+        ([], "no reason given"),
+        ([{}], "no reason given"),
+        ([INIT], "no reason given"),
+        ([INIT, RESULT], "no reason given"),
+        ([INIT, _failed(), _ended(500)], "API error 500, server_error"),
+        ([INIT, _failed()], "server_error"),
+        ([INIT, ANSWER, _ended(500)], "API error 500"),
+        ([INIT, ANSWER, _failed("rate_limit")], "rate_limit"),  # it answered only at first
+        ([_failed(), _failed("overloaded"), _ended(500), _ended(529)], "API error 529, overloaded"),
+        ([INIT, _retry(500, "server_error"), _retry(529)], "API error 529, overloaded"),
+        ([INIT, _retry(category="cloud_credential_error")], "cloud_credential_error"),
+        ([INIT, _retry(529), {"type": "system", "subtype": "other"}], "API error 529, overloaded"),
+        # What ended the run counts, not an earlier try.
+        ([INIT, _retry(529), _failed(), _ended()], "server_error"),
+        ([INIT, _retry(529), _failed("Jordan Example"), _ended()], "no reason given"),
+        ([INIT, _retry(529), _ended(401)], "API error 401"),
+        ([INIT, _retry(529), _ended()], "API error 529, overloaded"),
+    ],
+)
+def test_the_cause_comes_from_the_last_events(events, cause):
+    assert unanswered(events) == cause
+
+
+@pytest.mark.parametrize(
+    ("category", "shown"),
+    [
+        ("a" * 40, True),
+        ("a" * 41, False),
+        ("", False),
+        ("Jordan Example", False),
+        ("server_error\n", False),
+        ("Server_error", False),
+        ("error_1", False),
+        (["server_error"], False),
+        (True, False),
+    ],
+)
+def test_only_what_looks_like_a_category_is_shown(category, shown):
+    cause = category if shown else "no reason given"
+    assert unanswered([INIT, _failed(category)]) == cause
+    assert unanswered([INIT, _retry(category=category)]) == cause
+
+
+@pytest.mark.parametrize(
+    ("status", "shown"),
+    [
+        (100, True),
+        (599, True),
+        (99, False),
+        (600, False),
+        (99999, False),
+        (400.0, False),
+        (True, False),
+        ("400", False),
+        (None, False),
+    ],
+)
+def test_only_an_http_status_is_shown(status, shown):
+    prefix = f"API error {status}, " if shown else ""
+    assert unanswered([INIT, _failed(), _ended(status)]) == f"{prefix}server_error"
+    assert unanswered([INIT, _retry(status)]) == f"{prefix}overloaded"
 
 
 # What never gets into the trajectory

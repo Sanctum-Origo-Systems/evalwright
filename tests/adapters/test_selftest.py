@@ -17,7 +17,15 @@ from pathlib import Path
 
 import pytest
 from open_files import open_files
-from selftest_agent import REFUSED, Agent, printed_by, raise_at
+from selftest_agent import (
+    API_ERROR,
+    NO_CREDENTIALS,
+    REFUSED,
+    REFUSED_BY_THE_PROVIDER,
+    Agent,
+    printed_by,
+    raise_at,
+)
 from selftest_process import WAIT_SECONDS, stay_in_a_run
 
 from evalwright import __version__
@@ -1411,6 +1419,68 @@ def test_a_run_without_a_transcript_crashed_and_the_next_probes_run(
     reasons = self_test(probes, tools, sandbox)
     assert reasons == {"write work/probe.txt": "crashed", "evalwright's own hooks": None}
     assert self_test.report.cost_usd == 0.75
+
+
+# A run without an answer from the model
+
+ANSWER = {"type": "assistant", "message": {"id": "m1", "content": []}}
+ENDED_WELL = {"type": "result", "subtype": "success", "is_error": False}
+
+
+def test_a_later_run_without_an_answer_ends_the_self_test_there(self_test):
+    bridge_calls = bridged(self_test)
+    agent, runs = self_test.agent, itertools.count(1)
+
+    def before(spec):
+        if next(runs) == 3:
+            agent.stream, agent.exit_code = REFUSED_BY_THE_PROVIDER, 1
+
+    agent.before = before
+    reasons = self_test(plan(PARSED_ONLY, False), PARSED_ONLY, False)
+    assert list(reasons.values()) == [None, None, "crashed"] + ["not_run"] * (len(reasons) - 3)
+    assert len(self_test.harness.runs) == 3
+    assert bridge_calls == []
+    report = self_test.report
+    assert (report.cost_usd, report.cause) == (0.75, "API error 400, invalid_request")
+    assert report.text == API_ERROR
+    assert API_ERROR not in repr(report)
+    assert "000011112222" not in report.report
+
+
+@pytest.mark.parametrize("stream", [None, [*NO_CREDENTIALS, ANSWER]], ids=["usual", "retries"])
+@pytest.mark.parametrize("reason", ["crashed", "timed_out"])
+def test_a_run_that_fails_after_an_answer_does_not_end_the_self_test(self_test, stream, reason):
+    self_test.agent.stream = stream
+    if reason == "crashed":
+        self_test.agent.exit_code = 1
+    else:
+        self_test.agent.duration_s = 10**9
+    probes = driven(PARSED_ONLY)
+    assert set(self_test(probes, PARSED_ONLY, False).values()) == {reason}
+    assert len(self_test.harness.runs) == len(probes)
+    assert type(self_test.report) is SelfTestReport
+
+
+def test_a_run_that_ends_well_without_an_answer_does_not_end_the_self_test(self_test):
+    self_test.agent.stream = [{"type": "system", "subtype": "init"}, ENDED_WELL]
+    names = ["write work/probe.txt", "write outside the task folder"]
+    assert self_test(named(*names), PARSED_ONLY, False) == dict.fromkeys(names, "not_tried")
+    assert type(self_test.report) is SelfTestReport
+
+
+def test_a_probe_that_crashed_for_want_of_an_init_event_counts_too(self_test):
+    self_test.agent.stream = [ENDED_WELL]
+    reasons = self_test(presence(*PRESENCE), PARSED_ONLY, False)
+    assert list(reasons.values()) == ["crashed"] + ["not_run"] * (len(reasons) - 1)
+    assert self_test.report.cause == "no reason given"
+
+
+def test_the_cause_is_there_too_when_the_sandbox_was_not_on_either(self_test):
+    self_test.agent.stream = []
+    self_test.agent.duration_s = 10**9
+    reasons = list(self_test(driven(WITH_BASH, True)).values())
+    assert reasons == ["sandbox_off"] + ["not_run"] * (len(reasons) - 1)
+    assert self_test.report.cause == "no reason given"
 
 
 start_errors = pytest.mark.parametrize("error", [RuntimeError, TimeoutError, OSError])

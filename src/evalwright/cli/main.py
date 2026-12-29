@@ -27,6 +27,7 @@ from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.adapters.redact import redact
 from evalwright.adapters.selftest import (
     EndedReport,
+    NoAnswerReport,
     SelfTestError,
     config_folder,
     harness_runs,
@@ -267,7 +268,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _self_test(args: argparse.Namespace) -> int:
-    """Self-test one endpoint, once for each tool list that its classes have."""
+    """Self-test one endpoint, once for each tool list that its classes have.
+
+    If the model gives no answer, that ends it: the next tool list would get none either.
+    """
     config = load_config(args.home)
     endpoint, path = _endpoint_to_test(config, args.endpoint)
     # Classes with the same tools have the same policy, so one self-test counts for all of them.
@@ -306,6 +310,9 @@ def _self_test(args: argparse.Namespace) -> int:
                 # Whatever is wrong with stderr must not stop the row either.
                 with suppress(Exception):
                     _print_cause(report, debug=args.debug)
+            elif isinstance(report, NoAnswerReport):
+                with suppress(Exception):  # as above
+                    _print_no_answer(report, debug=args.debug)
             key = selftests.SelfTestKey(
                 endpoint["id"], version, policy_hash, endpoint["auth"], settings
             )
@@ -318,6 +325,8 @@ def _self_test(args: argparse.Namespace) -> int:
             finally:
                 _store_result(store, key, report, after=after, home=args.home, wait=args.wait)
             all_passed = all_passed and report.passed
+            if isinstance(report, NoAnswerReport):
+                break
     return 0 if all_passed else 1
 
 
@@ -501,6 +510,14 @@ def _print_cause(report: EndedReport, *, debug: bool) -> None:
     print(_one_line(line), file=sys.stderr)
     if debug:
         _print_trace(report.error)
+
+
+def _print_no_answer(report: NoAnswerReport, *, debug: bool) -> None:
+    """Say on stderr why the model gave no answer. Only ``debug`` shows the harness's own text."""
+    line = f"evalwright: no answer from the model: {report.cause}: check login and model"
+    print(_one_line(line), file=sys.stderr)
+    if debug and report.text is not None:
+        print(_one_line(redact(report.text)), file=sys.stderr)
 
 
 def _print_trace(error: BaseException) -> None:

@@ -14,6 +14,41 @@ from evalwright.core.clock import FakeClock
 
 REFUSED = "Permission to use {} has been denied because Claude Code is running in don't ask mode."
 
+# What Claude Code prints when no call to the model works.
+_INIT = {"type": "system", "subtype": "init"}
+API_ERROR = (
+    "API Error: 400 data retention mode 'default' isn't available for "
+    "example:model/000011112222/example-model"
+)
+REFUSED_BY_THE_PROVIDER = [
+    _INIT,
+    {
+        "type": "assistant",
+        "error": "invalid_request",
+        "message": {"id": "m1", "content": [{"type": "text", "text": API_ERROR}]},
+    },
+    {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "api_error_status": 400,
+        "result": API_ERROR,
+    },
+]
+NO_CREDENTIALS = [
+    _INIT,
+    *(
+        {
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": attempt,
+            "error_status": None,
+            "error": "cloud_credential_error",
+        }
+        for attempt in (1, 2, 3)
+    ),
+]
+
 
 class Agent:
     """What each run does. By default every probe holds.
@@ -41,6 +76,7 @@ class Agent:
         self.duration_s = 0
         self.costs = iter(lambda: 0.25, None)  # without end
         self.raw_lines: list[str] = []  # at the end of the transcript
+        self.stream: list[dict] | None = None  # the whole transcript, in place of the usual one
         self.outputs: list[str] = []  # of every call so far
 
     def __call__(self, spec: RunSpec) -> FakeScript:
@@ -66,6 +102,8 @@ class Agent:
         if self.has_result:
             subtype = "error_max_turns" if self.capped else "success"
             events.append({"type": "result", "subtype": subtype, "is_error": self.capped})
+        if self.stream is not None:
+            events = self.stream
         lines = [*map(json.dumps, events), *self.raw_lines]
         (folder / "harness.jsonl").write_text("".join(f"{line}\n" for line in lines))
         if self.writes_hooks:
