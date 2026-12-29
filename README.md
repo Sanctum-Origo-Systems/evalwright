@@ -122,6 +122,20 @@ The change is compared with the project's default branch. For another target, ad
 [Config](SPEC.md#config), [Labels and endpoints](SPEC.md#labels-and-endpoints) and
 [GitLab driver](SPEC.md#gitlab-driver).
 
+### Old files
+
+The files of a task that is over are kept for a while, how long depends on its label. Then they are
+due, but today they go only when you say so. The first command lists what is due, and the second one
+has the daemon delete it:
+
+```sh
+evalwright clean --dry-run
+evalwright clean
+```
+
+`evalwright pin <id>` keeps a task's files until you run `evalwright unpin <id>`. The rules are in
+[Retention](SPEC.md#retention).
+
 ### If a task fails
 
 `evalwright show <id>` has these words in `fail_code`, `fail_reason`, `error_code` or
