@@ -5,7 +5,9 @@
       "Bash(git status)", "Bash(git add *)", "Bash(git commit *)", "Bash(git checkout *)",
       "Bash(git branch *)", "Bash(git diff *)", "Bash(git log *)", "Bash(git rm *)",
       "Bash(./scripts/verify.sh*)",
-      "Bash(uv run pytest*)", "Bash(uv run ruff*)", "Bash(uv lock*)", "Bash(uv add*)", "Bash(uv sync*)"
+      "Bash(uv run pytest*)", "Bash(uv run ruff*)",
+      "Bash(uv run --locked pytest*)", "Bash(uv run --locked ruff*)",
+      "Bash(uv lock*)", "Bash(uv add*)", "Bash(uv sync*)"
     ],
     "deny": [
       "Bash(git push*)", "Bash(git reset*)", "Bash(rm -rf*)", "Bash(gh *)",
