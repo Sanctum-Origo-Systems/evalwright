@@ -4,8 +4,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evalwright.config.load import Config
+from evalwright.core.clock import SystemClock
 from evalwright.drivers.base import SourceDriver
+from evalwright.drivers.commands import Commands
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.gitlab import GitLabDriver
 
 
 def _fixture_driver() -> FixtureDriver:
@@ -19,12 +22,21 @@ def _fixture_driver() -> FixtureDriver:
 
 
 DRIVERS: tuple[SourceDriver, ...] = (_fixture_driver(),)
-"""The source drivers. The first one that handles a task's source fetches it."""
+"""The drivers that every config has. The first one that handles a task's source fetches it."""
 
 
-def drivers(config: Config) -> tuple[SourceDriver, ...]:
-    """The source drivers for ``config``. So far that is ``DRIVERS`` for every config."""
-    return DRIVERS
+def drivers(config: Config, commands: Commands | None = None) -> tuple[SourceDriver, ...]:
+    """The source drivers for ``config``: ``DRIVERS``, then one for its GitLab hosts, if any.
+
+    That one runs git and ssh through ``commands``, which the caller closes. Raises ``ValueError``
+    if there are GitLab hosts but no ``commands``.
+    """
+    hosts = config.data["drivers"]["gitlab"]["hosts"]
+    if not hosts:
+        return DRIVERS
+    if commands is None:
+        raise ValueError("a config with drivers.gitlab.hosts needs commands")
+    return (*DRIVERS, GitLabDriver(hosts, commands, SystemClock()))
 
 
 def find(drivers: Sequence[SourceDriver], url: str) -> SourceDriver | None:

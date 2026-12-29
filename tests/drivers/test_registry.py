@@ -11,10 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from evalwright.config.load import load
+from evalwright.config.load import Config, load
 from evalwright.drivers import registry
+from evalwright.drivers.commands import Commands
 from evalwright.drivers.fake import FakeDriver, FakeSource
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.gitlab import GitLabDriver
 from evalwright.drivers.registry import DRIVERS, drivers, find
 
 URL = "https://git.example.test/demo/greeter/pull/1"
@@ -81,6 +83,30 @@ def test_the_only_registered_driver_serves_the_committed_fixtures():
 
 def test_the_default_config_has_the_registered_drivers(tmp_path):
     assert drivers(load(tmp_path)) is DRIVERS
+    assert drivers(load(tmp_path), Commands({})) is DRIVERS
+
+
+def _gitlab_config(home: Path, gitlab: str) -> Config:
+    (home / "config.yaml").write_text(f"drivers: {{ gitlab: {gitlab} }}")
+    return load(home)
+
+
+# The program that ``cli`` names isn't there, and nothing asks for it.
+@pytest.mark.parametrize("cli", ["", "cli: /nonexistent/glab, "], ids=["default", "other"])
+def test_the_gitlab_hosts_of_the_config_get_a_driver_after_the_others(tmp_path, cli):
+    config = _gitlab_config(tmp_path, f"{{ {cli}hosts: [gitlab.example.test, code.example.test] }}")
+    *others, gitlab = drivers(config, Commands({}))
+    assert tuple(others) == DRIVERS
+    assert isinstance(gitlab, GitLabDriver)
+    path = "fox-team/brown-fox/-/merge_requests/7"
+    for host, handled in [("gitlab", True), ("code", True), ("other", False)]:
+        assert gitlab.handles(f"https://{host}.example.test/{path}") is handled
+
+
+def test_gitlab_hosts_without_commands_are_an_error(tmp_path):
+    config = _gitlab_config(tmp_path, "{ hosts: [gitlab.example.test] }")
+    with pytest.raises(ValueError, match="needs commands"):
+        drivers(config)
 
 
 # The fixture in the package

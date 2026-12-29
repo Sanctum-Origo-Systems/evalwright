@@ -181,7 +181,8 @@ def _source(
     if driver is None:
         # The message doesn't repeat the source, which may be any text.
         raise InvalidParamsError(
-            "no driver handles the source: use a URL of the form fixture://<name>"
+            "no driver handles the source: use fixture://<name>, "
+            "or the URL of a merge request on a host in drivers.gitlab.hosts"
         )
     return driver.canonical(source), driver
 

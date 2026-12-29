@@ -54,6 +54,8 @@ from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.loop import SchedulerLoop, open_scheduler
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
 from evalwright.daemon.spawner import ProcessSpawner
+from evalwright.drivers import registry
+from evalwright.drivers.commands import Commands
 from evalwright.mcp.worker_server import BridgeError, server_from_env
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
@@ -110,13 +112,18 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             if method in _WAKING_METHODS:
                 loop.wake()
 
+        # Made after the check of PATH, which also makes its entries absolute.
+        commands = Commands(os.environ)
+        drivers = registry.drivers(config, commands)
         store = SqliteStore(conn, clock)
-        daemon = Daemon(config, store, clock, after_call=after_call, harness=harness)
+        daemon = Daemon(
+            config, store, clock, drivers=drivers, after_call=after_call, harness=harness
+        )
         spawner = ProcessSpawner(
             partial(build_context, config=config, harness=harness), config.socket_path()
         )
         loop = SchedulerLoop(
-            partial(open_scheduler, config, clock, harness, spawner),
+            partial(open_scheduler, config, clock, harness, spawner, drivers=drivers),
             config.data["scheduler"]["tick_seconds"],
             db_path=config.db_path(),
             after_tick=daemon.drop_ended_statuses,
@@ -134,7 +141,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             try:
                 daemon.serve_forever(on_ready=on_ready, signals=signals)
             finally:
+                # The loop first: a fetch that ends because the daemon stops must not fail its
+                # task. Both under the handlers: a second signal can't end the process in between.
                 loop.stop()
+                commands.close()
     return 0
 
 

@@ -7,12 +7,14 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from task_daemon import FIXTURE_URL, FIXTURES, NOW, fixture_driver, serve
 
+from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
@@ -20,6 +22,8 @@ from evalwright.daemon import tasks
 from evalwright.daemon.identities import issue_tokens
 from evalwright.daemon.preflight import fetch_source
 from evalwright.daemon.server import Daemon
+from evalwright.drivers import registry
+from evalwright.drivers.commands import Commands
 from evalwright.drivers.fake import FakeDriver, FakeSource
 from evalwright.drivers.fixture import FixtureDriver
 from evalwright.drivers.registry import DRIVERS
@@ -370,6 +374,84 @@ def test_the_rules_are_those_the_daemon_started_with(short_tmp):
 @pytest.mark.parametrize("function", [tasks.add_task, Daemon])
 def test_the_drivers_are_those_of_preflight_by_default(function):
     assert inspect.signature(function).parameters["drivers"].default is DRIVERS
+
+
+# A merge request
+
+
+GITLAB = "gitlab.example.test"
+PROJECT_URL = f"https://{GITLAB}/fox-team/{MARKER}"
+
+
+@pytest.fixture
+def started(monkeypatch):
+    """The arguments of every process that is started."""
+    started = []
+    real_init = subprocess.Popen.__init__
+
+    def init(self, args, *rest, **options):
+        started.append(args)
+        real_init(self, args, *rest, **options)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    return started
+
+
+def _serve_gitlab(home, hosts=(GITLAB,), **config):
+    """Serve on ``home`` with the drivers of a config that has these GitLab hosts."""
+    config = {"drivers": {"gitlab": {"hosts": list(hosts)}}} | config
+    (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")  # JSON is YAML too
+    return serve(home, drivers=registry.drivers(load(home), Commands(os.environ)))
+
+
+HOST_RULE = {"id": "ours", "match": {"host": GITLAB}, "label": "work_confidential"}
+
+
+@pytest.mark.parametrize(
+    ("rules", "label", "rule"),
+    [([HOST_RULE], "work_confidential", "ours"), ([], "private", "unknown")],
+    ids=["rule", "no-rule"],
+)
+def test_a_merge_request_is_added_without_a_process_or_an_endpoint(
+    short_tmp, started, rules, label, rule
+):
+    project = f"fox-team/{MARKER}/-/merge_requests/7"
+    canonical = f"https://{GITLAB}/{project}?target=main"
+    spelling = f"https://{GITLAB.upper()}/{project}/diffs?tab=x&target=main#note_1"
+    # The one endpoint of the default config allows neither label.
+    with _serve_gitlab(short_tmp, labels={"rules": rules}) as daemon:
+        result = daemon.call("task.add", **MR | {"source": spelling})["result"]
+        _assert_labelled(daemon, result, label, rule)
+        assert _rows(daemon, "SELECT source, source_key, state FROM tasks") == [
+            (canonical, canonical, "queued")
+        ]
+        others = [value for value in _stored_values(daemon) if MARKER in str(value)]
+        assert others == [canonical] * 2
+    assert started == []
+
+
+@pytest.mark.parametrize("hosts", [(), (GITLAB,)], ids=["no-hosts", "a-host"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"https://code.example.test/fox-team/{MARKER}/-/merge_requests/7",
+        f"{PROJECT_URL}/-/issues/7",
+        PROJECT_URL,
+        MARKER,
+    ],
+    ids=["other-host", "issue", "project", "no-url"],
+)
+def test_a_source_that_no_driver_handles_has_one_fixed_message(short_tmp, started, hosts, source):
+    with _serve_gitlab(short_tmp, hosts) as daemon:
+        response = daemon.call("task.add", **MR | {"source": source})
+        assert response["error"] == {
+            "code": INVALID_PARAMS,
+            "message": "no driver handles the source: use fixture://<name>, "
+            "or the URL of a merge request on a host in drivers.gitlab.hosts",
+        }
+        _assert_nothing_added(daemon)
+        assert daemon.audit() == []
+    assert started == []
 
 
 # A task that is refused
