@@ -353,17 +353,18 @@ CHECKS: Mapping[str, Check] = MappingProxyType(
             home_mode,
             socket_path,
             config,
-            signing_key,
-            daemon,
             db_schema,
+            daemon,
             no_inet_listener,
-            lease_stuck,
+            signing_key,
             sweep_job,
+            # The harness group.
             harness_installed,
             harness_version,
             sandbox_prereqs,
             selftest,
+            lease_stuck,
         )
     }
 )
-"""Every check by its name, in the order they run."""
+"""Every check by its name, in the order they run: the base group, then the harness group."""

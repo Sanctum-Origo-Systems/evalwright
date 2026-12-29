@@ -1,7 +1,7 @@
 """The task commands: thin clients of the daemon's ``task.*`` methods (FR-13).
 
 ``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape``, ``report`` and
-``shown_gate_status`` too.
+``shown_gate_status`` too, and ``doctor.py`` uses ``report``.
 
 What a command raises, ``main`` prints as one line and turns into the exit code.
 """
@@ -10,22 +10,18 @@ import argparse
 import json
 import os
 import sys
-import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
 from evalwright.cli.client import ClientError, NoUsableAnswerError, call
-from evalwright.cli.text import one_line
+from evalwright.cli.text import fitting, one_line
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.daemon.rpc import INVALID_PARAMS
 
 CALL_SECONDS = 30.0
 """How long a call may take. The daemon itself waits up to 5 s for a locked database."""
-
-MAX_COLUMNS = 100
-"""The width that output fits in (SPEC.md#versions-and-the-cli)."""
 
 _MAYBE_ADDED = "the task may have been added: look with evalwright status before adding it again"
 
@@ -304,7 +300,7 @@ def _wrap(line: str) -> Iterator[str]:
     It breaks at a space, which it drops, or else inside a word.
     """
     indent = " " * 6
-    while (end := _fitting(line)) < len(line):
+    while (end := fitting(line)) < len(line):
         space = line.rfind(" ", len(indent) + 1, end + 1)
         if space == -1:
             yield line[:end]
@@ -313,16 +309,6 @@ def _wrap(line: str) -> Iterator[str]:
             yield line[:space]
             line = indent + line[space + 1 :]
     yield line
-
-
-def _fitting(line: str) -> int:
-    """How many characters of ``line`` fit in ``MAX_COLUMNS``. A wide one takes two columns."""
-    columns = 0
-    for index, char in enumerate(line):
-        columns += 2 if unicodedata.east_asian_width(char) in "WF" else 1
-        if columns > MAX_COLUMNS:
-            return index
-    return len(line)
 
 
 def _age(seconds: int) -> str:

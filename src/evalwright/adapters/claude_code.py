@@ -115,7 +115,7 @@ def signed_in(
         done = subprocess.run(
             ["claude", "auth", "status"],
             cwd="/",  # a run ignores the settings of a project in the current folder
-            env=_env_outside_a_run(home, parent_env, own),
+            env=env_outside_a_run(home, parent_env, own),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -130,7 +130,7 @@ def signed_in(
     return done.returncode == 0
 
 
-def _env_outside_a_run(
+def env_outside_a_run(
     home: Path, parent_env: Mapping[str, str], endpoint_env: Mapping[str, str]
 ) -> dict[str, str]:
     """A run's environment, but for the variables that name the run's own folder."""
@@ -288,7 +288,7 @@ class ClaudeCode:
         """
         if self._recording is not None:
             return self._recording.version
-        env = _env_outside_a_run(self._home, self._parent_env, {})
+        env = env_outside_a_run(self._home, self._parent_env, {})
         try:
             done = subprocess.run(
                 ["claude", "--version"],

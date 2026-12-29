@@ -1022,12 +1022,12 @@ def test_the_line_before_the_first_run_has_the_number_of_runs(doctor, harness, t
     assert len(harness.tested) == 2
 
 
-@pytest.mark.parametrize("flags", [(), ("--endpoint", "claude-max")])
-def test_live_is_required(capfd, flags):
-    with pytest.raises(SystemExit) as exc:
-        main(["doctor", *flags])
-    assert exc.value.code == 2
-    assert len(capfd.readouterr().err.splitlines()) == 1
+def test_an_endpoint_needs_live(capfd):
+    assert main(["doctor", "--endpoint", "claude-max"]) == 2
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert "--live" in err
+    assert len(err.splitlines()) == 1
 
 
 def test_the_saved_report_has_the_reasons(doctor, harness, home):
