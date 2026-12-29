@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from evalwright.cli import launch as launch_module
-from evalwright.cli.launch import launch, process_start_time
+from evalwright.cli.launch import RUNNER_VARIABLE, launch, process_start_time
 from evalwright.cli.main import build_parser, main
 
 LAUNCH = [sys.executable, "-m", "evalwright.cli.main", "launch"]
@@ -294,6 +294,86 @@ def test_the_program_can_read_its_finished_file_at_once(tmp_path):
         content = proc.stdout.read()
     assert proc.returncode == 0
     assert re.fullmatch(rf"{proc.pid} \d+", content)
+
+
+@pytest.fixture
+def runner():
+    """A process that stands in for the runner. It runs until it is killed."""
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as process:
+        yield process
+        process.kill()
+
+
+def kill_without_reaping(process):
+    process.kill()
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+
+
+def launch_for(runner, pgid_file, *argv):
+    """Run the real launcher. ``runner`` is the value of the variable that names the runner."""
+    return subprocess.run(
+        [*LAUNCH, str(pgid_file), "--", *argv],
+        env={**os.environ, RUNNER_VARIABLE: runner},
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("state", ["not-reaped", "reaped", "reused-pid"])
+def test_no_program_starts_if_the_runner_is_not_alive(tmp_path, runner, state):
+    started_at = process_start_time(runner.pid)
+    if state == "reused-pid":  # another process, which is alive, has the runner's PID
+        started_at += 1
+    else:
+        kill_without_reaping(runner)
+        if state == "reaped":
+            runner.wait()
+    marker = tmp_path / "marker"
+    done = launch_for(f"{runner.pid} {started_at}", tmp_path / "harness.pgid", "touch", str(marker))
+    assert done.returncode == 1
+    assert_one_error_line(done.stderr)
+    assert "the runner has ended" in done.stderr
+    assert not marker.exists()
+
+
+def test_with_a_live_runner_the_program_finds_the_file_but_not_the_variable(tmp_path, runner):
+    pgid_file = tmp_path / "harness.pgid"
+    child = (
+        "import json, os, sys\n"
+        "print(json.dumps([os.getpid(), open(sys.argv[1]).read(), dict(os.environ)]))"
+    )
+    value = f"{runner.pid} {process_start_time(runner.pid)}"
+    done = launch_for(value, pgid_file, sys.executable, "-c", child, str(pgid_file))
+    assert (done.returncode, done.stderr) == (0, "")
+    pid, content, env = json.loads(done.stdout)
+    assert re.fullmatch(rf"{pid} \d+", content)
+    assert "PATH" in env
+    assert RUNNER_VARIABLE not in env
+
+
+def test_a_runner_that_dies_while_the_file_is_written_is_noticed(
+    tmp_path, monkeypatch, calls, capsys, runner
+):
+    pgid_file = tmp_path / "harness.pgid"
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):  # the last step of writing the file
+            assert pgid_file.read_text() == expected_content()
+            kill_without_reaping(runner)
+
+    monkeypatch.setattr(launch_module.os, "fsync", fsync)
+    monkeypatch.setenv(RUNNER_VARIABLE, f"{runner.pid} {process_start_time(runner.pid)}")
+    assert launch(pgid_file, ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert calls == [("setsid",)]
+
+
+@pytest.mark.parametrize("value", ["", "1", "1 2 3", "one two"])
+def test_a_malformed_runner_fails_without_exec(tmp_path, monkeypatch, calls, capsys, value):
+    monkeypatch.setenv(RUNNER_VARIABLE, value)
+    assert launch(tmp_path / "harness.pgid", ["prog"]) == 1
+    assert_one_error_line(capsys.readouterr().err)
+    assert "execvp" not in [call[0] for call in calls]
 
 
 def test_a_pipeline_in_the_program_ends_quietly(tmp_path):

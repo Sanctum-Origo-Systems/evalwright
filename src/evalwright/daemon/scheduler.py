@@ -144,7 +144,7 @@ class Scheduler:
         self.stops_within: Callable[[float], bool] = lambda seconds: False
 
     def tick(self) -> None:
-        """Handle the leases that ran out, then start runnable tasks while a slot is free.
+        """End the attempts that are lost, then start runnable tasks while a slot is free.
 
         The first tick begins by requeuing the tasks that an earlier daemon left in ``preflight``.
         A tick ends early after a task that fails its checks or whose runner can't be started.

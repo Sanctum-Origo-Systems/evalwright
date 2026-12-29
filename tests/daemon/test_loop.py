@@ -789,3 +789,48 @@ def test_an_added_task_runs_to_its_gate(short_tmp):
         assert daemon.store.get_task(task_id).state == "waiting_gate"
         gates = daemon.conn.execute("SELECT task_id, status FROM gates").fetchall()
         assert gates == [(task_id, "open")]
+
+
+def test_the_next_task_starts_soon_after_a_worker_is_killed(short_tmp):
+    (short_tmp / "config.yaml").write_text("scheduler: { lease_ttl_minutes: 25 }")
+    launched = threading.Semaphore(0)
+    runners = []
+
+    def launch(argv, **options):
+        # It never calls the daemon, and ends only when it is killed.
+        runner = subprocess.Popen([argv[0], "-c", "import signal; signal.pause()"], **options)
+        runners.append(runner)
+        launched.release()
+        return runner
+
+    with serve(short_tmp) as daemon:  # its clock stands still, so no lease ever expires
+        config, harness = daemon.config, ReviewHarness()
+        pass_self_test(daemon.store, config)
+        spawner = ProcessSpawner(
+            partial(build_context, config=config, harness=harness),
+            config.socket_path(),
+            popen=launch,
+        )
+        parts = (config, daemon.clock, harness, spawner)
+        loop = SchedulerLoop(
+            partial(open_scheduler, *parts, drivers=(fixture_driver(),)),
+            0.05,
+            db_path=config.db_path(),
+        )
+        first, second = (_add(daemon)["result"]["task_id"] for _ in range(2))
+        try:
+            with in_thread(loop):
+                assert launched.acquire(timeout=WAIT_S), "the first worker did not start"
+                runners[0].kill()
+                assert launched.acquire(timeout=WAIT_S), "the second worker did not start"
+        finally:
+            for runner in runners:
+                runner.kill()
+                runner.wait(WAIT_S)
+        states = [daemon.store.get_task(task_id).state for task_id in (first, second)]
+        assert states == ["queued", "running"]
+        attempts = daemon.conn.execute(
+            "SELECT task_id, terminal_reason FROM attempts ORDER BY id"
+        ).fetchall()
+        assert attempts == [(first, "worker_lost"), (second, None)]
+        assert len(runners) == 2

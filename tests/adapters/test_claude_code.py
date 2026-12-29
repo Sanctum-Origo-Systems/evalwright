@@ -29,6 +29,7 @@ from evalwright.adapters.claude_code import (
 )
 from evalwright.adapters.claude_config import launch_command, launch_env
 from evalwright.adapters.claude_settings import render_settings
+from evalwright.cli.launch import RUNNER_VARIABLE, process_start_time
 from evalwright.core.clock import FakeClock, SystemClock
 
 TASK = Path("/srv/evalwright/tasks/t-0001")
@@ -327,7 +328,10 @@ def test_start_spawns_exactly_what_claude_config_gives(run, launched):
 
     [process] = launched
     assert process.argv == launch_command(run)
-    assert process.kwargs["env"] == launch_env(run, HOME, PARENT_ENV)
+    # The launcher also gets who its runner is, and keeps that from the harness.
+    runner = f"{os.getpid()} {process_start_time(os.getpid())}"
+    expected_env = {**launch_env(run, HOME, PARENT_ENV), RUNNER_VARIABLE: runner}
+    assert process.kwargs["env"] == expected_env
     assert process.kwargs["cwd"] == run.task_dir / "work"
     assert process.kwargs["stdin"] == subprocess.DEVNULL
     assert (run.task_dir / "run/harness.jsonl").read_bytes() == b"a line\n"

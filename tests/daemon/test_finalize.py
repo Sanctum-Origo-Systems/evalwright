@@ -624,6 +624,27 @@ def test_a_lease_that_expires_during_the_evidence_check(queue, second, during_ch
     assert queue.rows("gates") == []
 
 
+def test_a_finish_that_commits_just_before_a_dead_runner_is_noticed_wins(
+    queue, second, monkeypatch
+):
+    run = queue.run()
+    after_finish = []
+
+    def finish_and_exit(pid, started_at):
+        """The runner finishes after ``expire`` has read its lease, and is dead when checked."""
+        queue.finish(run, second)
+        after_finish.append(queue.snapshot())
+        return False
+
+    monkeypatch.setattr(queue.spawner, "process_alive", finish_and_exit)
+    expire(queue, queue.conn)
+
+    assert [queue.snapshot()] == after_finish
+    assert queue.task(run).state == "waiting_gate"
+    assert queue.ending(run) == ("ok", "ok", None)
+    assert len(queue.audit(run, "attempt_ended")) == 1
+
+
 def test_a_lease_that_runs_out_unnoticed_during_the_evidence_check(queue, during_check):
     run = queue.run()
     during_check(lambda: queue.clock.advance(TTL))
