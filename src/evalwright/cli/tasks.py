@@ -1,4 +1,4 @@
-"""The task commands: thin clients of the daemon's ``task.*`` methods (FR-13).
+"""The task commands: thin clients of the daemon's ``task.*`` methods (FR-7, FR-13).
 
 ``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape``, ``report`` and
 ``shown_gate_status`` too, and ``doctor.py`` uses ``report``.
@@ -86,7 +86,11 @@ def add_commands(
     show.set_defaults(func=_cmd_show)
     cancel = commands.add_parser("cancel", help="cancel a task that has not ended")
     cancel.set_defaults(func=_cmd_cancel)
-    for command in (show, cancel):
+    pin = commands.add_parser("pin", help="keep a task's files until it is unpinned")
+    pin.set_defaults(func=_cmd_pin, pinned=True)
+    unpin = commands.add_parser("unpin", help="let a sweep delete a task's files again")
+    unpin.set_defaults(func=_cmd_pin, pinned=False)
+    for command in (show, cancel, pin, unpin):
         add_flags(command)
         command.add_argument("task_id", metavar="<id>", type=int, help="the ID of the task")
 
@@ -136,6 +140,29 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
             done=f"task {args.task_id} was cancelled, but ",
         )
     return 0
+
+
+def _cmd_pin(args: argparse.Namespace) -> int:
+    """``pin`` and ``unpin``: ``args.pinned`` says which."""
+    done = "pinned" if args.pinned else "unpinned"
+    maybe = f"the task may have been {done}: look with evalwright show {args.task_id}"
+    with without_an_answer(maybe):
+        params = {"task_id": args.task_id, "pinned": args.pinned}
+        result = call_for_task("task.pin", args, params)
+        report(
+            args,
+            result,
+            lambda: [_pin_line(result)],
+            done=f"task {args.task_id} was {done}, but ",
+        )
+    return 0
+
+
+def _pin_line(result: dict[str, object]) -> str:
+    if result["pinned"]:
+        return f"task {result['task_id']} pinned"
+    after = "its files go at the next sweep if their time is over"
+    return f"task {result['task_id']} unpinned: {after}"
 
 
 def call_for_task(
