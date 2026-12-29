@@ -24,10 +24,15 @@ from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon import gates
 from evalwright.daemon.gates import (
     decide,
+    decision_mark,
+    decision_status,
     files_match,
     gate_artifacts,
+    gate_status,
     list_gates,
+    verify_decided,
     verify_stored,
+    would_reopen,
 )
 from evalwright.security import signing
 from evalwright.store import db
@@ -1664,3 +1669,283 @@ def test_a_gate_without_a_decision_has_nothing_to_verify(conn, store, clock, sig
     assert caught.value.code is code
     assert not conn.in_transaction
     assert snapshot(conn, *TABLES, "audit") == before
+
+
+# Before a purge: decision_status, would_reopen and decision_mark
+
+
+def delete_gate(store: HomeStore, gate: tuple[int, int]) -> None:
+    with transaction(store.conn):
+        store.conn.execute("DELETE FROM gates WHERE id = ?", (gate[0],))
+
+
+# What happened to a decided gate, the status it then has, and whether that reopens the task.
+CONDITIONS = {
+    "intact": (lambda store, gate: None, "decided", False),
+    "changed file": (
+        lambda store, gate: (store.artifacts(gate) / "review.md").write_bytes(CHANGED),
+        "tampered",
+        True,
+    ),
+    "missing file": (
+        lambda store, gate: (store.artifacts(gate) / "review.md").unlink(),
+        "tampered",
+        True,
+    ),
+    "no approval": (
+        lambda store, gate: tamper(store.conn, "gates", gate[0], approval_id=None),
+        "tampered",
+        True,
+    ),
+    "another key": (
+        lambda store, gate: tamper(store.conn, "approvals", 1, key_id="0" * 16),
+        "unverified",
+        False,
+    ),
+    "tampered before": (
+        lambda store, gate: tamper(store.conn, "gates", gate[0], status="tampered"),
+        "tampered",
+        False,
+    ),
+    "gate gone": (delete_gate, "tampered", False),
+}
+
+
+@pytest.mark.parametrize(("change", "status", "reopens"), CONDITIONS.values(), ids=CONDITIONS)
+def test_the_status_is_that_after_the_check_but_nothing_is_written(
+    conn, store, clock, signer, tmp_path, change, status, reopens
+):
+    gate, other = decided_gate(store, clock, signer), add_gate(store)
+    submit(store, clock, signer, signer.payload(other, nonce=OTHER_NONCE))
+    change(store, gate)
+    before = snapshot(conn, *TABLES, "audit")
+    conn.execute("PRAGMA busy_timeout = 0")
+
+    writer = db.connect(tmp_path / "evalwright.db")
+    try:
+        with transaction(writer):  # so whoever wants the write lock now fails
+            for task_id, expected in ((gate[1], (status, reopens)), (other[1], ("decided", False))):
+                args, home = (conn, signer.public_key, task_id), store.home
+                found = decision_status(*args, home=home), would_reopen(*args, home=home)
+                assert found == expected
+                assert not conn.in_transaction
+    finally:
+        writer.close()
+
+    assert snapshot(conn, *TABLES, "audit") == before
+    verify_decided(store, clock, signer.public_key, home=store.home, task_id=gate[1])
+    assert gate_status(conn, signer.public_key, gate[1]) == status
+    assert (store.get_task(gate[1]).state is TaskState.WAITING_GATE) == reopens
+
+
+@every_wrong_key
+def test_with_a_wrong_key_the_status_is_unverified(conn, store, clock, signer, wrong):
+    gate = decided_gate(store, clock, signer)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    key = wrong(signer.public_key)
+    assert decision_status(conn, key, gate[1], home=store.home) == "unverified"
+    assert would_reopen(conn, key, gate[1], home=store.home) is False
+
+
+@pytest.mark.parametrize("call", [decision_status, would_reopen])
+@pytest.mark.parametrize("code", SHORTAGES, ids=errno.errorcode.get)
+def test_a_shortage_gives_no_status(conn, store, clock, signer, break_open, call, code):
+    gate = decided_gate(store, clock, signer)
+    break_open(code)
+    with pytest.raises(OSError) as caught:
+        call(conn, signer.public_key, gate[1], home=store.home)
+    assert caught.value.errno == code
+    assert not conn.in_transaction
+
+
+def mark(store: HomeStore, gate: tuple[int, int]) -> object:
+    return decision_mark(store.conn, gate[1], home=store.home)
+
+
+def test_the_check_does_not_change_the_mark(conn, store, clock, signer):
+    gate, other = decided_gate(store, clock, signer), add_gate(store)
+    for path in store.artifacts(gate).iterdir():
+        os.utime(path, (0, path.stat().st_mtime))  # so that reading it changes its atime
+    before = mark(store, gate)
+
+    assert_holds(store, clock, signer, gate)
+    submit(store, clock, signer, signer.payload(other, nonce=OTHER_NONCE))  # of another task
+    (store.artifacts(gate) / "run.json").write_bytes(b"{}")  # no approval names it
+
+    assert mark(store, gate) == before
+    with transaction(conn):
+        assert mark(store, gate) == before
+
+
+def rewrite(path: Path) -> None:
+    """Change the content, but neither the size nor the mtime."""
+    before = path.stat()
+    while path.stat().st_ctime_ns == before.st_ctime_ns:  # the file system's clock has steps
+        path.write_bytes(CHANGED)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def link_the_folder(path: Path) -> None:
+    moved = path.parents[1] / "moved"
+    path.parent.rename(moved)
+    path.parent.symlink_to(moved)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        rewrite,
+        lambda path: path.write_bytes(CHANGED * 2),
+        lambda path: os.utime(path, ns=(0, 0)),
+        lambda path: path.unlink(),
+        lambda path: shutil.rmtree(path.parent),
+        link_the_folder,
+    ],
+    ids=["rewritten", "another size", "another mtime", "gone", "folder gone", "folder linked"],
+)
+def test_a_change_to_an_approved_file_changes_the_mark(store, clock, signer, change):
+    gate = decided_gate(store, clock, signer)
+    before = mark(store, gate)
+    change(store.artifacts(gate) / "review.md")
+    after = mark(store, gate)
+    assert after != before
+    assert mark(store, gate) == after
+
+
+@pytest.mark.parametrize(
+    "field", ["st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_atime_ns"]
+)
+def test_the_mark_has_every_time_but_the_atime(store, clock, signer, monkeypatch, field):
+    gate = decided_gate(store, clock, signer)
+    before = mark(store, gate)
+    real = os.stat
+
+    class Other:
+        """The real result with one more in this field."""
+
+        def __init__(self, found: os.stat_result) -> None:
+            self.found = found
+
+        def __getattr__(self, name: str) -> int:
+            return getattr(self.found, name) + (name == field)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", lambda *args, **kwargs: Other(real(*args, **kwargs)))
+        after = mark(store, gate)
+    assert (after == before) == (field == "st_atime_ns")
+
+
+@pytest.mark.parametrize(
+    ("table", "values"),
+    [
+        ("gates", {"status": "tampered"}),
+        ("gates", {"kind": "another"}),
+        ("gates", {"opened_at": 8}),
+        ("gates", {"decided_at": 8}),
+        ("gates", {"approval_id": None}),
+        ("approvals", {"kind": "label_change"}),
+        ("approvals", {"key_id": "0" * 16}),
+        ("approvals", {"payload": "{}"}),
+        ("approvals", {"signature": ""}),
+        ("approvals", {"nonce": OTHER_NONCE}),
+        ("approvals", {"decision": "rejected"}),
+        ("approvals", {"note_sha256": None}),
+        ("approvals", {"at": 8}),
+    ],
+    ids=lambda value: value if isinstance(value, str) else next(iter(value)),
+)
+def test_a_change_to_a_row_of_the_decision_changes_the_mark(
+    conn, store, clock, signer, table, values
+):
+    gate = decided_gate(store, clock, signer)
+    before = mark(store, gate)
+    tamper(conn, table, gate[0] if table == "gates" else 1, **values)
+    assert mark(store, gate) != before
+
+
+def test_a_new_decision_or_a_missing_gate_changes_the_mark(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    first, owner = mark(store, gate), Signer()
+    submit(store, clock, owner, owner.payload(gate, nonce=OTHER_NONCE))
+    second = mark(store, gate)
+    delete_gate(store, gate)
+    third = mark(store, gate)
+    assert first != second != third != first
+
+
+def test_the_mark_opens_folders_only_and_leaves_none_open(
+    store, clock, signer, no_hang, monkeypatch
+):
+    gate = decided_gate(store, clock, signer)
+    draft = store.artifacts(gate) / "review.md"
+    draft.unlink()
+    os.mkfifo(draft)  # opening it would block
+    real_open, real_close, opened = os.open, os.close, []
+
+    def open_folder(path, flags, *args, **kwargs):
+        assert flags & os.O_DIRECTORY
+        opened.append(real_open(path, flags, *args, **kwargs))
+        return opened[-1]
+
+    def close(fd):
+        opened.remove(fd)
+        real_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", open_folder)
+        patch.setattr(os, "close", close)
+        mark(store, gate)
+        assert opened == []
+        shutil.move(store.artifacts(gate), store.home / "moved")
+        mark(store, gate)
+        assert opened == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "",
+        "[]",
+        '{"artifacts":["review.md"]}',
+        json.dumps({"artifacts": {"nul\0": "", "x" * 300: "", "\ud800": "", "": "", "..": ""}}),
+    ],
+    ids=["empty", "list", "list of files", "names of no file"],
+)
+def test_a_damaged_payload_has_a_mark_too(conn, store, clock, signer, payload):
+    gate = decided_gate(store, clock, signer)
+    tamper(conn, "approvals", 1, payload=payload)
+    assert mark(store, gate) == mark(store, gate)
+
+
+def test_a_column_that_is_not_utf_8_has_a_mark_too(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    before = mark(store, gate)
+    with transaction(conn):
+        conn.execute("UPDATE approvals SET payload = CAST(x'ff' AS TEXT), signature = payload")
+        conn.execute("UPDATE gates SET kind = CAST(x'ff' AS TEXT)")
+    assert mark(store, gate) == mark(store, gate) != before
+
+
+def test_the_mark_looks_at_nothing_outside_the_artifacts(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    outside = store.artifacts(gate).parent / "spec.md"
+    names = {"../spec.md": "", str(outside): ""}
+    tamper(conn, "approvals", 1, payload=json.dumps({"artifacts": names}))
+    before = mark(store, gate)
+    outside.write_text("a file")
+    assert mark(store, gate) == before
+
+
+@pytest.mark.parametrize("function", ["open", "stat"])
+@pytest.mark.parametrize("code", SHORTAGES, ids=errno.errorcode.get)
+def test_a_shortage_gives_no_mark(store, clock, signer, monkeypatch, function, code):
+    gate = decided_gate(store, clock, signer)
+
+    def fail(*args, **kwargs):
+        raise OSError(code, os.strerror(code))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, function, fail)
+        with pytest.raises(OSError) as caught:
+            mark(store, gate)
+    assert caught.value.errno == code

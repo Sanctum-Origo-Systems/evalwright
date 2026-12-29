@@ -2,7 +2,8 @@
 
 ``decide`` applies a new one and ``verify_stored`` checks a stored one again. ``decide_gate`` and
 ``list_gates`` are what ``gate.decide`` and ``gate.list`` do. ``task.show`` uses
-``verify_decided`` and ``gate_status`` too.
+``verify_decided`` and ``gate_status`` too. A sweep uses ``decision_status`` and ``decision_mark``
+before a purge.
 
 A stored decision is unverified, not tampered, if its ``approvals.key_id`` isn't that of the public
 key in the config, or if that has no valid key (SPEC.md#task-lifecycle). It can't be checked then,
@@ -12,6 +13,7 @@ so nothing is written for it and it never counts as intact.
 import base64
 import errno
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping
@@ -49,6 +51,27 @@ _LIST_PARAMS = frozenset({"auth"})
 # What opening or reading a file fails with while the process or the system is out of file handles
 # or memory. It says nothing about the file.
 _SHORTAGES = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM})
+
+# Every column of a gate and of its approval. The payload is first.
+_MARKED_COLUMNS = (
+    "approvals.payload",
+    "approvals.id",
+    "approvals.kind",
+    "approvals.key_id",
+    "approvals.signature",
+    "approvals.nonce",
+    "approvals.decision",
+    "approvals.note_sha256",
+    "approvals.at",
+    "gates.id",
+    "gates.task_id",
+    "gates.attempt_id",
+    "gates.kind",
+    "gates.status",
+    "gates.opened_at",
+    "gates.decided_at",
+    "gates.approval_id",
+)
 
 
 def gate_artifacts(conn: sqlite3.Connection, attempt_id: int) -> dict[str, str]:
@@ -352,6 +375,97 @@ def gate_status(conn: sqlite3.Connection, public_key: str, task_id: int) -> str 
     ):
         return UNVERIFIED
     return statuses[0] if statuses else None
+
+
+def decision_status(conn: sqlite3.Connection, public_key: str, task_id: int, *, home: Path) -> str:
+    """The gate status that ``task.show`` would give for a ``done`` task after its check.
+
+    That is ``gate_status`` after ``verify_decided``, but nothing is written and the write lock
+    isn't taken. Only ``decided`` means that the decision is intact. Raises ``OSError`` as
+    ``files_match`` does.
+    """
+    with _snapshot(conn):
+        if _has_failing_decision(conn, public_key, task_id, home):
+            return GateStatus.TAMPERED
+        return gate_status(conn, public_key, task_id)
+
+
+def would_reopen(conn: sqlite3.Connection, public_key: str, task_id: int, *, home: Path) -> bool:
+    """Whether ``verify_decided`` would reopen this ``done`` task. Writes nothing.
+
+    It wouldn't reopen one that is ``tampered`` only because no gate of it is ``decided``. Raises
+    ``OSError`` as ``files_match`` does.
+    """
+    with _snapshot(conn):
+        return _has_failing_decision(conn, public_key, task_id, home)
+
+
+def _has_failing_decision(
+    conn: sqlite3.Connection, public_key: str, task_id: int, home: Path
+) -> bool:
+    """Whether a ``decided`` gate of the task fails its check. The caller has a transaction open."""
+    decided = conn.execute(
+        "SELECT id FROM gates WHERE status = ? AND task_id = ?", (GateStatus.DECIDED, task_id)
+    ).fetchall()
+    return any(_check_stored(conn, public_key, gate_id, home).fails for (gate_id,) in decided)
+
+
+def decision_mark(conn: sqlite3.Connection, task_id: int, *, home: Path) -> object:
+    """What the check of the task's decision depends on. Two are equal if nothing has changed.
+
+    It has the rows of the task's gates and of their approvals, and the inode, size, mtime and
+    ctime of each file that an approval names. Not the atime, which the check itself changes. No
+    file is opened, so this is quick enough for a transaction. It works in one or without.
+
+    A file that is missing or can't be looked at is in the mark as such. Raises ``OSError`` only
+    when out of file handles or memory.
+    """
+    # As bytes, because a changed column may not be UTF-8, which sqlite3 can't return as text.
+    columns = ", ".join(f"CAST({column} AS BLOB)" for column in _MARKED_COLUMNS)
+    rows = conn.execute(
+        f"SELECT {columns} FROM gates LEFT JOIN approvals ON approvals.id = gates.approval_id "
+        "WHERE gates.task_id = ? ORDER BY gates.id",
+        (task_id,),
+    ).fetchall()
+    names: set[str] = set()
+    for payload, *_ in rows:
+        artifacts = _json_fields(payload or b"").get("artifacts")
+        if isinstance(artifacts, dict):
+            names.update(artifacts)
+    return rows, _file_marks(home, task_id, sorted(names))
+
+
+def _file_marks(home: Path, task_id: int, names: list[str]) -> object:
+    """The mark of each file in the task's ``artifacts/``, or the errno if that can't be opened."""
+    try:
+        folder = os.open(home, os.O_RDONLY | os.O_DIRECTORY)  # the home itself may be a link
+        try:
+            for name in ("tasks", str(task_id), "artifacts"):
+                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+                os.close(folder)
+                folder = inner
+            return [_file_mark(folder, name) for name in names]
+        finally:
+            os.close(folder)
+    except OSError as error:
+        if error.errno in _SHORTAGES:
+            raise
+        return error.errno
+
+
+def _file_mark(folder: int, name: str) -> object:
+    """The file's inode, size, mtime and ctime, or the errno if it can't be looked at."""
+    if "/" in name:  # it could lead out of the folder, and no artifact has such a name
+        return None
+    try:
+        found = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except ValueError:  # no file can have this name
+        return None
+    except OSError as error:
+        if error.errno in _SHORTAGES:
+            raise
+        return error.errno
+    return found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
 
 
 def _done_without_decision(conn: sqlite3.Connection) -> dict[int, int | None]:

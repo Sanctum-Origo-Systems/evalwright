@@ -2,6 +2,10 @@
 
 SPEC.md#retention. A path is deleted only after the commit of the transaction that has looked at its
 task again. If the process dies in between, the next sweep deletes the rest.
+
+A ``done`` task is purged only while its decision is intact: afterwards nobody could notice that a
+file had been changed. That is checked before the transaction, without the write lock. The
+transaction only compares what the check depended on.
 """
 
 import errno
@@ -16,11 +20,18 @@ from pathlib import Path
 
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
-from evalwright.core.types import TaskLabel, TaskState
+from evalwright.core.types import GateStatus, TaskLabel, TaskState
+from evalwright.daemon.gates import (
+    UNVERIFIED,
+    decision_mark,
+    decision_status,
+    verify_decided,
+    would_reopen,
+)
 from evalwright.daemon.log import log
 from evalwright.retention.plan import Deletion, Snapshot, TaskFolders, plan
 from evalwright.retention.remove import remove_entry, size_of
-from evalwright.store.repo import append_audit, transaction
+from evalwright.store.repo import SqliteStore, append_audit, transaction
 
 # What the plan needs of a task's rows. ``_status`` names the columns.
 _STATUS = (
@@ -58,6 +69,8 @@ class SweepResult:
 
     swept: tuple[Swept, ...]  # in the order of the plan
     held_until: int | None = None  # in Unix seconds: until then a step of the clock holds it all
+    # The ID and the gate status of each task whose purge was due, but not with its decision.
+    kept: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,6 +89,16 @@ class _Due:
     deletions: tuple[Deletion, ...]
     hold: _Hold | None  # None too if nothing is due
     unrecorded: bool  # the clock was set, and the audit log needs a row that shows it
+
+
+@dataclass(frozen=True)
+class _Checked:
+    """What may go of a task, now that its decision was checked if that was needed."""
+
+    task: TaskFolders
+    deletion: Deletion | None
+    mark: object = None  # the ``decision_mark`` of an intact decision, from before its check
+    kept: str | None = None  # the gate status that forbids the purge
 
 
 def read_snapshot(conn: sqlite3.Connection, home: Path) -> Snapshot:
@@ -122,7 +145,8 @@ class Sweep:
     ``stopping`` is asked before each task whether to end the sweep early.
 
     Each call opens the home once and reads, measures and deletes from there. If the home is moved
-    meanwhile, that one is still swept, and not what has taken its place.
+    meanwhile, that one is still swept, and not what has taken its place. But decisions are checked
+    by path, so then no purge begins that needs an intact one.
     """
 
     def __init__(
@@ -130,6 +154,7 @@ class Sweep:
     ) -> None:
         self._home = config.home
         self._retention = config.data["retention"]
+        self._public_key = config.data["signing"]["public_key"]
         self._clock = clock
         self._stopping = stopping
         self._turn = threading.Lock()
@@ -137,18 +162,29 @@ class Sweep:
     def planned(self, conn: sqlite3.Connection) -> SweepResult:
         """What ``run`` would do now. Changes nothing, and doesn't wait for a ``run``.
 
-        With a ``held_until``, ``swept`` is what is due and has to wait.
+        With a ``held_until``, ``swept`` is what is due and has to wait, and no decision is checked.
         """
         with _open_home(self._home) as home:
             snapshot = _snapshot(conn, home)
             with _reading(conn):
                 due = self._due(conn, snapshot)
+            tasks = {task.id: task for task in snapshot.tasks}
+            swept, kept = [], []
+            for deletion in due.deletions:
+                if due.hold is None:
+                    task = tasks[deletion.task_id]
+                    check = self._checked(conn, home, task, deletion, due.now, reopen=False)
+                    if check.kept is not None:
+                        kept.append((task.id, check.kept))
+                    if check.deletion is None:
+                        continue
+                    deletion = check.deletion
+                sizes = self._sizes(home, deletion)
+                swept.append(Swept(deletion, sizes, (False,) * len(sizes)))
             return SweepResult(
-                swept=tuple(
-                    Swept(deletion, self._sizes(home, deletion), (False,) * len(deletion.paths))
-                    for deletion in due.deletions
-                ),
+                swept=tuple(swept),
                 held_until=due.hold.until if due.hold else None,
+                kept=tuple(kept),
             )
 
     def run(self, conn: sqlite3.Connection) -> SweepResult:
@@ -156,6 +192,9 @@ class Sweep:
 
         For 20 hours after a step of the clock it deletes nothing, gives their end as
         ``held_until`` and logs it.
+
+        A ``done`` task whose decision isn't intact isn't purged, but logged and in ``kept``. If the
+        decision fails, the task is reopened. If it is still ``done``, its workspace goes.
 
         A second call from another thread waits for the first. What can't be deleted is logged, and
         the sweep goes on. Raises ``sqlite3.Error``, which ends the sweep: nothing is deleted
@@ -184,17 +223,25 @@ class Sweep:
                 return SweepResult(swept=(), held_until=due.hold.until)
 
             tasks = {task.id: task for task in snapshot.tasks}
-            swept = []
+            swept, kept = [], []
             for deletion in due.deletions:
                 if self._stopping():
                     break
+                task = tasks[deletion.task_id]
+                check = self._checked(conn, home, task, deletion, due.now, reopen=True)
+                if check.kept is not None:
+                    kept.append((task.id, check.kept))
+                    log(_why_kept(task.id, check.kept))
+                if check.deletion is None:
+                    continue
+                deletion = check.deletion
                 sizes = self._sizes(home, deletion)
-                if self._record(conn, tasks[deletion.task_id], deletion.kind, sum(sizes), due.now):
+                if self._record(conn, check, deletion.kind, sum(sizes), due.now):
                     failed = tuple(
                         not self._remove(home, deletion, path) for path in deletion.paths
                     )
                     swept.append(Swept(deletion, sizes, failed))
-            return SweepResult(swept=tuple(swept))
+            return SweepResult(swept=tuple(swept), kept=tuple(kept))
 
     def _due(self, conn: sqlite3.Connection, snapshot: Snapshot) -> _Due:
         """Read the clock and the audit log, in the transaction that the caller has opened."""
@@ -226,13 +273,63 @@ class Sweep:
                 hold = _Hold(until=at + _HOLD_S, step=size)
         return _Due(now, deletions, hold, unrecorded=was_set_back)
 
+    def _checked(
+        self,
+        conn: sqlite3.Connection,
+        home: int | None,
+        task: TaskFolders,
+        deletion: Deletion,
+        now: int,
+        *,
+        reopen: bool,
+    ) -> _Checked:
+        """Check the task's decision, if this is a purge that needs an intact one.
+
+        If it isn't intact, only the workspace may go. ``reopen`` says whether a decision that fails
+        reopens the task, or whether to write nothing. The answer is the same.
+        """
+        if deletion.kind != "purge" or not _needs_decision(task):
+            return _Checked(task, deletion)
+        nothing = _Checked(task, None)
+        key, path = self._public_key, self._home
+        reopens = False
+        try:
+            mark = decision_mark(conn, task.id, home=path)
+            status = decision_status(conn, key, task.id, home=path)
+            if not _is_at(home, path):  # so these weren't the files that would go
+                return nothing
+            if status == GateStatus.DECIDED:
+                return _Checked(task, deletion, mark)
+            if status == GateStatus.TAMPERED:
+                if reopen:
+                    store = SqliteStore(conn, self._clock)
+                    verify_decided(store, self._clock, key, home=path, task_id=task.id)
+                else:
+                    reopens = would_reopen(conn, key, task.id, home=path)
+        except OSError as error:
+            _log_unchecked(task.id, error)
+            return nothing
+
+        # The check may have changed the task, and so may another connection.
+        row = conn.execute(f"{_STATUS} WHERE id = ?", (task.id,)).fetchone()
+        if row is None:
+            return nothing
+        task = replace(task, **_status(row), review_kept=True)
+        if task.purged_at is not None:  # another sweep was first
+            return nothing
+        if task.state is not TaskState.DONE and status != GateStatus.TAMPERED:
+            return nothing
+        again = () if reopens else plan(Snapshot(tasks=(task,)), self._retention, now)
+        return _Checked(task, again[0] if again else None, kept=status)
+
     def _record(
-        self, conn: sqlite3.Connection, task: TaskFolders, kind: str, size: int, now: int
+        self, conn: sqlite3.Connection, check: _Checked, kind: str, size: int, now: int
     ) -> bool:
-        """Write down the deletion before it happens. False if the task's rows no longer allow it.
+        """Write down the deletion before it happens. False if the task no longer allows it.
 
         A purge that has begun already has its audit row and its ``purged_at``.
         """
+        task = check.task
         with transaction(conn):
             row = conn.execute(f"{_STATUS} WHERE id = ?", (task.id,)).fetchone()
             if row is None:
@@ -244,6 +341,8 @@ class Sweep:
             if task.purged_at is not None:
                 return True
             if kind == "purge":
+                if _needs_decision(task) and not self._is_unchanged(conn, check):
+                    return False
                 conn.execute("UPDATE tasks SET purged_at = ? WHERE id = ?", (now, task.id))
             append_audit(
                 conn,
@@ -254,6 +353,14 @@ class Sweep:
                 meta={"kind": kind, "bytes": size},
             )
         return True
+
+    def _is_unchanged(self, conn: sqlite3.Connection, check: _Checked) -> bool:
+        """Whether the decision was found intact and nothing of it has changed since."""
+        try:
+            return decision_mark(conn, check.task.id, home=self._home) == check.mark
+        except OSError as error:
+            _log_unchecked(check.task.id, error)
+            return False
 
     def _sizes(self, home: int | None, deletion: Deletion) -> tuple[int, ...]:
         return tuple(self._size(home, path) for path in deletion.paths)
@@ -275,11 +382,35 @@ class Sweep:
         except FileNotFoundError:  # its folder has gone, and the path with it
             return True
         except OSError as error:
-            # Only the errno: the message and the path may hold a name from the task.
-            reason = errno.errorcode.get(error.errno, type(error).__name__)
+            reason = _reason(error)
             log(f"{deletion.kind} of task {deletion.task_id} failed: {reason}: will try again")
             return False
         return True
+
+
+def _needs_decision(task: TaskFolders) -> bool:
+    """Whether a purge of the task may only begin with an intact decision."""
+    return task.state is TaskState.DONE and task.purged_at is None
+
+
+def _why_kept(task_id: int, status: str) -> str:
+    """The log's line for a task that isn't purged because of its gate status."""
+    if status == UNVERIFIED:
+        decide = f"evalwright approve {task_id} or reject {task_id}"
+        advice = f"put the right key back, or decide again with {decide}"
+    else:
+        advice = f"look with evalwright show {task_id}"
+    return f"task {task_id} is kept: its decision is {status.upper()}: {advice}"
+
+
+def _log_unchecked(task_id: int, error: OSError) -> None:
+    reason = _reason(error)
+    log(f"task {task_id} is kept: its decision can't be checked: {reason}: will try again")
+
+
+def _reason(error: OSError) -> str:
+    """Only the name of the errno: the message and the path may hold a name from the task."""
+    return errno.errorcode.get(error.errno, type(error).__name__)
 
 
 @contextmanager
@@ -319,6 +450,14 @@ def _open_home(path: Path) -> Iterator[int | None]:
     finally:
         if home is not None:
             os.close(home)
+
+
+def _is_at(home: int | None, path: Path) -> bool:
+    """Whether the open ``home`` is still the folder at ``path``."""
+    try:
+        return home is not None and os.path.samestat(os.fstat(home), os.stat(path))
+    except FileNotFoundError:
+        return False
 
 
 @contextmanager
