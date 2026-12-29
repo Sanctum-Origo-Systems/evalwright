@@ -69,6 +69,13 @@ def owner(tmp_path_factory):
     return home, _make_key(home)
 
 
+@pytest.fixture(scope="module")
+def new_owner(tmp_path_factory):
+    """As ``owner``, with another key: what is left if the owner's is lost."""
+    home = tmp_path_factory.mktemp("new-owner") / "home"
+    return home, _make_key(home)
+
+
 @pytest.fixture
 def daemon(short_tmp, owner):
     """A daemon on a home with the owner's key in it, as ``evalwright init`` leaves it."""
@@ -240,6 +247,11 @@ def _payloads(daemon):
 def _tamper(daemon):
     """Change one byte of the only stored payload."""
     _write(daemon, "UPDATE approvals SET payload = replace(payload, 'accepted', 'bccepted')")
+
+
+def _assert_names_what_another_key_does(err):
+    assert "all earlier decisions are UNVERIFIED until the right key is back" in err
+    assert "made again" not in err
 
 
 def _assert_one_line(out, err):
@@ -725,7 +737,7 @@ def test_a_signature_by_another_key_says_to_put_the_right_one_back(daemon, run, 
     assert code == 4
     _assert_refused_after_the_files(out, err)
     assert "put back the key that made the earlier decisions" in err
-    assert "all earlier decisions have to be made again" in err
+    _assert_names_what_another_key_does(err)
     assert (short_tmp / "config.yaml").read_bytes() == config
     assert run("gates") == (0, f"task {task_id} open\n", "")
     assert _stored(daemon, decided) == ("decided", "done")
@@ -754,7 +766,7 @@ def test_a_key_that_the_store_does_not_have_is_to_be_restored(
     _assert_refused_after_the_files(out, err)
     assert _key_id(owner[1]) in err
     assert "restore that key from a backup" in err
-    assert "all earlier decisions have to be made again" in err
+    _assert_names_what_another_key_does(err)
     assert "make one" not in err
     assert "evalwright init" not in err
     assert user.prompts == 0
@@ -781,7 +793,7 @@ def test_a_config_without_a_key_is_exit_6_before_any_request(
     assert code == 6
     _assert_one_line(out, err)
     assert "has no signing key" in err
-    assert "all earlier decisions have to be made again" in err
+    _assert_names_what_another_key_does(err)
     assert requests == []
     assert user.prompts == 0
 
@@ -825,7 +837,7 @@ def test_a_task_without_a_gate_to_decide_is_exit_7(daemon, run, command, gate):
 
     assert code == 7
     _assert_one_line(out, err)
-    assert f"task {task_id}: it has no open or tampered gate" in err
+    assert f"task {task_id}: it has no open, tampered or unverified gate" in err
     assert f"evalwright show {task_id}" in err
     assert user.prompts == 0
     assert _approvals(daemon) == before
@@ -904,6 +916,79 @@ def test_a_change_to_an_approved_file_needs_a_new_decision(daemon, run):
     assert run("approve", task_id, "--edited")[0] == 0
     assert _stored(daemon, task_id) == ("decided", "done")
     assert run("gates") == (0, "", "")
+
+
+# Unverified decisions
+
+
+def _finished_at(daemon, task_id):
+    sql = "SELECT finished_at FROM tasks WHERE id = ?"
+    return daemon.conn.execute(sql, (task_id,)).fetchone()[0]
+
+
+def _unverify(daemon):
+    """Make the only stored decision one that names another key than the config."""
+    _write(daemon, "UPDATE approvals SET key_id = ?", "0" * 16)
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+def test_after_a_lost_key_a_new_one_can_decide_again(short_tmp, owner, new_owner, run, decision):
+    _name_key(short_tmp, owner[1])
+    _use_key(short_tmp, owner[0])
+    with serve(short_tmp) as daemon:
+        task_id, other = _add_gate(daemon), _add_gate(daemon)
+        for each in (task_id, other):
+            assert run("approve", each)[0] == 0
+        assert run("gates") == (0, "", "")
+
+    _name_key(short_tmp, new_owner[1])
+    _use_key(short_tmp, new_owner[0])
+    with serve(short_tmp) as daemon:
+        daemon.clock.advance(60)
+        assert run("gates") == (0, f"task {task_id} UNVERIFIED\ntask {other} UNVERIFIED\n", "")
+        assert "  gate_status: UNVERIFIED\n" in run("show", task_id)[1]
+
+        command, *flags = DECISIONS[decision]
+        code, out, err = run(command, task_id, *flags, now=NOW + 60)
+
+        assert (code, err) == (0, _file_lines())
+        assert out == f"task {task_id} done, decision {decision}\n"
+        assert [row[0] for row in _approvals(daemon)] == ["accepted", "accepted", decision]
+        assert _stored(daemon, task_id) == ("decided", "done")
+        assert _finished_at(daemon, task_id) == NOW
+        assert "  gate_status: decided\n" in run("show", task_id)[1]
+        assert run("gates") == (0, f"task {other} UNVERIFIED\n", "")
+
+    _name_key(short_tmp, owner[1])
+    with serve(short_tmp) as daemon:
+        assert run("gates") == (0, f"task {task_id} UNVERIFIED\n", "")
+
+
+@every_decision
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ("purged_at = 7", "it was purged, so its unverified gate takes no decision"),
+        ("state = 'failed'", "it is failed, so its unverified gate takes no decision"),
+    ],
+    ids=["purged", "not-done"],
+)
+def test_an_unverified_gate_that_takes_no_decision_is_exit_7(daemon, run, command, change, said):
+    task_id = _add_gate(daemon)
+    assert run("approve", task_id)[0] == 0
+    _unverify(daemon)
+    _write(daemon, f"UPDATE tasks SET {change} WHERE id = ?", task_id)
+    before = _approvals(daemon)
+    user = User()
+
+    code, out, err = run(*command, task_id, tty=user)
+
+    assert code == 7
+    _assert_one_line(out, err)
+    assert said in err
+    assert user.prompts == 0
+    assert _approvals(daemon) == before
+    assert run("gates") == (0, f"task {task_id} UNVERIFIED\n", "")
 
 
 # The daemon
