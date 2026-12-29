@@ -16,6 +16,7 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.ids import new_ulid
 from evalwright.core.types import Attempt, AttemptState, Check, Lease, TaskLabel, TaskState
 from evalwright.daemon import scheduler as scheduler_module
+from evalwright.daemon.installation import InstallationWatch
 from evalwright.daemon.leases import FakeSpawner, Leases
 from evalwright.daemon.preflight import Preflight
 from evalwright.daemon.scheduler import Scheduler
@@ -62,6 +63,7 @@ class Daemon:
         self.check = lambda task, path: Check(True, "fake", "")
         self.version_calls = 0
         self.version = lambda: "1.2.3"
+        self.installation_changed = lambda: False
         self.configure("")
 
     def configure(self, text):
@@ -78,6 +80,7 @@ class Daemon:
             harness="fake-harness",
             harness_version=self._read_version,
             tested_version=lambda: self.tested_version(),
+            installation_changed=self._ask_installation,
             rng=_rng(),
         )
 
@@ -94,6 +97,10 @@ class Daemon:
         assert not self.conn.in_transaction  # it starts a process
         self.version_calls += 1
         return self.version()
+
+    def _ask_installation(self):
+        assert not self.conn.in_transaction  # it reads every file of the package
+        return self.installation_changed()
 
     def _run_check(self, task, path):
         assert not self.conn.in_transaction  # a check may be slow
@@ -254,6 +261,66 @@ def test_tasks_without_a_source_key_run_together(daemon):
 def test_an_empty_queue_is_left_alone(daemon):
     daemon.tick()
     assert daemon.rows("audit") == []
+
+
+# An installation that was updated since the daemon started
+
+
+def test_no_task_is_picked_while_the_installation_is_another(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.installation_changed = lambda: True
+    for _ in range(3):
+        daemon.tick()
+        assert daemon.states(first, second) == ["queued", "queued"]
+    assert daemon.rows("audit") == []
+    assert (daemon.chosen, daemon.checked, daemon.spawner.spawns) == ([], [], [])
+    daemon.assert_nothing_started()
+
+    daemon.installation_changed = lambda: False
+    daemon.tick()
+    assert daemon.states(first, second) == ["running", "queued"]
+
+
+def test_an_update_after_the_first_pick_of_a_tick_stops_the_second(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.installation_changed = lambda: daemon.spawner.spawns != []
+    daemon.tick()
+    assert daemon.states(first, second) == ["running", "queued"]
+    assert daemon.audit(second) == []
+
+
+def test_an_expired_lease_is_handled_while_the_installation_is_another(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.tick()
+    [runner] = daemon.spawner.processes
+    daemon.installation_changed = lambda: True
+
+    daemon.clock.advance(TTL)
+    daemon.tick()
+    [attempt] = daemon.attempts()
+    assert (attempt.terminal_reason, attempt.state) == ("lease_lost", "worker_lost")
+    assert daemon.spawner.signals == [(runner, signal.SIGTERM, False)]
+
+    daemon.end_processes()
+    daemon.tick()
+    assert daemon.rows("leases") == []
+    assert daemon.states(first, second) == ["queued", "queued"]
+    assert daemon.audit(second) == []
+
+
+def test_an_update_is_logged_once_until_it_is_undone(daemon, capsys):
+    package = daemon.home / "package"
+    package.mkdir()
+    code = package / "code.py"
+    code.write_text("old")
+    daemon.installation_changed = InstallationWatch(package).changed
+    line = "evalwright: evalwright was updated: restart the daemon to run more tasks\n"
+    for text, expected in (("old", ""), ("new", line), ("old", ""), ("newer", line)):
+        code.write_text(text)
+        for _ in range(3):
+            daemon.tick()
+        assert capsys.readouterr() == ("", expected)
 
 
 # Tasks that an earlier daemon left in preflight
