@@ -540,7 +540,8 @@ def test_a_source_with_a_git_folder_is_refused_after_the_fetch(make_home):
     task_id = home.add_task(URLS[0])
     home.run()
     task = home.store.get_task(task_id)
-    assert (task.state, task.fail_reason) == ("failed", "no_git_in_work")
+    assert task.state == "failed"
+    assert task.fail_reason == "no_git_in_work: the source holds a .git entry"
 
 
 def test_a_harness_updated_during_the_fetch_is_refused(make_home):

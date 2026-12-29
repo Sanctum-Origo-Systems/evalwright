@@ -173,7 +173,7 @@ def configure(home, **changes):
     (home / "config.yaml").write_text(json.dumps(config))  # JSON is YAML too
 
 
-def assert_refused(world, class_=PARSED_ONLY):
+def assert_refused(world, class_=PARSED_ONLY, endpoint="claude-max"):
     """A new task must fail for good with ``SELFTEST_REQUIRED``, and nothing may run for it."""
     runs, spawns = len(world.harness.runs), len(world.spawner.spawns)
     task = world.dispatch(class_)
@@ -181,7 +181,9 @@ def assert_refused(world, class_=PARSED_ONLY):
 
     assert world.store.get_task(task.id) == task
     assert task.state is TaskState.FAILED
-    assert (task.fail_code, task.fail_reason) == ("SELFTEST_REQUIRED", "selftest_present")
+    assert task.fail_code == "SELFTEST_REQUIRED"
+    hint = f"run: evalwright doctor --live --endpoint {endpoint}"
+    assert task.fail_reason == f"selftest_present: {hint}"
     events = [event[2:] for event in world.daemon.audit() if event[1] == task.id]
     assert events == [
         ("core", "preflight_started", {}),
@@ -260,7 +262,7 @@ def test_the_key_is_that_of_the_harness_and_the_config(short_tmp, installed, con
         world.harness.installed = installed
         key = world.key(PARSED_ONLY, sandbox=False)
         world.passes(key)
-        assert_refused(world)
+        assert_refused(world, endpoint=configured.get("id", "claude-max"))
         world.passes(key._replace(**needed))
         assert world.dispatch(PARSED_ONLY).state is TaskState.RUNNING
 

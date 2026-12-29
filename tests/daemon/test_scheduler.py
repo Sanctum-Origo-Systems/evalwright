@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from fake_tokens import FAKE_TOKENS
 
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
@@ -23,7 +24,8 @@ from evalwright.store.repo import SqliteStore, transaction
 
 NOW = 1_800_000_000
 STARTED_AT = 77  # what the platform says about every runner; not a time of the clock
-MARKER = "marker-7f3a"
+MARKER = "marker-7f3a"  # in the message of an error
+HINT = "hint-5c1e"  # the marker in a hint
 TTL = 1500  # of a lease, by default
 GROUP = 5_000_000  # a harness group; above every real PID, so it's never the test's own group
 
@@ -364,24 +366,26 @@ def test_the_attempt_has_the_endpoint_chosen_for_its_task(daemon):
 
 
 @pytest.mark.parametrize(
-    ("error", "code", "name"),
+    ("error", "code", "name", "reason"),
     [
         (
-            EvalwrightError(ErrorCode.LABEL_BLOCKED, MARKER, {"check": "label", "hint": MARKER}),
+            EvalwrightError(ErrorCode.LABEL_BLOCKED, MARKER, {"check": "label", "hint": HINT}),
             "LABEL_BLOCKED",
             "label",
+            f"label: {HINT}",
         ),
         (
             EvalwrightError(ErrorCode.SELFTEST_REQUIRED, MARKER, {"check": "selftest"}),
             "SELFTEST_REQUIRED",
             "selftest",
+            "selftest",
         ),
-        (RuntimeError(MARKER), "PREFLIGHT_FAILED", "RuntimeError"),
+        (RuntimeError(MARKER), "PREFLIGHT_FAILED", "RuntimeError", "RuntimeError"),
     ],
     ids=["label", "self-test", "bug"],
 )
 def test_a_task_without_an_endpoint_fails_for_good_before_any_check(
-    daemon, capfd, caplog, error, code, name
+    daemon, capfd, caplog, error, code, name, reason
 ):
     first, second = daemon.add_task(), daemon.add_task()
     choose = daemon.choose
@@ -393,7 +397,7 @@ def test_a_task_without_an_endpoint_fails_for_good_before_any_check(
     daemon.tick()
 
     task = daemon.store.get_task(first)
-    assert (task.state, task.fail_code, task.fail_reason) == ("failed", code, name)
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", code, reason)
     assert daemon.audit(first) == [
         ("preflight_started", {}),
         ("preflight_failed", {"check": name, "code": code}),
@@ -516,39 +520,55 @@ def test_a_check_gets_the_picked_task_and_its_folder(daemon):
 
 
 @pytest.mark.parametrize(
-    ("check", "code", "name"),
+    ("check", "code", "name", "reason"),
     [
         pytest.param(
-            lambda task, path: Check(False, "disk_space", MARKER),
+            lambda task, path: Check(False, "disk_space", HINT),
             "PREFLIGHT_FAILED",
             "disk_space",
-            id="fails",
+            f"disk_space: {HINT}",
+            id="check-and-hint",
         ),
         pytest.param(
             _raiser(EvalwrightError(ErrorCode.SELFTEST_REQUIRED, MARKER, {"check": "selftest"})),
             "SELFTEST_REQUIRED",
             "selftest",
-            id="own-code",
+            "selftest",
+            id="only-a-check",
+        ),
+        pytest.param(
+            _raiser(EvalwrightError(ErrorCode.SELFTEST_REQUIRED, MARKER, {"hint": HINT})),
+            "SELFTEST_REQUIRED",
+            None,
+            HINT,
+            id="only-a-hint",
         ),
         pytest.param(
             _raiser(EvalwrightError(ErrorCode.SELFTEST_REQUIRED, MARKER)),
             "SELFTEST_REQUIRED",
             None,
-            id="own-code-without-a-name",
+            None,
+            id="neither",
         ),
         pytest.param(
-            _raiser(RuntimeError(MARKER)), "PREFLIGHT_FAILED", "RuntimeError", id="has-a-bug"
+            _raiser(RuntimeError(MARKER)),
+            "PREFLIGHT_FAILED",
+            "RuntimeError",
+            "RuntimeError",
+            id="has-a-bug",
         ),
     ],
 )
-def test_a_failed_preflight_fails_the_task_for_good(daemon, capfd, caplog, check, code, name):
+def test_a_failed_preflight_fails_the_task_for_good(
+    daemon, capfd, caplog, check, code, name, reason
+):
     first, second = daemon.add_task(), daemon.add_task()
     daemon.check = check
 
     daemon.tick()
 
     task = daemon.store.get_task(first)
-    assert (task.state, task.fail_code, task.fail_reason) == (TaskState.FAILED, code, name)
+    assert (task.state, task.fail_code, task.fail_reason) == (TaskState.FAILED, code, reason)
     assert task.finished_at == NOW
     assert daemon.audit(first) == [
         ("preflight_started", {}),
@@ -556,9 +576,12 @@ def test_a_failed_preflight_fails_the_task_for_good(daemon, capfd, caplog, check
     ]
     daemon.assert_nothing_started()
     assert daemon.spawner.spawns == []
-    # Neither a message nor a hint is kept: they may hold a path.
-    assert MARKER not in "\n".join(daemon.conn.iterdump())
-    assert MARKER not in "".join(capfd.readouterr()) + caplog.text
+    # A hint is kept in fail_reason and nowhere else. A message isn't kept: it may hold a path.
+    dump = "\n".join(daemon.conn.iterdump())
+    output = "".join(capfd.readouterr()) + caplog.text
+    assert dump.count(HINT) == (1 if reason and HINT in reason else 0)
+    assert HINT not in output
+    assert MARKER not in dump + output
 
     daemon.check = lambda task, path: Check(True, "fake", "")
     daemon.clock.advance(3600)
@@ -566,6 +589,43 @@ def test_a_failed_preflight_fails_the_task_for_good(daemon, capfd, caplog, check
     daemon.tick()
     assert daemon.states(first, second) == ["failed", "running"]
     assert [spawned.task.id for spawned in daemon.spawner.spawns] == [second]
+
+
+def _reason_for(daemon, data):
+    """The ``fail_reason`` of a new task whose check raises an error with this ``data``."""
+    task_id = daemon.add_task()
+    daemon.check = _raiser(EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, data))
+    daemon.tick()
+    return daemon.store.get_task(task_id).fail_reason
+
+
+@pytest.mark.parametrize("hint", [None, "", 7, ["x"], " \n", "\u202e"], ids=ascii)
+def test_a_hint_without_text_is_no_hint(daemon, hint):
+    assert _reason_for(daemon, {"check": "login", "hint": hint}) == "login"
+    assert _reason_for(daemon, {"hint": hint}) is None
+
+
+def test_the_reason_is_one_line_without_control_characters(daemon):
+    hint = " sign\r\n\tin\u2028to \u202e the\x1b[31m ho\u200bst\x00\x85again\udcff\n"
+    reason = _reason_for(daemon, {"check": "lo\ngin", "hint": hint})
+    assert reason == "lo gin: sign in to the[31m host again"
+
+
+def test_a_long_reason_is_cut_to_200_characters(daemon):
+    reason = _reason_for(daemon, {"check": "login", "hint": "x" * 500})
+    assert reason == "login: " + "x" * 193
+
+
+@pytest.mark.parametrize("inside", ["", "\u200b", "\x00"], ids=ascii)
+def test_a_token_in_a_hint_is_redacted(daemon, inside):
+    token = FAKE_TOKENS[0][1]
+    hint = f"drop {token[:10]}{inside}{token[10:]} now"
+    assert _reason_for(daemon, {"check": "login", "hint": hint}) == "login: drop [REDACTED] now"
+
+
+def test_no_fragment_of_a_token_is_left_at_the_cut(daemon):
+    hint = "." * 195 + FAKE_TOKENS[0][1]
+    assert _reason_for(daemon, {"hint": hint}) == "." * 195 + "[REDA"
 
 
 @pytest.mark.parametrize("failing", ["choose", "check", "version"])

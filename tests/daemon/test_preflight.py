@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import shutil
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -26,6 +27,7 @@ FIXTURE = Path(__file__).resolve().parents[2] / "evals/fixtures/mr-none-check"
 URL = "fixture://mr-none-check"
 OTHER_URL = "https://github.com/o/r/pull/1"
 MARKER = "marker-7f3a"
+FETCH_HINT = "the driver can't serve the task's source"  # the text of fetch_source itself
 
 TASK = Task(
     id=1,
@@ -239,7 +241,8 @@ def _assert_fails(home, task_dir, checks, name, url=URL):
     assert hint and MARKER not in hint and str(home) not in hint
 
     task, audit = _tick(home, checks, url)
-    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "PREFLIGHT_FAILED", name)
+    assert (task.state, task.fail_code) == ("failed", "PREFLIGHT_FAILED")
+    assert task.fail_reason == f"{name}: {hint}"
     assert audit == [
         ("preflight_started", {}),
         ("preflight_failed", {"check": name, "code": "PREFLIGHT_FAILED"}),
@@ -266,9 +269,7 @@ def test_a_fixture_is_fetched_into_the_work_folder(tmp_path, task_dir):
             "fetch_source",
         ),
         (
-            EvalwrightError(
-                ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": "fixture_manifest", "hint": MARKER}
-            ),
+            EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, {"check": "fixture_manifest"}),
             "fixture_manifest",
         ),
         (
@@ -303,6 +304,40 @@ def test_a_fixture_is_fetched_into_the_work_folder(tmp_path, task_dir):
 )
 def test_a_failed_fetch_fails_the_task(tmp_path, task_dir, error, name):
     _assert_fails(tmp_path, task_dir, _checks(Driver(_raiser(error))), name)
+
+
+@pytest.mark.parametrize(
+    ("data", "name", "hint"),
+    [
+        ({"check": "source_login", "hint": "sign in again"}, "source_login", "sign in again"),
+        ({"check": "source_login"}, "source_login", FETCH_HINT),
+        ({"check": "source_login", "hint": ""}, "source_login", FETCH_HINT),
+        ({"check": "source_login", "hint": 7}, "source_login", FETCH_HINT),
+        ({"hint": MARKER}, "fetch_source", FETCH_HINT),
+        ({"check": f"not a name: {MARKER}", "hint": MARKER}, "fetch_source", FETCH_HINT),
+        (None, "fetch_source", FETCH_HINT),
+    ],
+    ids=["both", "no-hint", "empty-hint", "number", "no-check", "bad-check", "no-data"],
+)
+def test_the_hint_of_a_driver_is_passed_on_with_its_check(task_dir, data, name, hint):
+    error = EvalwrightError(ErrorCode.PREFLIGHT_FAILED, MARKER, data)
+    assert _fetch(task_dir, Driver(_raiser(error))) == Check(False, name, hint)
+
+
+def test_a_fixture_with_a_changed_file_fails_the_task_with_the_hint(tmp_path, task_dir):
+    root = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, root / FIXTURE.name)
+    shutil.copy(FIXTURE.parent / "manifest.json", root)
+    (root / FIXTURE.name / "diff.patch").write_text(MARKER)
+    task, audit = _tick(tmp_path, _checks(FixtureDriver(root)))
+    assert (task.state, task.fail_code) == ("failed", "PREFLIGHT_FAILED")
+    assert task.fail_reason == (
+        "fixture_manifest: mr-none-check/diff.patch doesn't match its sha256 in manifest.json"
+    )
+    assert audit[-1] == (
+        "preflight_failed",
+        {"check": "fixture_manifest", "code": "PREFLIGHT_FAILED"},
+    )
 
 
 def test_a_bug_in_a_driver_is_raised(task_dir):
