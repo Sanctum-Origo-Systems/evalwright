@@ -29,6 +29,8 @@ POLL_S = 0.01
 SSH_OPTIONS = [
     *("-o", "BatchMode=yes"),
     *("-o", "StrictHostKeyChecking=yes"),
+    *("-o", "UpdateHostKeys=no"),
+    *("-o", "ControlMaster=no"),
     *("-o", "ConnectTimeout=15"),
     *("-o", "ForwardAgent=no"),
     *("-o", "ClearAllForwardings=yes"),
@@ -305,6 +307,21 @@ def test_a_waiting_command_is_killed_with_its_child(host, clock, commands, budge
     host.wait()
     with host.once_up(lambda: clock.advance(SECONDS)), _raises("timeout"):
         run(commands, budget)
+
+
+def test_a_command_that_ignores_sigterm_ends_at_the_time_limit(
+    host, clock, commands, budget, no_hang
+):
+    # It ends by itself, but only after ``no_hang`` has failed the test.
+    code = """import signal, threading
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("up", flush=True)
+threading.Event().wait(8)"""
+    _stand_in_for_git(host, code)
+    with _raises("timeout"), commands.git_stream([], budget) as stream:
+        assert stream.readline() == b"up\n"
+        clock.advance(SECONDS)
+        assert stream.read() == b""
 
 
 def test_a_child_that_is_left_behind_is_killed(host, commands, budget, no_hang):
@@ -722,6 +739,17 @@ def test_more_output_than_the_limit_ends_the_command(host, commands, budget, no_
         commands.git(_sh(f"printf 123456; read -r _ <{host.gate}"), budget, max_output=5)
 
 
+def test_stderr_is_not_in_the_output(host, commands, budget):
+    commit = host.commit(PROJECT, {"a.txt": b"one\n"})
+    host.print_to_stderr(MARKER)
+    args = ["ls-remote", URL, "refs/heads/main"]
+    listed = f"{commit}\trefs/heads/main\n".encode()
+    assert commands.git(args, budget, max_output=1000) == listed
+    with commands.git_stream(args, budget) as stream:
+        assert stream.read() == listed
+    assert len(host.calls) == 2
+
+
 def test_a_stream_yields_all_of_the_output(host, commands, budget):
     noise = random.Random(1).randbytes(300_000)
     host.commit(PROJECT, {"noise.bin": noise})
@@ -745,6 +773,14 @@ def test_a_stream_can_have_a_file_as_its_stdin(host, commands, budget, tmp_path)
 
 def test_stdin_is_empty_otherwise(commands, budget):
     assert commands.git(_sh("cat"), budget, max_output=100) == b""
+
+
+@every_way
+def test_no_command_inherits_stdin(host, commands, budget, started, run):
+    """Looks at the argument: pytest's own stdin may be empty too."""
+    host.commit(PROJECT, {"a.txt": b"one\n"})
+    run(commands, budget)
+    assert [process.options["stdin"] for process in started] == [subprocess.DEVNULL]
 
 
 def test_leaving_a_stream_early_is_no_error(host, commands, budget, no_hang):
