@@ -27,6 +27,7 @@ from evalwright.cli import main as main_module
 from evalwright.cli.client import call
 from evalwright.cli.main import build_parser, main
 from evalwright.config.load import load
+from evalwright.config.schema import PROVIDER_SWITCHES
 from evalwright.core.clock import SystemClock
 from evalwright.daemon import rpc
 from evalwright.daemon.server import Daemon
@@ -453,18 +454,28 @@ def test_status_works_without_the_command_on_path(folders, spawn, spawn_ready):
 
 
 BASH = ClassSpec(("Read", "Bash"), 5, 45, "Review it.", True)  # refused: it claims parsed_only
-ENTRY = "id: one, harness: claude_code, auth: cloud_profile, labels: [public]"
+SWITCH = "CLAUDE_CODE_USE_BEDROCK: '1'"
+ENTRY = f"id: one, harness: claude_code, auth: cloud_profile, labels: [public], env: {{ {SWITCH} }}"
+NO_PROVIDER = (
+    "evalwright: config: endpoints[0].env (id 'one') must turn on a cloud provider: "
+    f'set one of {", ".join(PROVIDER_SWITCHES)} to "1"'
+)
 
 
 @pytest.mark.parametrize(
     ("config", "classes", "named"),
     [
         ("endpoints: []", {}, "endpoints is empty"),
-        (f"endpoints: [{{ {ENTRY}, env: {{ GITLAB_TOKEN: {MARKER} }} }}]", {}, "GITLAB_TOKEN"),
+        (
+            f"endpoints: [{{ {ENTRY.replace(SWITCH, f'{SWITCH}, GITLAB_TOKEN: {MARKER}')} }}]",
+            {},
+            "GITLAB_TOKEN",
+        ),
         (f"endpoints: [{{ {ENTRY.replace('claude_code', 'other')} }}]", {}, "endpoints[0].harness"),
+        (f"endpoints: [{{ {ENTRY.replace(SWITCH, f'REGION: {MARKER}')} }}]", {}, NO_PROVIDER),
         ("", {"research": BASH}, "research"),
     ],
-    ids=["no-endpoint", "refused-variable", "unknown-harness", "refused-class"],
+    ids=["no-endpoint", "refused-variable", "unknown-harness", "no-provider", "refused-class"],
 )
 def test_what_would_fail_every_attempt_stops_the_start(
     short_tmp, monkeypatch, capsys, no_socket_use, config, classes, named

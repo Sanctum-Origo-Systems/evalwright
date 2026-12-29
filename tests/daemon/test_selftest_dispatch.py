@@ -251,7 +251,11 @@ def test_a_pass_for_another_key_does_not_count(world):
     [
         ("1.2.4", {}, {"harness_version": "1.2.4"}),
         (VERSION, {"id": "other"}, {"endpoint": "other"}),
-        (VERSION, {"auth": "cloud_profile"}, {"auth_path": "cloud_profile"}),
+        (
+            VERSION,
+            {"auth": "cloud_profile", "env": {"CLAUDE_CODE_USE_BEDROCK": "1"}},
+            {"auth_path": "cloud_profile"},
+        ),
     ],
     ids=["version", "endpoint", "auth"],
 )

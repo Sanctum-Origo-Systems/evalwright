@@ -29,7 +29,11 @@ CLOUD = {
     "harness": "claude_code",
     "auth": "cloud_profile",
     "labels": ["public"],
-    "env": {"EXAMPLE_BASE_URL": "http://endpoint.invalid", "EXAMPLE_REGION": "fictitious-1"},
+    "env": {
+        "CLAUDE_CODE_USE_BEDROCK": "YES",  # not "1", which any repr may hold
+        "EXAMPLE_BASE_URL": "http://endpoint.invalid",
+        "EXAMPLE_REGION": "fictitious-1",
+    },
 }
 TASK = Task(
     id=7,
@@ -113,8 +117,8 @@ def test_every_field_of_a_review(home, monkeypatch):
     task_dir = home / "tasks" / "7"
     names = ("work/meta.json", "work/diff.patch", "work/files", "artifacts/review.json")
     settings = (
-        b'{"env":{"EXAMPLE_BASE_URL":"http://endpoint.invalid","EXAMPLE_REGION":"fictitious-1"},'
-        b'"harness":"claude_code"}'
+        b'{"env":{"CLAUDE_CODE_USE_BEDROCK":"YES","EXAMPLE_BASE_URL":"http://endpoint.invalid",'
+        b'"EXAMPLE_REGION":"fictitious-1"},"harness":"claude_code"}'
     )
     assert ctx == AttemptContext(
         attempt_id=41,
@@ -268,7 +272,7 @@ def test_the_repr_holds_no_token_and_no_value_of_the_env(home):
 
 
 def test_a_host_token_in_the_env_is_left_for_the_worker_to_refuse(home):
-    env = {"GITLAB_TOKEN": "fictitious"}
+    env = {"CLAUDE_CODE_USE_BEDROCK": "1", "GITLAB_TOKEN": "fictitious"}
     ctx = build(configure(home, endpoints=[CLOUD | {"env": env}]))
     assert ctx.run_spec.endpoint_env == env
     with pytest.raises(ValueError, match="GITLAB_TOKEN"):

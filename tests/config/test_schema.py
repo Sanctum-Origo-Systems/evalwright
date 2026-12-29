@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from evalwright.config.schema import ConfigError, validate
+from evalwright.config.schema import PROVIDER_SWITCHES, ConfigError, validate
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC_FILES = sorted((ROOT / "src").rglob("*.py"))
@@ -191,6 +191,7 @@ def test_optional_keys_are_accepted(doc):
             "harness": "claude_code",
             "auth": "cloud_profile",
             "labels": ["public", "work_confidential"],
+            "env": {"CLAUDE_CODE_USE_BEDROCK": "1"},
         }
     )
     doc["labels"]["rules"] += [
@@ -292,7 +293,18 @@ def test_zero_retries_are_accepted(doc):
 
 
 RULE = {"id": "downloads", "match": {"host": "git.example.com"}, "label": "private"}
-ENDPOINT = {"id": "claude-max", "harness": "other", "auth": "cloud_profile", "labels": []}
+ENDPOINT = {
+    "id": "claude-max",
+    "harness": "other",
+    "auth": "cloud_profile",
+    "labels": [],
+    "env": {"CLAUDE_CODE_USE_BEDROCK": "1"},
+}
+NO_PROVIDER = (
+    "must turn on a cloud provider: set one of CLAUDE_CODE_USE_ANTHROPIC_AWS, "
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_FOUNDRY, "
+    'CLAUDE_CODE_USE_MANTLE, CLAUDE_CODE_USE_VERTEX to "1"'
+)
 
 # Each value has the right shape, and is wrong only next to SPEC.md or the rest of the defaults:
 # the path to set, the value, and the message after "config: ".
@@ -334,6 +346,11 @@ UNSAFE_OR_CONTRADICTORY = [
         [ENDPOINT, ENDPOINT | {"id": "other"}, ENDPOINT],
         "endpoints[2].id must be unique: endpoints[0] is also 'claude-max'",
     ),
+    (
+        "endpoints",
+        [ENDPOINT | {"env": {}}],
+        f"endpoints[0].env (id 'claude-max') {NO_PROVIDER}",
+    ),
 ]
 
 
@@ -351,10 +368,67 @@ def test_a_shape_error_is_reported_first(doc, path, value, message):
 
 
 def test_a_repeated_id_that_is_not_plain_text_still_gives_one_line(doc):
-    doc["endpoints"] = [ENDPOINT | {"id": "a\nb", "env": {"PROFILE": "example-value"}}] * 2
+    env = ENDPOINT["env"] | {"PROFILE": "example-value"}
+    doc["endpoints"] = [ENDPOINT | {"id": "a\nb", "env": env}] * 2
     message = _error(doc)
     assert message.endswith(r"endpoints[0] is also 'a\nb'")
     assert "example-value" not in message
+
+
+def test_the_provider_switches_are_those_of_the_spec_in_alphabetical_order():
+    assert PROVIDER_SWITCHES == (
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_VERTEX",
+    )
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "On"])
+@pytest.mark.parametrize("name", PROVIDER_SWITCHES)
+def test_a_cloud_endpoint_with_one_switch_on_is_accepted(doc, name, value):
+    doc["endpoints"] = [ENDPOINT | {"env": {name: value}}]
+    assert validate(doc) is None
+
+
+def test_one_switch_that_is_on_is_enough(doc):
+    env = {"CLAUDE_CODE_USE_BEDROCK": "0", "CLAUDE_CODE_USE_VERTEX": "1"}
+    doc["endpoints"] = [ENDPOINT | {"env": env}]
+    assert validate(doc) is None
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        ABSENT,
+        {},
+        {"CLAUDE_CODE_USE_BEDROK": "1"},
+        {"claude_code_use_bedrock": "1"},
+        *({"CLAUDE_CODE_USE_BEDROCK": v} for v in ("", "0", "false", "no", "off", "2", " 1 ")),
+        {"CLAUDE_CODE_USE_POWERSHELL_TOOL": "1"},
+        {"ANTHROPIC_BASE_URL": "http://endpoint.invalid"},
+    ],
+    ids=lambda env: "no env" if env is ABSENT else str(env),
+)
+def test_a_cloud_endpoint_with_no_switch_on_is_refused(doc, env):
+    doc["endpoints"] = [dict(ENDPOINT)]
+    _set(doc, "endpoints[0].env", env)
+    assert _error(doc) == f"config: endpoints[0].env (id 'claude-max') {NO_PROVIDER}"
+
+
+def test_the_first_cloud_endpoint_with_no_switch_on_is_named_and_nothing_of_its_env(doc):
+    env = {"CLAUDE_CODE_USE_BEDROK": "example-value", "EXAMPLE_PROFILE": "example-value"}
+    bad = ENDPOINT | {"id": "a\nb", "env": env}
+    doc["endpoints"] = [ENDPOINT, bad, bad | {"id": "third"}]
+    # The whole line, so neither a value nor the name of a variable is in it.
+    assert _error(doc) == rf"config: endpoints[1].env (id 'a\nb') {NO_PROVIDER}"
+
+
+def test_a_switch_that_is_not_text_is_refused_as_such(doc):
+    doc["endpoints"] = [ENDPOINT | {"env": {"CLAUDE_CODE_USE_BEDROCK": 1}}]
+    assert _error(doc) == "config: endpoints[0].env.CLAUDE_CODE_USE_BEDROCK must be a string"
 
 
 @pytest.mark.parametrize(

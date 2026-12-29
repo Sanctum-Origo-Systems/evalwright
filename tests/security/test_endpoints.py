@@ -62,7 +62,7 @@ endpoints:
     auth: cloud_profile
     labels: [public, work_confidential]
     classes: [research]
-    env: {{REGION: {ENV_VALUE}}}
+    env: {{CLAUDE_CODE_USE_BEDROCK: "1", REGION: {ENV_VALUE}}}
   - {{id: alpha, harness: claude_code, auth: subscription_login, labels: [public]}}
   - {{id: none, harness: claude_code, auth: subscription_login, labels: [], classes: []}}
 """,
@@ -76,7 +76,7 @@ endpoints:
             "cloud_profile",
             (PUBLIC, WORK),
             ("research",),
-            {"REGION": ENV_VALUE},
+            {"CLAUDE_CODE_USE_BEDROCK": "1", "REGION": ENV_VALUE},
         ),
         Endpoint("alpha", "claude_code", "subscription_login", (PUBLIC,), None, {}),
         Endpoint("none", "claude_code", "subscription_login", (), (), {}),

@@ -28,6 +28,7 @@ from evalwright.cli import main as main_module
 from evalwright.cli.client import ClientError, NoUsableAnswerError
 from evalwright.cli.main import main
 from evalwright.config.load import load
+from evalwright.config.schema import PROVIDER_SWITCHES
 from evalwright.core.clock import FakeClock, SystemClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
@@ -41,10 +42,11 @@ VERSION = "1.2.3"
 MARKER = "marker-a94e"
 PARSED_ONLY = class_spec("research").allowed_tools
 WITH_BASH = (*PARSED_ONLY, "Bash(python3 *)")
-TWO_ENDPOINTS = """\
+SWITCH = "CLAUDE_CODE_USE_BEDROCK: '1'"
+TWO_ENDPOINTS = f"""\
 endpoints:
-  - { id: first, harness: claude_code, auth: cloud_profile, labels: [public] }
-  - { id: second, harness: claude_code, auth: subscription_login, labels: [public] }
+  - {{ id: first, harness: claude_code, auth: cloud_profile, env: {{{SWITCH}}}, labels: [public] }}
+  - {{ id: second, harness: claude_code, auth: subscription_login, labels: [public] }}
 """
 
 
@@ -714,18 +716,34 @@ def made(harness, monkeypatch):
 
 
 def test_by_default_it_tests_claude_code_with_the_endpoints_variables(doctor, home, made):
-    config = TWO_ENDPOINTS.replace("[public] }", "[public], env: { REGION: region-1 } }", 1)
+    config = TWO_ENDPOINTS.replace(SWITCH, f"{SWITCH}, REGION: region-1")
     (home / "config.yaml").write_text(config)
     code, _, _ = doctor(harness=None)
     assert code == 0
-    assert made == [(home, {"endpoint_env": {"REGION": "region-1"}})]
+    env = {"CLAUDE_CODE_USE_BEDROCK": "1", "REGION": "region-1"}
+    assert made == [(home, {"endpoint_env": env})]
+
+
+def test_a_cloud_endpoint_without_a_provider_stops_it_before_the_first_run(
+    doctor, home, harness, store, made
+):
+    (home / "config.yaml").write_text(TWO_ENDPOINTS.replace(SWITCH, f"REGION: {MARKER}"))
+    line = (
+        "evalwright: config: endpoints[0].env (id 'first') must turn on a cloud provider: "
+        f'set one of {", ".join(PROVIDER_SWITCHES)} to "1"'
+        f": fix config.yaml or config.local.yaml in {home}"
+    )
+    assert doctor(harness=None) == (1, [], [line])
+    assert (doctor.announced, made) == (None, [])
+    assert (harness.tested, harness.runs, rows(store)) == ([], [], [])
 
 
 def configure_two(home, second_env):
     """The first endpoint is ``cloud_profile`` and the second is ``subscription_login``."""
     common = {"harness": "claude_code", "labels": ["public"]}
+    first_env = {"CLAUDE_CODE_USE_BEDROCK": "1", "PROVIDER_SWITCH": "heron"}
     entries = [
-        {"id": "first", "auth": "cloud_profile", "env": {"PROVIDER_SWITCH": "heron"}, **common},
+        {"id": "first", "auth": "cloud_profile", "env": first_env, **common},
         {"id": "second", "auth": "subscription_login", "env": second_env, **common},
     ]
     (home / "config.yaml").write_text(json.dumps({"endpoints": entries}))
@@ -748,6 +766,8 @@ def test_the_endpoint_that_the_flag_names_is_tested(
     code, *lines = doctor(*flags, harness=None)
     assert (code, lines[1]) == (0, [])
     own = {"PROVIDER_SWITCH": switch, "CLAUDE_CONFIG_DIR": str(home / "selftest/config")}
+    if row[1] == "cloud_profile":
+        own["CLAUDE_CODE_USE_BEDROCK"] = "1"
     assert harness.runs
     assert all(spec.endpoint_env == own for spec in harness.runs)
     assert [(stored[0], stored[3]) for stored in rows(store)] == [row]
