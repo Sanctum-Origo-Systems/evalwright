@@ -25,24 +25,26 @@ pytestmark = pytest.mark.usefixtures("no_hang")
 
 # It listens on argv[1] and prints the number of each signal that it gets. At SIGTERM it removes
 # the socket file and ends 0.5 s later, unless argv[2] is "stays".
-CHILD = """
+# The signals stay blocked and sigwait takes them: a handler that prints could interrupt another
+# print, which is an error, and a signal just before a pause() would be missed.
+CHILD = r"""
 import os, signal, socket, sys, threading
 
-def note(number, frame):
-    print(int(number), flush=True)
+numbers = {signal.SIGTERM, signal.SIGWINCH}
+signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+# Never called, but macOS drops a SIGWINCH that has no handler, even a blocked one.
+signal.signal(signal.SIGWINCH, lambda number, frame: None)
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sys.argv[1])
+listener.listen()
+os.write(1, b"ready\n")
+while True:
+    number = signal.sigwait(numbers)
+    os.write(1, b"%d\n" % number)
     if number == signal.SIGTERM and sys.argv[2] == "ends":
         os.unlink(sys.argv[1])
         threading.Event().wait(0.5)
         os._exit(0)
-
-for number in (signal.SIGTERM, signal.SIGWINCH):
-    signal.signal(number, note)
-listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-listener.bind(sys.argv[1])
-listener.listen()
-print("ready", flush=True)
-while True:
-    signal.pause()
 """
 
 
@@ -64,7 +66,7 @@ def child(config: Config, at_sigterm: str) -> Iterator[subprocess.Popen]:
 
 def signals_of(process: subprocess.Popen) -> list[int]:
     """The signals that a running child has got until now."""
-    # Python handles pending signals by number, so a SIGTERM would be printed before this one.
+    # sigwait takes the lowest pending number first, so a SIGTERM would be printed before this one.
     process.send_signal(signal.SIGWINCH)
     got = []
     while (number := int(process.stdout.readline())) != signal.SIGWINCH:
