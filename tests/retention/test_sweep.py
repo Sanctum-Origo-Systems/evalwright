@@ -447,6 +447,8 @@ def test_planned_is_what_run_does_and_changes_nothing(home):
 def test_a_task_that_changes_after_the_plan_keeps_everything(
     home, monkeypatch, change, days, begun
 ):
+    # The task has no decision. ``test_sweep_decisions.py`` has the cases of that check.
+    monkeypatch.setattr(sweep_module, "decision_status", lambda *args, home: "decided")
     task_id = home.add(state=TaskState.DONE, days=days)
     other = home.add()
     if begun:
