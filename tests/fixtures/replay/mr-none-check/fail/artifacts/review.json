@@ -1,0 +1,3 @@
+{"schema": "review.v1", "source": "fixture://mr-none-check",
+ "comments": [{"file": "tests/test_greet.py", "line": 4, "severity": "minor",
+   "comment": "`format_greeting` is tested only with \"fox\", which has a nickname. No test covers an animal without one, where `lookup_nickname` returns None and `nickname.strip()` raises AttributeError, so the suite misses this crash. Add a test such as `format_greeting(\"cat\", \"Hello there\")` that asserts the intended output.", "evidence": "src/greet.py:22-27"}]}

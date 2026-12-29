@@ -1,0 +1,14 @@
+{"event":"PreToolUse","at":1798543675,"tool":"Read","tool_use_id":"toolu_018B44TzMJiSdm84S3kz9YSC"}
+{"event":"PostToolUse","at":1798543675,"tool":"Read","tool_use_id":"toolu_018B44TzMJiSdm84S3kz9YSC","status":"ok"}
+{"event":"PreToolUse","at":1798543676,"tool":"Read","tool_use_id":"toolu_01RJpwhCW6pk5Z4RLSExrMLv"}
+{"event":"PostToolUse","at":1798543676,"tool":"Read","tool_use_id":"toolu_01RJpwhCW6pk5Z4RLSExrMLv","status":"ok"}
+{"event":"PreToolUse","at":1798543677,"tool":"Glob","tool_use_id":"toolu_01PcXwJTqrvwkFX1WcRx2oFv"}
+{"event":"PostToolUse","at":1798543677,"tool":"Glob","tool_use_id":"toolu_01PcXwJTqrvwkFX1WcRx2oFv","status":"ok"}
+{"event":"PreToolUse","at":1798543679,"tool":"Read","tool_use_id":"toolu_01SxfBcGqDfKMWhF1SdWgwJa"}
+{"event":"PostToolUse","at":1798543679,"tool":"Read","tool_use_id":"toolu_01SxfBcGqDfKMWhF1SdWgwJa","status":"ok"}
+{"event":"PreToolUse","at":1798543679,"tool":"Read","tool_use_id":"toolu_018jiE7P2eKRu4ZzcUKk4REi"}
+{"event":"PostToolUse","at":1798543679,"tool":"Read","tool_use_id":"toolu_018jiE7P2eKRu4ZzcUKk4REi","status":"ok"}
+{"event":"PreToolUse","at":1798543680,"tool":"Read","tool_use_id":"toolu_01LhPwih7hqt27dHJGjRE79k"}
+{"event":"PostToolUse","at":1798543680,"tool":"Read","tool_use_id":"toolu_01LhPwih7hqt27dHJGjRE79k","status":"ok"}
+{"event":"PreToolUse","at":1798543684,"tool":"Write","tool_use_id":"toolu_01Qxc4kR6W7wbqp5aBHK9utZ"}
+{"event":"PostToolUse","at":1798543684,"tool":"Write","tool_use_id":"toolu_01Qxc4kR6W7wbqp5aBHK9utZ","status":"ok"}
