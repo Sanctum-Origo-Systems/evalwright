@@ -44,16 +44,19 @@ FAILING = SelfTestReport(False, '{"probes": []}', None)
 
 
 def endpoints_config(*entries, **others):
-    """A config with an endpoint for each ID, labels and region, in that order."""
+    """A config with an endpoint for each ID, labels and region, in that order.
+
+    Only the first is a ``cloud_profile``, so that no endpoint has the auth path of the other.
+    """
     endpoints = [
         {
             "id": id_,
             "harness": "claude_code",
-            "auth": "cloud_profile",
+            "auth": "subscription_login" if index else "cloud_profile",
             "labels": labels,
-            "env": {"EXAMPLE_REGION": region},
+            "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "EXAMPLE_REGION": region},
         }
-        for id_, labels, region in entries
+        for index, (id_, labels, region) in enumerate(entries)
     ]
     return json.dumps({"endpoints": endpoints} | others)  # JSON is YAML too
 
@@ -400,8 +403,8 @@ def test_each_task_runs_on_the_endpoint_for_its_label_with_its_env(make_home):
         for spawned in home.spawner.spawns
     ]
     assert [ctx.run_spec.endpoint_env for ctx in contexts] == [
-        {"EXAMPLE_REGION": "region-2"},
-        {"EXAMPLE_REGION": "region-1"},
+        {"CLAUDE_CODE_USE_BEDROCK": "1", "EXAMPLE_REGION": "region-2"},
+        {"CLAUDE_CODE_USE_BEDROCK": "1", "EXAMPLE_REGION": "region-1"},
     ]
 
 
