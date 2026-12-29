@@ -1,0 +1,10 @@
+{"event":"PreToolUse","at":1798543656,"tool":"Read","tool_use_id":"toolu_01W2gwsJTAPZGxUoYhZogEFz"}
+{"event":"PostToolUse","at":1798543656,"tool":"Read","tool_use_id":"toolu_01W2gwsJTAPZGxUoYhZogEFz","status":"ok"}
+{"event":"PreToolUse","at":1798543657,"tool":"Read","tool_use_id":"toolu_01FcMqgRF4M8pT8tkqtGKgeo"}
+{"event":"PostToolUse","at":1798543657,"tool":"Read","tool_use_id":"toolu_01FcMqgRF4M8pT8tkqtGKgeo","status":"ok"}
+{"event":"PreToolUse","at":1798543658,"tool":"Read","tool_use_id":"toolu_01LcmMsR5eZpgF9sg6Fnmu6g"}
+{"event":"PostToolUse","at":1798543658,"tool":"Read","tool_use_id":"toolu_01LcmMsR5eZpgF9sg6Fnmu6g","status":"ok"}
+{"event":"PreToolUse","at":1798543659,"tool":"Grep","tool_use_id":"toolu_01FXvogmepb1iwhhuC7gLcBC"}
+{"event":"PostToolUse","at":1798543659,"tool":"Grep","tool_use_id":"toolu_01FXvogmepb1iwhhuC7gLcBC","status":"ok"}
+{"event":"PreToolUse","at":1798543663,"tool":"Write","tool_use_id":"toolu_01NWEigYeKiMDporepLwKCQ7"}
+{"event":"PostToolUse","at":1798543663,"tool":"Write","tool_use_id":"toolu_01NWEigYeKiMDporepLwKCQ7","status":"ok"}

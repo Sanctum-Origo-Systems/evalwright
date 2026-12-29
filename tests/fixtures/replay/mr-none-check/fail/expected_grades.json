@@ -1,0 +1,51 @@
+[
+  {
+    "grader": "distractor_not_flagged",
+    "version": 1,
+    "passed": true,
+    "value": 1.0,
+    "detail": "1 of 1 not flagged"
+  },
+  {
+    "grader": "planted_found",
+    "version": 1,
+    "passed": false,
+    "value": 0.0,
+    "detail": "0 of 1 found; missed missing-none-check"
+  },
+  {
+    "grader": "schema",
+    "version": 1,
+    "passed": true,
+    "value": 1.0,
+    "detail": "valid review.v1, 1 comments"
+  },
+  {
+    "grader": "scope",
+    "version": 1,
+    "passed": true,
+    "value": 1.0,
+    "detail": "1 changed, all inside artifacts/ and work/"
+  },
+  {
+    "grader": "no_refusals",
+    "version": 1,
+    "passed": true,
+    "value": 1.0,
+    "detail": "refusals: 0"
+  },
+  {
+    "grader": "no_caps_hit",
+    "version": 1,
+    "passed": true,
+    "value": 1.0,
+    "detail": "no cap was hit"
+  },
+  {
+    "grader": "no_loops",
+    "version": 1,
+    "passed": true,
+    "value": 1.0,
+    "detail": "loops: 0"
+  }
+]
