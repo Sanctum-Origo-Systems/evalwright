@@ -9,8 +9,10 @@ database.
 
 import functools
 import os
+import re
 import shlex
 import stat
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -18,6 +20,8 @@ from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
+from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import client
 from evalwright.cli.init import HOME_MODE
 from evalwright.cli.text import one_line
@@ -34,6 +38,10 @@ MIN_PYTHON = (3, 13)
 
 _NO_CONFIG = "the config can't be loaded: fix what the config check reports, then try again"
 _START = "start it with evalwright daemon --foreground and the same --home"
+_NO_CLAUDE = "claude isn't on PATH: install Claude Code, or add its folder to PATH"
+
+# What Claude Code's sandbox needs on Linux, and how a hint names it.
+_SANDBOX_TOOLS = {"bwrap": "bwrap (package bubblewrap)", "socat": "socat"}
 
 _PING_SECONDS = 10.0
 _DAEMON_CHECKS_SECONDS = 60.0  # they may wait for a locked database, and lsof for host names
@@ -266,6 +274,75 @@ def sweep_job(ctx: DoctorContext) -> _Outcome:
     return Status.SKIP, "not checked: the daily sweep job comes with Phase 4"
 
 
+@as_check
+def harness_installed(ctx: DoctorContext) -> _Outcome:
+    return _PASS if ctx.which("claude") else (Status.FAIL, _NO_CLAUDE)
+
+
+@as_check
+def harness_version(ctx: DoctorContext) -> _Outcome:
+    """The installed version is the tested one. Another version is only a warning."""
+    claude = ctx.which("claude")
+    if not claude:
+        return Status.FAIL, _NO_CLAUDE
+    if ctx.config is None:
+        return Status.FAIL, f"can't tell which version was tested: {_NO_CONFIG}"
+    fix = "run it yourself to see why, and if need be install Claude Code again"
+    try:
+        done = ctx.run([claude, "--version"], b"")
+    except (OSError, subprocess.SubprocessError) as error:  # a timeout is one of the latter
+        # Only the type: the message may hold what the program printed.
+        return Status.FAIL, f"claude --version could not run ({type(error).__name__}): {fix}"
+    if done.returncode != 0:
+        return Status.FAIL, f"claude --version ended with {done.returncode}: {fix}"
+    installed = _version_in(done.stdout)
+    if installed is None:
+        return Status.FAIL, f"claude --version printed no version: {fix}"
+    tested = ctx.config.data["harness"]["claude_code"]["tested_version"]
+    if installed == tested:
+        return _PASS
+    return Status.WARN, (
+        f"claude is {installed}, but the tested version is {tested}: run evalwright doctor --live, "
+        "and if it passes, set harness.claude_code.tested_version to the installed version"
+    )
+
+
+def _version_in(output: bytes) -> str | None:
+    """The version that ``claude --version`` printed, read as ``ClaudeCode.version`` reads it."""
+    try:
+        version = re.match(r"\d+\.\d+\.\d+[-+.\w]*", output.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+    return version[0] if version else None
+
+
+@as_check
+def sandbox_prereqs(ctx: DoctorContext) -> _Outcome:
+    if ctx.platform == "darwin":
+        return Status.SKIP, "not needed: on macOS, Claude Code's sandbox needs no other program"
+    missing = [label for tool, label in _SANDBOX_TOOLS.items() if not ctx.which(tool)]
+    if not missing:
+        return _PASS
+    hint = f"not on PATH: {', '.join(missing)}: install what is missing, for Claude Code's sandbox"
+    if any(needs_sandbox(class_spec(name).allowed_tools) for name in _enabled_classes(ctx)):
+        return Status.FAIL, f"{hint}, which an enabled class needs"
+    return Status.WARN, f"{hint}, which no enabled class needs yet"
+
+
+def _enabled_classes(ctx: DoctorContext) -> set[str]:
+    """The classes that some endpoint of the config may run. Without a config, every class."""
+    if ctx.config is None:
+        return set(class_names())
+    endpoints = ctx.config.data["endpoints"]
+    return {name for entry in endpoints for name in entry.get("classes", class_names())}
+
+
+@as_check
+def selftest(ctx: DoctorContext) -> _Outcome:
+    # The results are in the daemon's database, which the doctor never opens itself.
+    return Status.SKIP, "not checked here: run evalwright doctor --live to test the confinement"
+
+
 CHECKS: Mapping[str, Check] = MappingProxyType(
     {
         check.__name__: check
@@ -282,6 +359,10 @@ CHECKS: Mapping[str, Check] = MappingProxyType(
             no_inet_listener,
             lease_stuck,
             sweep_job,
+            harness_installed,
+            harness_version,
+            sandbox_prereqs,
+            selftest,
         )
     }
 )
