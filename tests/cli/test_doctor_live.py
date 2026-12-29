@@ -899,7 +899,10 @@ def assert_refused(doctor, harness, store, claude):
 
 OTHER_CONFIGS = {
     # name: what the endpoint had when the daemon started, what the line says
-    "env": ({"env": {"EXAMPLE_KEY": f"{MARKER}-1"}}, "other settings for this endpoint"),
+    "env": (
+        {"env": {"CLAUDE_CODE_USE_BEDROCK": "1", "EXAMPLE_KEY": f"{MARKER}-1"}},
+        "other settings for this endpoint",
+    ),
     "no-env": ({"env": {}}, "other settings for this endpoint"),
     "auth": ({"auth": "cloud_profile"}, "other settings for this endpoint"),
     "id": ({"id": "old"}, "no usable settings for this endpoint"),
@@ -914,7 +917,7 @@ OTHER_CONFIGS = {
 def test_a_daemon_from_before_a_change_of_the_config_stops_it_before_the_first_run(
     home, harness, real_call, assert_refused, before, named
 ):
-    env = {"EXAMPLE_KEY": MARKER}
+    env = {"CLAUDE_CODE_USE_BEDROCK": "1", "EXAMPLE_KEY": MARKER}  # the switch: for cloud_profile
     configure(home, **{"env": env, **before})
     with serve(home, harness=harness):
         configure(home, env)
@@ -970,13 +973,14 @@ def test_the_stored_hash_is_that_of_the_named_endpoint(home, doctor, store):
     configure_two(home, {"PROVIDER_SWITCH": "fox"})
     assert doctor("--endpoint", "second")[0] == 0
     assert doctor()[0] == 0
+    first_env = b'{"CLAUDE_CODE_USE_BEDROCK":"1","PROVIDER_SWITCH":"heron"}'
     assert store.conn.execute(
         "SELECT endpoint, endpoint_sha256 FROM selftests ORDER BY id"
     ).fetchall() == [
         (name, hashlib.sha256(settings).hexdigest())
         for name, settings in (
             ("second", b'{"env":{"PROVIDER_SWITCH":"fox"},"harness":"claude_code"}'),
-            ("first", b'{"env":{"PROVIDER_SWITCH":"heron"},"harness":"claude_code"}'),
+            ("first", b'{"env":' + first_env + b',"harness":"claude_code"}'),
         )
     ]
 
