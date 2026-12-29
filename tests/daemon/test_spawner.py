@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -29,6 +30,7 @@ from evalwright.cli.launch import process_start_time
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode
 from evalwright.core.types import Attempt, AttemptState, Task, TaskLabel, TaskState
+from evalwright.daemon import spawner as spawner_module
 from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.worker import __main__ as entry
 from evalwright.worker.context import write_context
@@ -643,11 +645,168 @@ def test_on_macos_a_broken_ps_does_not_mean_that_the_process_is_gone(looker, fak
         looker.process_alive(4242, 1)
 
 
-# Groups and signals
-
-
 def refuse(*args):
     raise PermissionError(errno.EPERM, "Operation not permitted")
+
+
+# Whose group it is
+
+
+TMPDIR = Path("/example/home of ü/tasks/7/work/tmp")
+READY_SLEEPER = f"print('ready', flush=True); {SLEEPER}"
+
+
+def leaving(code: str) -> list[str]:
+    """A command that starts this Python code and ends."""
+    start_it = f"subprocess.Popen([sys.executable, '-c', {code!r}])"
+    return [sys.executable, "-c", f"import subprocess, sys; {start_it}"]
+
+
+def test_a_group_has_the_tmpdir_of_its_processes(looker, leaderless_group):
+    pgid = leaderless_group(leaving(READY_SLEEPER), TMPDIR=str(TMPDIR))
+    other = leaderless_group(leaving(READY_SLEEPER), TMPDIR=str(TMPDIR / "x"))
+    assert looker.group_has_tmpdir(pgid, TMPDIR) is True
+    for tmpdir in (TMPDIR / "x", TMPDIR.parent, Path("/")):
+        assert looker.group_has_tmpdir(pgid, tmpdir) is False
+    assert looker.group_has_tmpdir(other, TMPDIR) is False
+
+
+def test_one_process_with_the_tmpdir_is_enough(looker, leaderless_group):
+    env = "env=dict(os.environ, TMPDIR='/example/other')"
+    child = f"subprocess.Popen([sys.executable, '-c', {SLEEPER!r}], {env})"
+    code = f"import os, subprocess, sys; {child}; {READY_SLEEPER}"
+    pgid = leaderless_group(leaving(code), TMPDIR=str(TMPDIR))
+    assert looker.group_has_tmpdir(pgid, TMPDIR) is True
+
+
+def test_a_tmpdir_in_an_argument_or_another_variable_does_not_count(looker, leaderless_group):
+    code = f"'TMPDIR={TMPDIR}'; {READY_SLEEPER}"
+    pgid = leaderless_group(leaving(code), TMPDIR="/other", OLD_TMPDIR=f"x TMPDIR={TMPDIR}")
+    assert looker.group_has_tmpdir(pgid, TMPDIR) is False
+
+
+def test_a_group_that_is_gone_has_no_tmpdir(looker, start):
+    env = dict(os.environ, TMPDIR=str(TMPDIR))
+    child = start([sys.executable, "-c", "pass"], start_new_session=True, env=env)
+    child.wait(WAIT_S)
+    assert looker.group_has_tmpdir(child.pid, TMPDIR) is False
+
+
+@pytest.mark.parametrize("error", [PermissionError, ProcessLookupError, FileNotFoundError])
+def test_an_environment_that_cannot_be_read_does_not_count(looker, monkeypatch, error):
+    def environment(pid):
+        if pid == 1:
+            raise error
+        return [b"TMPDIR=" + os.fsencode(TMPDIR)]
+
+    groups = {1: 4242, 2: 4242}
+    monkeypatch.setattr(spawner_module, "_pids", lambda: list(groups))
+    monkeypatch.setattr(spawner_module, "_environment", environment)
+    monkeypatch.setattr(os, "getpgid", groups.__getitem__)
+    assert looker.group_has_tmpdir(4242, TMPDIR) is True
+    groups[2] = 4243
+    assert looker.group_has_tmpdir(4242, TMPDIR) is False
+
+
+def test_a_process_that_ends_while_they_are_listed_is_in_no_group(looker, monkeypatch):
+    def getpgid(pid):
+        raise ProcessLookupError(errno.ESRCH, "No such process")
+
+    monkeypatch.setattr(os, "getpgid", getpgid)
+    assert looker.group_has_tmpdir(4242, TMPDIR) is False
+
+
+def test_processes_that_cannot_be_listed_are_an_error(looker, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "linux")
+        patch.setattr(os, "listdir", refuse)
+        with pytest.raises(PermissionError):
+            looker.group_has_tmpdir(4242, TMPDIR)
+
+    def run(argv, **options):
+        assert options["check"] is True
+        raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        looker.group_has_tmpdir(4242, TMPDIR)
+
+
+def test_the_real_boot_time_tells_a_restart(looker):
+    # Either clock counts from the boot and goes on while the computer sleeps.
+    since_boot = time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+    booted_at = int(time.time() - since_boot)
+    assert looker.restarted_since(booted_at - 60) is True
+    assert looker.restarted_since(booted_at + 60) is False
+
+
+def test_on_linux_the_boot_time_is_btime(looker, monkeypatch):
+    files = {"/proc/stat": "cpu  1 2 3\nbtime 1000\nprocesses 5\n"}
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "read_text", lambda path: files[str(path)])
+    assert [looker.restarted_since(at) for at in (999, 1000, 1001)] == [True, False, False]
+    files["/proc/stat"] = "cpu  1 2 3\n"
+    with pytest.raises(ValueError, match="no btime"):
+        looker.restarted_since(999)
+
+
+@pytest.fixture
+def fake_sysctl(monkeypatch) -> dict[tuple[int, ...], bytes]:
+    """Pretend to be on macOS, where ``sysctl`` gives these answers and each process is alone."""
+    answers: dict[tuple[int, ...], bytes] = {}
+
+    def sysctl(*name, size):
+        if name not in answers:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        assert len(answers[name]) <= size
+        return answers[name]
+
+    def run(argv, **options):
+        assert argv == ["ps", "-A", "-o", "pid="]
+        return subprocess.CompletedProcess(argv, 0, stdout="    1\n 4242\n", stderr="")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(spawner_module, "_sysctl", sysctl)
+    return answers
+
+
+def procargs(arguments: list[str], env: list[str]) -> bytes:
+    """What macOS has under ``KERN_PROCARGS2``."""
+    strings = [*arguments, *env, "", "executable_path=/example/python"]
+    packed = b"".join(os.fsencode(string) + b"\0" for string in strings)
+    return struct.pack("=i", len(arguments)) + b"/example/python" + b"\0" * 5 + packed
+
+
+@pytest.mark.parametrize(
+    ("arguments", "env", "expected"),
+    [
+        (["python", "", "x"], ["A=1", f"TMPDIR={TMPDIR}", "B=2"], True),
+        (["python", f"TMPDIR={TMPDIR}"], ["A=1"], False),
+        (["python"], [f"A=x TMPDIR={TMPDIR}"], False),
+        (["python"], [f"TMPDIR={TMPDIR}x"], False),
+        (["python"], [], False),
+    ],
+    ids=["variable", "argument", "other-variable", "longer", "hidden"],
+)
+def test_on_macos_the_environment_follows_the_arguments(
+    looker, fake_sysctl, arguments, env, expected
+):
+    assert looker.group_has_tmpdir(4242, TMPDIR) is False  # sysctl fails
+    fake_sysctl[1, 49, 4242] = procargs(arguments, env)
+    assert looker.group_has_tmpdir(4242, TMPDIR) is expected
+
+
+def test_on_macos_the_boot_time_is_kern_boottime(looker, fake_sysctl):
+    with pytest.raises(OSError, match="Invalid argument"):
+        looker.restarted_since(0)
+    fake_sysctl[1, 21] = struct.pack("=qi4x", 1000, 999_999)
+    assert [looker.restarted_since(at) for at in (999, 1000)] == [True, False]
+
+
+# Groups and signals
 
 
 def test_a_group_is_gone_only_after_its_last_process(looker, start):

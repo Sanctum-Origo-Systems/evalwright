@@ -1,11 +1,13 @@
 """Shared test setup. Every test runs behind the live-call guard (``guard.py``, BT-18)."""
 
+import contextlib
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -57,6 +59,30 @@ def no_hang() -> Iterator[None]:
     yield
     signal.alarm(0)
     signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.fixture
+def leaderless_group() -> Iterator[Callable[..., int]]:
+    """Run a command as the leader of a new group, and return the group's ID once it has ended.
+
+    The command leaves a process behind, and a line is printed when that one runs. What is left of
+    the group is killed at the end of the test.
+    """
+    pgids = []
+
+    def start(argv: list[str], **env: str) -> int:
+        with subprocess.Popen(
+            argv, env={**os.environ, **env}, stdout=subprocess.PIPE, start_new_session=True
+        ) as leader:
+            pgids.append(leader.pid)
+            assert leader.stdout.readline()
+        assert leader.returncode == 0
+        return leader.pid
+
+    yield start
+    for pgid in pgids:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
 
 
 @pytest.fixture

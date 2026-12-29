@@ -76,6 +76,21 @@ class Spawner(Protocol):
         """
         ...
 
+    def group_has_tmpdir(self, pgid: int, tmpdir: Path) -> bool:
+        """Whether a process in this group was started with ``tmpdir`` as its ``TMPDIR``.
+
+        One whose environment can't be read doesn't count. Raises if the group can't be looked at.
+        """
+        ...
+
+    def restarted_since(self, at: int) -> bool:
+        """Whether the computer was started after ``at``, in Unix seconds.
+
+        A clock that was set forward since then can look like a restart. Raises if the time of the
+        boot can't be found out.
+        """
+        ...
+
     def signal(self, pid_or_pgid: int, sig: int, group: bool) -> None:
         """Send ``sig`` to a process or, if ``group``, to a whole process group."""
         ...
@@ -103,12 +118,16 @@ class FakeSpawner:
 
     ``processes`` maps the PID of each live process to its start time. ``spawn`` adds to it, and a
     test changes it to end a process or to reuse its PID. ``groups_gone`` holds the answers of
-    ``group_gone``, which a test must set before a group is asked about.
+    ``group_gone``, which a test must set before a group is asked about. ``tmpdirs`` maps a group
+    to the ``TMPDIR`` of each process in it that has a known one. ``booted_at`` is the time of the
+    boot.
     """
 
     def __init__(self, clock: Clock) -> None:
         self.processes: dict[int, int] = {}
         self.groups_gone: dict[int, bool] = {}
+        self.tmpdirs: dict[int, list[Path]] = {}
+        self.booted_at = 0
         self.spawns: list[Spawned] = []
         self.signals: list[Signalled] = []
         self._clock = clock
@@ -129,8 +148,22 @@ class FakeSpawner:
     def group_gone(self, pgid: int) -> bool:
         return self.groups_gone[pgid]
 
+    def group_has_tmpdir(self, pgid: int, tmpdir: Path) -> bool:
+        return tmpdir in self.tmpdirs.get(pgid, [])
+
+    def restarted_since(self, at: int) -> bool:
+        return at < self.booted_at
+
     def signal(self, pid_or_pgid: int, sig: int, group: bool) -> None:
         self.signals.append(Signalled(pid_or_pgid, sig, group))
+
+
+class _Group(NamedTuple):
+    """What a look at an attempt's harness group has found. By default, that there is none."""
+
+    pgid: int | None = None  # of a group that is there
+    may_signal: bool = False  # whether that group is known to be the harness's
+    seen_gone: bool = False  # just now
 
 
 # The attempt never finished, so a fixture task has no graded run from it.
@@ -293,20 +326,24 @@ class Leases:
         """Signal what is left of an ended attempt, or release its lease if nothing is.
 
         If a check fails, what is left isn't known. The lease then stays, and becomes stuck as if
-        something were.
+        something were. So does the lease of a group that may not be the harness's, which gets no
+        signal.
         """
         failures = []
-        pid = pgid = None
-        group_gone = False
+        pid = None
+        group = _Group()
+        [attempt_started_at] = self._conn.execute(
+            "SELECT started_at FROM attempts WHERE id = ?", (lease.attempt_id,)
+        ).fetchone()
         # The runner is checked first, so a harness it started just before it died is still seen.
         with _collect(failures):
             if spawner.process_alive(lease.holder_pid, lease.holder_started_at):
                 pid = lease.holder_pid
         with _collect(failures):
-            pgid, group_gone = self._look_at_group(lease, spawner)
-        if group_gone:
+            group = self._look_at_group(lease, attempt_started_at, spawner)
+        if group.seen_gone:
             self._record_group_gone(lease, now)
-        if pid is None and pgid is None and not failures:
+        if pid is None and group.pgid is None and not failures:
             self._report(lease, failures)
             self._release(lease)
             return
@@ -314,14 +351,14 @@ class Leases:
         # SIGTERM is sent on every call until then: the store doesn't say whether one was sent
         # before the daemon restarted.
         sig = signal.SIGTERM if stopping_s < _KILL_AFTER_S else signal.SIGKILL
-        for target, group in ((pid, False), (pgid, True)):
+        for target, is_group in ((pid, False), (group.pgid if group.may_signal else None, True)):
             if target is not None:
                 # ProcessLookupError: it has just exited.
                 with _collect(failures), contextlib.suppress(ProcessLookupError):
-                    spawner.signal(target, sig, group)
+                    spawner.signal(target, sig, is_group)
         self._report(lease, failures)
         if stopping_s >= _STUCK_AFTER_S:
-            self._mark_stuck(lease, now, pid, pgid)
+            self._mark_stuck(lease, now, pid, group.pgid)
 
     def _report(self, lease: Lease, failures: list[Exception]) -> None:
         """Log one line with the first failure's type, unless it is the one logged last.
@@ -337,24 +374,34 @@ class Leases:
             # Only the type: the message may hold a path.
             log(f"lease of attempt {lease.attempt_id} failed: {kind.__name__}")
 
-    def _look_at_group(self, lease: Lease, spawner: Spawner) -> tuple[int | None, bool]:
-        """The attempt's harness group if it is alive, and whether it was seen gone just now.
+    def _look_at_group(self, lease: Lease, attempt_started_at: int, spawner: Spawner) -> _Group:
+        """Whether the attempt's harness group is there, and whether it may be signalled.
 
-        ``(None, False)`` means that no group is recorded, or that it was seen gone before: then
+        An empty ``_Group`` means that no group is recorded, or that it was seen gone before: then
         it isn't looked for again.
         """
         if lease.harness_gone_at is not None:
-            return None, False
+            return _Group()
         recorded = self._recorded_group(lease)
         if recorded is None:
-            return None, False
+            return _Group()
         pgid, started_at = recorded
         leader = spawner.process_started_at(pgid)
+        if leader == started_at:
+            return _Group(pgid, may_signal=True)
         # An ID isn't reused while its group exists, so another leader means the group is gone.
-        # Without a leader, its children may still run.
-        if leader == started_at or (leader is None and not spawner.group_gone(pgid)):
-            return pgid, False
-        return None, True
+        if leader is not None or spawner.group_gone(pgid):
+            return _Group(seen_gone=True)
+        # Without a leader, this is what is left of the harness, or of a later group whose leader
+        # has ended too.
+        tmpdir = self._home / "tasks" / str(lease.task_id) / "work" / "tmp"
+        has_tmpdir = spawner.group_has_tmpdir(pgid, tmpdir)
+        restarted = spawner.restarted_since(attempt_started_at)
+        # No process survives a restart. But a clock that was set forward can look like one, so a
+        # process with the TMPDIR rules out that the group is gone.
+        if restarted and not has_tmpdir:
+            return _Group(seen_gone=True)
+        return _Group(pgid, may_signal=has_tmpdir and not restarted)
 
     def _record_group_gone(self, lease: Lease, now: int) -> None:
         """Set ``harness_gone_at``, so that no group is looked for again.

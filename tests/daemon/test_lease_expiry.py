@@ -6,7 +6,10 @@ import os
 import re
 import signal
 import sqlite3
+import sys
+import threading
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -14,7 +17,8 @@ from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon.identities import issue_tokens, resolve
-from evalwright.daemon.leases import FakeSpawner, Leases, _read_pgid_file
+from evalwright.daemon.leases import FakeSpawner, Leases, Signalled, _read_pgid_file
+from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
 
@@ -43,6 +47,18 @@ class Spawner(FakeSpawner):
     def group_gone(self, pgid):
         self.group_checks.append(pgid)
         return super().group_gone(pgid)
+
+
+class RealSpawner(ProcessSpawner):
+    """A ``ProcessSpawner`` that also records each signal. It starts nothing."""
+
+    def __init__(self):
+        super().__init__(lambda *_: None, Path("/example/evalwright.sock"))
+        self.signals = []
+
+    def signal(self, pid_or_pgid, sig, group):
+        self.signals.append(Signalled(pid_or_pgid, sig, group))
+        super().signal(pid_or_pgid, sig, group)
 
 
 class Daemon:
@@ -145,6 +161,20 @@ class Daemon:
     def end_group(self, pgid=GROUP):
         self.spawner.processes.pop(pgid, None)
         self.spawner.groups_gone[pgid] = True
+
+    def end_leader(self, *tmpdirs, booted_at=0):
+        """End the group's leader but not its children, which have these ``TMPDIR``s.
+
+        The attempt has started at 0, so a later ``booted_at`` is a restart since then.
+        """
+        del self.spawner.processes[GROUP]
+        self.spawner.groups_gone[GROUP] = False
+        self.spawner.tmpdirs[GROUP] = list(tmpdirs)
+        self.spawner.booted_at = booted_at
+
+    def tmpdir(self, task_id=None):
+        """The ``TMPDIR`` of a task's harness, by default of this task's."""
+        return self.home / "tasks" / str(task_id or self.task_id) / "work" / "tmp"
 
     def expire(self, after=0):
         """Call ``expire`` at ``NOW + after`` and return the signals it sent."""
@@ -349,8 +379,7 @@ def test_a_process_that_exits_before_its_signal_does_not_end_the_call(daemon):
 
 
 def test_a_group_without_its_leader_is_signalled_until_it_is_gone(daemon):
-    del daemon.spawner.processes[GROUP]
-    daemon.spawner.groups_gone[GROUP] = False
+    daemon.end_leader(Path("/example/tmp"), daemon.tmpdir())
     assert daemon.expire() == _both(TERM)
     assert daemon.expire(30) == _both(KILL)
     daemon.end_group()
@@ -372,6 +401,139 @@ def test_a_group_seen_gone_is_never_looked_at_again(daemon):
         assert daemon.expire(after) == [(RUNNER, sig, False)]
     assert daemon.lease() == (NOW, NOW)
     assert daemon.spawner.group_checks == [GROUP]
+
+
+# A group without a leader, which may not be the harness's
+
+
+@pytest.mark.parametrize("whose", ["none", "another-task", "this-task-before-a-restart"])
+def test_a_group_that_may_not_be_the_harness_is_never_signalled_but_gets_stuck(daemon, whose):
+    if whose == "none":
+        daemon.end_leader()
+    elif whose == "another-task":
+        daemon.end_leader(daemon.tmpdir(daemon.task_id + 1))
+    else:
+        daemon.end_leader(daemon.tmpdir(), booted_at=1)
+    daemon.end_runner()
+    for after in (0, 31, 89):
+        assert daemon.expire(after) == []
+        assert daemon.lease() == (NOW, None)
+        assert daemon.task.state is TaskState.RUNNING
+    for after in (90, 500):
+        assert daemon.expire(after) == []
+        assert (daemon.task.state, daemon.task.fail_code) == (TaskState.FAILED, "LEASE_LOST")
+        meta = {"attempt": 1, "pid": None, "pgid": GROUP}
+        assert daemon.events("lease_stuck") == [(NOW + 90, daemon.task_id, "core", meta)]
+        assert daemon.lease() == (NOW, None)
+    daemon.end_group()
+    assert daemon.expire(501) == []
+    assert (daemon.lease(), daemon.task.state) == (None, TaskState.FAILED)
+
+
+@pytest.mark.parametrize("another_task", [False, True])
+def test_after_a_restart_a_group_without_the_tmpdir_is_gone(daemon, another_task):
+    tmpdirs = [daemon.tmpdir(daemon.task_id + 1)] if another_task else []
+    daemon.end_leader(*tmpdirs, booted_at=1)
+    assert daemon.expire() == [(RUNNER, TERM, False)]
+    assert daemon.lease() == (NOW, NOW)
+    assert daemon.spawner.group_checks == [GROUP]
+
+    # From here on it would get a signal, if it were looked at again.
+    daemon.spawner.tmpdirs[GROUP] = [daemon.tmpdir()]
+    daemon.spawner.booted_at = 0
+    daemon.end_runner()
+    assert daemon.expire(10) == []
+    assert daemon.spawner.group_checks == [GROUP]
+    assert daemon.lease() is None
+    assert (daemon.task.state, daemon.task.not_before) == (TaskState.QUEUED, NOW + 10 + 60)
+
+
+def test_a_group_with_its_leader_is_judged_by_the_start_time_alone(daemon):
+    daemon.spawner.booted_at = 1
+    assert daemon.expire() == _both(TERM)
+
+
+@pytest.mark.parametrize("method", ["group_has_tmpdir", "restarted_since"])
+@pytest.mark.parametrize("booted_at", [0, 1])
+@pytest.mark.parametrize("ours", [False, True])
+def test_a_question_that_raises_releases_and_signals_nothing(
+    daemon, monkeypatch, capsys, method, booted_at, ours
+):
+    def fail(*args):
+        raise PermissionError(1, "marker", "/marker")
+
+    daemon.end_leader(*([daemon.tmpdir()] if ours else []), booted_at=booted_at)
+    daemon.end_runner()
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon.spawner, method, fail)
+        for after in (0, 31, 89):
+            assert daemon.expire(after) == []
+            assert daemon.lease() == (NOW, None)
+            assert daemon.task.state is TaskState.RUNNING
+    assert capsys.readouterr().err == "evalwright: lease of attempt 41 failed: PermissionError\n"
+    daemon.end_group()
+    assert daemon.expire(89) == []
+    assert (daemon.lease(), daemon.task.state) == (None, TaskState.QUEUED)
+
+
+# The process that is left ignores SIGTERM. It is a Python one, since macOS may hide the
+# environment of its own programs.
+_STUBBORN = (
+    "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "print('ready', flush=True); signal.pause()"
+)
+LEAVES_PYTHON = [
+    sys.executable,
+    "-c",
+    f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {_STUBBORN!r}])",
+]
+LEAVES_SLEEP = ["sh", "-c", "sleep 120 & echo ready"]
+
+
+def _use_real_group(daemon, pgid, *, restarted=False):
+    """Name a real group on the lease, whose runner is dead, and look at it with a real spawner."""
+    daemon.spawner = RealSpawner()
+    daemon.name_group(pgid, GROUP_STARTED)
+    daemon.write("UPDATE attempts SET started_at = ?", 0 if restarted else 2**40)
+
+
+def _wait_until_gone(daemon, pgid):
+    while not daemon.spawner.group_gone(pgid):  # ``no_hang`` ends it
+        threading.Event().wait(0.01)
+
+
+@pytest.mark.parametrize("command", [LEAVES_SLEEP, LEAVES_PYTHON], ids=["sleep", "another-task"])
+def test_a_real_group_of_somebody_else_still_runs(daemon, leaderless_group, no_hang, command):
+    pgid = leaderless_group(command, TMPDIR=str(daemon.tmpdir(daemon.task_id + 1)))
+    _use_real_group(daemon, pgid)
+    for after in (0, 31, 90):
+        assert daemon.expire(after) == []
+        assert not daemon.spawner.group_gone(pgid)
+    assert daemon.task.state is TaskState.FAILED
+    assert len(daemon.events("lease_stuck")) == 1
+    os.killpg(pgid, KILL)
+    _wait_until_gone(daemon, pgid)
+    assert daemon.expire(91) == []
+    assert daemon.lease() is None
+
+
+def test_what_is_left_of_a_real_harness_is_stopped(daemon, leaderless_group, no_hang):
+    pgid = leaderless_group(LEAVES_PYTHON, TMPDIR=str(daemon.tmpdir()))
+    _use_real_group(daemon, pgid)
+    assert daemon.expire() == [(pgid, TERM, True)]
+    assert daemon.expire(29) == [(pgid, TERM, True)]
+    assert daemon.expire(30) == [(pgid, KILL, True)]
+    _wait_until_gone(daemon, pgid)
+    assert daemon.expire(31) == []
+    assert (daemon.lease(), daemon.task.state) == (None, TaskState.QUEUED)
+
+
+def test_after_a_restart_a_real_group_is_spared_and_the_lease_released(daemon, leaderless_group):
+    pgid = leaderless_group(LEAVES_SLEEP)
+    _use_real_group(daemon, pgid, restarted=True)
+    assert daemon.expire() == []
+    assert (daemon.lease(), daemon.task.state) == (None, TaskState.QUEUED)
+    assert not daemon.spawner.group_gone(pgid)
 
 
 # Release
