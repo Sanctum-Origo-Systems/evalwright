@@ -27,6 +27,10 @@ _SSH = (
     "ssh",
     *("-o", "BatchMode=yes"),
     *("-o", "StrictHostKeyChecking=yes"),
+    # On by default, it adds every further key that a known host announces to known_hosts.
+    *("-o", "UpdateHostKeys=no"),
+    # Never opens a shared connection, which could outlive the group. One that is open is used.
+    *("-o", "ControlMaster=no"),
     *("-o", "ConnectTimeout=15"),
     *("-o", "ForwardAgent=no"),
     *("-o", "ClearAllForwardings=yes"),
