@@ -753,6 +753,10 @@ pinned version repeats the self-test and the recordings.
 - **No ambient config:** with `--setting-sources ""` and `--strict-mcp-config`, none of these
   applied: a user-level hook, a user-level MCP server, the login's account connectors, or a
   project-level setting that allowed `curl` and `gh`. The init event listed only `evalwright`.
+- **evalwright trusts the program that `claude` on the `PATH` starts.** A launcher around it, or
+  settings that an organization manages, can add settings, hooks, variables and telemetry, and send
+  a task's content to a place that no label covers. The self-test can't see that. `doctor` warns
+  when `claude` looks like a launcher, and refuses nothing: some organizations require theirs.
 - **`run/` is the runner's, not the harness's.** Everything the daemon, the trajectory or the
   graders rely on lives in `tasks/<id>/run/`, outside `work/`: `settings.json`, `mcp.json`,
   `prompt.md`, `harness.pgid`, and the logs `harness.jsonl` and `hooks.jsonl` (written by
