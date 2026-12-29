@@ -347,7 +347,7 @@ def test_a_stuck_lease_says_how_its_attempt_was_lost(conn, store, leases, spawne
     _add_lease(conn, _start(conn, store, task_id), task_id)
     with transaction(conn):
         conn.execute("UPDATE leases SET harness_pgid = 5000000, harness_started_at = 77")
-    spawner.groups_gone[5_000_000] = False  # the harness outlives every signal
+    spawner.groups_gone[5_000_000] = False  # what is left of the group never ends
     if alive:
         spawner.processes[1001] = 7
     leases.expire(NOW + TTL, spawner)
