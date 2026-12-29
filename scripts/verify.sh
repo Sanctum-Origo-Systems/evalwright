@@ -22,7 +22,8 @@ done
 if [ -f pyproject.toml ]; then
   uv run --locked ruff check
   uv run --locked ruff format --check
-  uv run --locked pytest -q
+  # One process per core, but at most 8: more save little and slow down whatever else is running.
+  uv run --locked pytest -q -n auto --maxprocesses 8
 else
   echo "SKIP: no pyproject.toml yet; Python checks start with the FR-0 skeleton" >&2
 fi
