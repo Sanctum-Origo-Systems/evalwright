@@ -32,7 +32,7 @@ TOKEN_VARIABLE = "EVALWRIGHT_BRIDGE_TOKEN"
 ATTEMPT_VARIABLE = "EVALWRIGHT_ATTEMPT_ID"
 
 CALL_SECONDS = 5.0
-"""How long one call to the daemon may take."""
+"""How long one call to the daemon may take. Only tests pass another limit: the harness can't."""
 
 DRAIN_SECONDS = 2.0
 """How long after stdin ends a call that is still waiting its turn may start."""
@@ -111,10 +111,13 @@ class _Queue:
 class WorkerServer:
     """Answers the MCP messages of one attempt's harness. The daemon is the one of ``config``."""
 
-    def __init__(self, config: Config, attempt_id: int, token: str) -> None:
+    def __init__(
+        self, config: Config, attempt_id: int, token: str, *, call_seconds: float = CALL_SECONDS
+    ) -> None:
         self._config = config
         self._attempt_id = attempt_id
         self._token = token
+        self._call_seconds = call_seconds
         self._stdin_ended_at: float | None = None
 
     def serve(self, stdin: BinaryIO, stdout: BinaryIO) -> None:
@@ -122,7 +125,7 @@ class WorkerServer:
 
         A second thread reads, so that the end of ``stdin`` is seen while a call waits for the
         daemon. After it, no call starts later than ``DRAIN_SECONDS``: with a stuck daemon, each
-        of those still waiting would take its own ``CALL_SECONDS``. That thread stops reading
+        of those still waiting would take its own ``call_seconds``. That thread stops reading
         while ``MAX_QUEUED_BYTES`` wait for their answer, which slows the sender down.
 
         A failed write is raised at once, even if the second thread is blocked in a read. It then
@@ -208,7 +211,9 @@ class WorkerServer:
             return _tool_error(_NOT_REPORTED)
         params = {"attempt_id": self._attempt_id, "text": text, "auth": {"token": self._token}}
         try:
-            result = call("worker.report_status", params, config=self._config, timeout=CALL_SECONDS)
+            result = call(
+                "worker.report_status", params, config=self._config, timeout=self._call_seconds
+            )
         except (EvalwrightError, ClientError):
             return _tool_error(_NOT_REPORTED)
         if result.get("ok") is not True:
@@ -216,7 +221,9 @@ class WorkerServer:
         return _tool_result("status reported")
 
 
-def server_from_env(config: Config, env: Mapping[str, str]) -> WorkerServer:
+def server_from_env(
+    config: Config, env: Mapping[str, str], *, call_seconds: float = CALL_SECONDS
+) -> WorkerServer:
     """The server for the attempt and the bridge token in ``env``. Raises ``BridgeError``."""
     hint = "the harness must start this command with the env in run/mcp.json"
     token = env.get(TOKEN_VARIABLE)
@@ -227,7 +234,7 @@ def server_from_env(config: Config, env: Mapping[str, str]) -> WorkerServer:
     except ValueError:
         # "from None": the original message quotes the value, and --debug would print it.
         raise BridgeError(f"{ATTEMPT_VARIABLE} is not an integer: {hint}") from None
-    return WorkerServer(config, attempt_id, token)
+    return WorkerServer(config, attempt_id, token, call_seconds=call_seconds)
 
 
 def _size(line: bytes | None) -> int:
