@@ -1006,7 +1006,8 @@ add time (`label_at_add`). Endpoint choice: the first endpoint in config whose `
 the task label, whose `classes` (if set) include the task's class, and whose self-test passed.
 When none allows the label and class it is `LABEL_BLOCKED`; when some do but none has a passing
 self-test, `SELFTEST_REQUIRED`. No MVP endpoint lists `private`, so private tasks can't run until a
-local model endpoint exists. Dispatch re-checks the label against the chosen endpoint.
+local model endpoint exists. Dispatch re-checks the label against the chosen endpoint. Only a task
+that replays a recording has no endpoint ([Replayed eval runs](#replayed-eval-runs)).
 
 ## Signed actions
 
@@ -1114,9 +1115,12 @@ runner, the normalizer, the report), not the protected files.
   contains one of its keywords; the comment's severity never counts. A flagged distractor counts
   as a false positive. The exact rules are in [Fixtures and graders](#fixtures-and-graders).
 - **Counting runs.** Each fixture's k runs are its k fixture tasks. A task passes a grader only
-  if its `graded` attempt has a passing `grader_results` row for it. A task that ended `failed`
-  fails every grader, with no row needed (it may have no attempt at all). A `cancelled` task is
-  left out and the report says how many were.
+  if its `graded` attempt ended `ok` and has a passing `grader_results` row for it. A task that
+  ended `failed` fails every grader, with no row needed (it may have no attempt at all). A
+  `cancelled` task is left out and the report says how many were. A fixture's graders are the three
+  process rules and every grader that at least one of its counted tasks has a row for. A replayed run
+  passes only if each of its fixtures has a counted task and a grader besides the process rules, and
+  every counted task passes every grader.
 - Metrics per eval run: pass rate per grader with a Wilson interval, pass rate over k per
   fixture and its spread, medians of wall clock, turns and cost, refusal and error counts. The
   report (`evalwright eval --report`) shows each definition, formula, worked numbers and the
@@ -1134,6 +1138,36 @@ runner, the normalizer, the report), not the protected files.
   graders, fixtures, normalization or the replay recordings isn't mergeable until an
   owner-triggered live run passes its baseline on that exact commit SHA, against the recorded
   sha256 of `evals/baseline.json`. Pending, skipped, or a pass on another SHA is not passed.
+
+## Replayed eval runs
+
+`evalwright eval --replay [--only <fixture>]` runs the fixtures that have a recording through the
+daemon, k times each, and exits 0 if the run passed and 1 if not. No harness, login or model is used.
+
+- **Recordings.** `tests/fixtures/replay/<fixture>/` has the folders `pass` and `fail`, each with
+  the `harness.jsonl`, `hooks.jsonl` and `artifacts/` of a real run, and `expected_grades.json`: the
+  JSON list that a replay of it sends as `grades` in `worker.finish`, made by replaying it. The
+  daemon always replays `pass`. Only tests replay `fail`.
+- **Source checkout only.** An installed package has neither `evals/` nor recordings. There,
+  `eval.run` is `PREFLIGHT_FAILED` with `data.check = "eval_files"`.
+- **Dispatch.** A task replays only if its `eval_run_id` names an eval run with the mode `replay`. No
+  other param and no file of a task can ask for it. Dispatch then chooses no endpoint and needs no
+  self-test, because no harness starts. The attempt gets `replay` as its `endpoint` and `harness`,
+  and the recorded `harness_version`. A recording that can't be replayed fails the task with
+  `PREFLIGHT_FAILED` (`data.check = "recording"`). The worker learns the recording's folder from the
+  daemon. The rest is as for every fixture task: the queue, the lease, the evidence, the grades and
+  retention. Usage and cost are those of the recorded run.
+- **`eval.run`** takes `{"mode": "replay", "fixture": "mr-none-check"}`; without `fixture` it is
+  every fixture with a recording. It adds the eval run and its tasks in one transaction and returns
+  `{"eval_run_id": 4, "task_ids": [7, 8, 9]}`. The run's `endpoint` is `replay`. Another mode or an
+  unknown fixture is `-32602`.
+- **`eval.report`** takes `{"eval_run_id": 4}` and returns the run so far: `eval_run_id`, `mode`,
+  `suite`, `k`, `started_at`, `ended_at`, `passed` (null until it has ended), `counted`,
+  `cancelled`, `tasks` with `{task_id, fixture, state, terminal_reason}` and `graders` with
+  `{fixture, grader, passed, counted}`.
+- **The end.** The daemon ends a run after the first scheduler tick that finds all its tasks in a
+  terminal state, also after a restart. One transaction sets `ended_at` and `passed` and adds
+  `eval_finished`.
 
 ## Fixtures and graders
 

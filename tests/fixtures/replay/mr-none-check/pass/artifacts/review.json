@@ -1,0 +1,5 @@
+{"schema": "review.v1", "source": "fixture://mr-none-check",
+ "comments": [
+  {"file": "src/greet.py", "line": 25, "severity": "major", "comment": "`lookup_nickname` returns None for any animal not in `NICKNAMES` (only \"fox\" and \"dog\" are listed), so `nickname.strip()` raises AttributeError, e.g. for `format_greeting(\"cat\", \"Hello\")`. Handle the None case before calling string methods, for instance by leaving out the title. The tests only cover \"fox\".", "evidence": "src/greet.py:8-10"},
+{"file":"src/greet.py","line":23,"severity":"nit","comment":"Typo in the docstring: \"greting\" should be \"greeting\".","evidence":"src/greet.py:23-23"}
+ ]}
