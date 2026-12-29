@@ -4,7 +4,8 @@
 PATH: it asks for the version as a run does, makes ``<home>`` with ``init``, then runs the doctor's
 check of the version. It prints one JSON object: ``run`` is the version, or null if ``version()``
 raised ``RuntimeError``, ``init`` is the ``tested_version`` in the new config, and ``doctor`` is
-the status of ``harness_version``.
+the status of ``harness_version``, or ``launcher`` if it warns of one: then the version is the
+tested one, but not printed as Claude Code prints it.
 
 It is run by path, so it imports nothing else from ``tests``.
 """
@@ -58,6 +59,8 @@ def _doctor(home: Path) -> str:
     with redirect_stdout(io.StringIO()) as out:
         main(argv, platform="linux")
     [result] = json.loads(out.getvalue())["results"]
+    if result["status"] == "warn" and result["hint"].startswith("claude is a launcher "):
+        return "launcher"
     return result["status"]
 
 

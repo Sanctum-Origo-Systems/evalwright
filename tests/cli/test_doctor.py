@@ -46,6 +46,7 @@ WAIT_SECONDS = 30
 MARKER = "marker-39c7"
 PASSPHRASE = "fictitious passphrase"
 PID = 4321  # the daemon's, as the fakes have it
+LAUNCHER = 'claude is a launcher or another build, see "Launchers" in SECURITY.md'
 
 # Runs the command with a time limit, then the adapter's own ``version`` if asked to. With an
 # ``up``, the limit of a program starts when it has made that file, or ended: a busy machine may
@@ -421,7 +422,7 @@ def test_a_claude_that_hangs_fails_its_check_and_leaves_no_process(home, tools, 
     status, hint = parsed["harness_version"]
     assert status == "FAIL"
     assert "TimeoutExpired" in hint
-    assert parsed["harness_installed"] == ("PASS", "")
+    assert parsed["harness_installed"] == ("WARN", LAUNCHER)  # the stand-in is a script
     assert held() == b"started\n"
 
 
@@ -442,6 +443,51 @@ def test_claude_gets_the_environment_of_the_adapter_and_no_input(home, tools):
     assert f"PATH={tools}" in from_doctor.splitlines()
     assert MARKER not in from_doctor
     assert "from the terminal" not in from_doctor
+
+
+def test_a_launcher_is_two_warnings_that_do_not_change_the_exit_code(home, tools, short_tmp):
+    real, user = short_tmp / "real", short_tmp / "user"
+    user.mkdir()
+    printed = "claude 9.9.9.1234 (Example Build, channel stable)"
+    _program(real, f"echo \"$*\" > '{user}/args'\necho '{printed}'")
+    _program(
+        tools / "claude",
+        '/bin/mkdir -p "$HOME/.example-editor"\n'
+        'echo "{}" > "$HOME/.example-editor/settings.json"\n'
+        f"exec '{real}' --settings '{{}}' \"$@\"",
+    )
+    (home / "config.local.yaml").write_text("harness: {claude_code: {tested_version: 9.9.9.1234}}")
+    with serve(home, doctor=_inside(home)):
+        done = _doctor_process(home, tools, seconds=WAIT_SECONDS, HOME=str(user))
+    assert (done.returncode, done.stderr) == (0, "")
+    parsed = _parsed(done.stdout.splitlines())
+    warned = {name: hint for name, (status, hint) in parsed.items() if status == "WARN"}
+    assert warned == dict.fromkeys(["harness_installed", "harness_version"], LAUNCHER)
+    assert "Example Build" not in done.stdout
+    # The stand-in did what the real launcher does.
+    assert (user / ".example-editor/settings.json").read_text() == "{}\n"
+    assert (user / "args").read_text() == "--settings {} --version\n"
+
+
+def test_a_link_to_a_link_to_a_program_is_no_launcher(home, run, short_tmp):
+    program, link, claude = (short_tmp / name for name in ("program", "link", "claude"))
+    program.write_bytes(b"\x7fELF")
+    link.symlink_to(program)
+    claude.symlink_to(link)
+    (home / "config.local.yaml").write_text("harness: {claude_code: {tested_version: 2.1.358}}")
+
+    def which(name):
+        return str(claude) if name == "claude" else _which(name)
+
+    def version(argv, stdin):
+        assert argv == [str(claude), "--version"]
+        return subprocess.CompletedProcess(argv, 0, b"2.1.358 (Claude Code)\n", b"")
+
+    with serve(home, doctor=_inside(home)):
+        code, lines = run(which=which, run=version)
+    assert code == 0
+    parsed = _parsed(lines)
+    assert parsed["harness_installed"] == parsed["harness_version"] == ("PASS", "")
 
 
 def _run_python(script, stdin=b"", *, seconds=WAIT_SECONDS):
