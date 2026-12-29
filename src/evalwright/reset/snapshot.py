@@ -30,6 +30,9 @@ _ROW_TYPES: dict[str, type] = {
 # A reset never deletes from these, so the planner doesn't get them.
 _KEPT_TABLES = frozenset({"selftests", "audit", "schema_version"})
 
+# The folders of the home whose entries a reset deletes.
+_EMPTIED = ("tasks", "evidence", "evals")
+
 _LOCKED = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PROTOCOL)
 _STOP_USER = "stop the program that uses it, then try again"
 
@@ -45,10 +48,14 @@ def read_snapshots(config: Config, *, timeout: float = 5) -> tuple[StoreSnapshot
 
     Raises ``ResetRefused`` if a folder can't be listed or is a link, and if the database is
     damaged, has another schema than this package's, is locked for longer than ``timeout`` seconds
-    or changes during each of ``READS`` reads.
+    or changes during each of ``READS`` reads. Also if the database is really in a folder that a
+    reset empties, and if there is something to delete in a folder that is no home: one with neither
+    a ``config.yaml`` nor the database.
     """
     # The folders come first: a task that is added in between then has its row.
     folders = _read_folders(config.home)
+    _check_database_place(config)
+    _check_is_home(config, folders)
     tables = _read_store(config.db_path(), timeout)
     labels = frozenset(
         TaskLabel(label) for endpoint in config.data["endpoints"] for label in endpoint["labels"]
@@ -61,15 +68,47 @@ def _refusal(problem: str, hint: str) -> ResetRefused:
 
 
 def _read_folders(home: Path) -> FolderSnapshot:
-    paths = [
-        f"{folder}/{name}"
-        for folder in ("tasks", "evidence", "evals")
-        for name in _names(home / folder)
-    ]
+    paths = [f"{folder}/{name}" for folder in _EMPTIED for name in _names(home / folder)]
     paths += [name for name in ("config.yaml", "config.local.yaml") if _is_there(home / name)]
     if "user.key" in _names(home / "keys"):
         paths.append("keys/user.key")
     return FolderSnapshot(tuple(paths))
+
+
+def _check_database_place(config: Config) -> None:
+    """Refuse a database that the reset would delete with the folder it is in."""
+    database = config.db_path()
+    parents = Path(os.path.realpath(database)).parents
+    for name in _EMPTIED:
+        folder = config.home / name
+        if Path(os.path.realpath(folder)) in parents or any(
+            _is_same(parent, folder) for parent in parents
+        ):
+            raise _refusal(
+                f"the database {database} is really in {folder}, which a reset empties",
+                "move it to another folder and change db: in the config",
+            )
+
+
+def _is_same(one: Path, other: Path) -> bool:
+    """Whether both are the same folder. On macOS, names that differ only in case may be."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:  # one of them isn't there
+        return False
+
+
+def _check_is_home(config: Config, folders: FolderSnapshot) -> None:
+    """Refuse a folder that has something to delete, but that ``--home`` may name by mistake."""
+    # exists() follows a link: to ``load``, one that leads nowhere is a missing config.
+    if not folders.paths or (config.home / "config.yaml").exists():
+        return
+    if _file_state(Path(os.path.realpath(config.db_path()))) is None:
+        raise _refusal(
+            f"the folder {config.home} has neither a config.yaml nor the database, so it may be "
+            "no evalwright home",
+            "check --home",
+        )
 
 
 def _names(folder: Path) -> list[str]:
