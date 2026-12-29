@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from open_files import open_files
 
 from evalwright.retention.remove import remove_entry, size_of
 
@@ -69,10 +70,6 @@ def write_synced(path: Path, data: bytes) -> None:
         file.write(data)
         file.flush()
         os.fsync(file.fileno())
-
-
-def open_files() -> int:
-    return len(os.listdir("/dev/fd"))
 
 
 @pytest.fixture
@@ -192,7 +189,7 @@ def test_a_parent_can_be_an_open_folder_whatever_its_path_is_now(tmp_path):
         assert size_of(folder, NAME) == size > 0
         remove_entry(folder, NAME)
         assert os.listdir(folder) == []
-        assert open_files() == before
+        assert open_files() <= before
     finally:
         os.close(folder)
 
@@ -330,7 +327,7 @@ def test_no_folder_stays_open(tmp_path, function):
     make_tree(tmp_path / NAME, width=2, depth=4)
     before = open_files()
     function(tmp_path, NAME)
-    assert open_files() == before
+    assert open_files() <= before
 
 
 def test_what_cannot_be_removed_stops_nothing_else(tmp_path, monkeypatch, no_hang):

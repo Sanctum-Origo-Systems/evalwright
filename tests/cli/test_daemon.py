@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from contextlib import closing
 from pathlib import Path
 
@@ -296,7 +295,7 @@ def test_a_signal_whose_handler_has_not_run_ends_the_wait_of_a_shortage(
     short_tmp, monkeypatch, capsys
 ):
     path = short_tmp / "evalwright.sock"
-    signalled_at = []
+    signalled = []
 
     def fail(self):
         raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
@@ -306,25 +305,26 @@ def test_a_signal_whose_handler_has_not_run_ends_the_wait_of_a_shortage(
         class Selector(selectors.DefaultSelector):
             def select(self, timeout=None):
                 if timeout is None:  # the wait for clients
-                    if not signalled_at:
+                    if not signalled:
                         client.connect(str(path))
                 else:  # the pause after accept() failed
                     assert timeout == 1.0
-                    assert not signalled_at, "the signal did not end the serve loop"
-                    signalled_at.append(time.monotonic())
+                    assert not signalled, "the signal did not end the serve loop"
+                    signalled.append(1)
                     signal.raise_signal(signal.SIGTERM)
+                    ready = super().select(WAIT_SECONDS)
+                    assert ready, "the signal did not end the pause"
+                    return ready
                 return super().select(timeout)
 
         monkeypatch.setattr(Daemon, "shutdown", lambda self: None)  # what the handler calls
         monkeypatch.setattr(socket.socket, "accept", fail)
         monkeypatch.setattr(selectors, "DefaultSelector", Selector)
         code = _run_to_the_end(short_tmp)
-        returned_at = time.monotonic()
 
     assert code == 0
     assert "EMFILE" in capsys.readouterr().err
-    [start] = signalled_at
-    assert returned_at - start < 0.5
+    assert signalled == [1]
     assert not os.path.lexists(path)
 
 

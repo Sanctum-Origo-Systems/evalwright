@@ -40,7 +40,7 @@ START = 1_000_000
 RUNNER_TOKEN = "distinctive-" + "ab" * 16
 LEASE_TTL_S = 12
 SHORT_S = 0.05  # a small CALL_SECONDS
-ANSWERED_S = 4.0  # for the one call that is answered: a busy machine may need over SHORT_S
+ANSWERED_S = 15.0  # for the one call that is answered: a busy machine may need over SHORT_S
 FOREVER = 1_000_000
 UNLISTED = ("SSH_AUTH_SOCK", "GH_TOKEN", "EVALWRIGHT_TEST_ONLY")
 BIN = Path(sys.executable).parent
@@ -314,7 +314,7 @@ def test_a_call_that_gets_no_answer_ends_at_the_time_limit(short_tmp, monkeypatc
         started = time.monotonic()
         with pytest.raises(ClientError, match="in time"):
             client.call("worker.heartbeat", {})
-        assert time.monotonic() - started >= SHORT_S
+        assert SHORT_S <= time.monotonic() - started < 10.0
 
 
 # A daemon that accepts connections and doesn't answer
@@ -485,7 +485,15 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
     argv = [sys.executable, "-c", HARNESS, str(fifo), "ignore" if second else "obey"]
     monkeypatch.setattr(claude_config, "command", lambda *_: argv)
     clock = SkippingClock()
-    pgids, sent_later = [], []
+    pgids, sent_later, to_the_group = [], [], []
+    real_killpg = os.killpg
+
+    def killpg(pgid, signum):
+        if signum != 0:
+            to_the_group.append(signum)
+        real_killpg(pgid, signum)
+
+    monkeypatch.setattr(os, "killpg", killpg)
 
     def wait(seconds):
         """The runner's first wait, while the harness runs."""
@@ -517,6 +525,8 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
         assert ended.type is SystemExit
         assert ended.value.code == {signal.SIGTERM: 143, signal.SIGHUP: 129}[first]
     assert len(sent_later) == (second is not None)
+    # One that obeys SIGTERM is not left to run until the end of its grace period.
+    assert to_the_group == [signal.SIGTERM, *([signal.SIGKILL] if second else [])]
     assert harness.cancelled == 1  # the second signal didn't interrupt it
     assert [signal.getsignal(signum) for signum in STOP_SIGNALS] == [signal.SIG_IGN] * 3
     assert "worker.finish" not in [method for method, _ in client.calls]

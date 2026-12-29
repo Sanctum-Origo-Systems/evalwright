@@ -5,7 +5,9 @@
 fixture driver whose ``fetch`` says that it has started and then never returns.
 
 ``python loop_processes.py diff-daemon <args>`` is ``evalwright <args>`` with the ``DiffHarness``,
-in its workers too, and with its own drivers. It says ``TICKED`` after each tick of its loop.
+in its workers too, and with its own drivers. It says ``TICKED`` after each tick of its loop, but
+not after one that a stop has cut short. Each of its workers says ``WORKED`` when it's done: until
+then, its last call may still wait for an answer, and it would try again if the daemon ended.
 
 It is run by path, so it imports nothing else from ``tests``.
 """
@@ -32,6 +34,7 @@ from evalwright.worker import __main__ as worker
 PASSING = SelfTestReport(True, '{"probes": []}', None)
 FETCHING = "fetching"
 TICKED = "ticked"
+WORKED = "worked"
 ON_THE_DIFF = "This line is in the diff."
 OFF_THE_DIFF = "This line is not in the diff."
 
@@ -116,12 +119,17 @@ def _block(self, url, dest):
     threading.Event().wait()
 
 
+def _say(line):
+    """Not with print(): another thread, or a worker, may be printing a line of its own."""
+    os.write(1, f"{line}\n".encode())
+
+
 class _TickingLoop(SchedulerLoop):
     def __init__(self, *args, after_tick, **options):
         def say():
             after_tick()
-            # Not print(): the main thread may be printing its own line.
-            os.write(1, f"{TICKED}\n".encode())
+            if not self._stopped.is_set():
+                _say(TICKED)
 
         super().__init__(*args, after_tick=say, **options)
 
@@ -135,6 +143,7 @@ if __name__ == "__main__":
         worker.main(harness=ReviewHarness())
     elif sys.argv[1] == "diff-worker":
         worker.main(harness=DiffHarness())
+        _say(WORKED)
     elif sys.argv[1] == "diff-daemon":
         cli.SchedulerLoop = _TickingLoop
         cli.ProcessSpawner = partial(ProcessSpawner, popen=_start_diff_worker)

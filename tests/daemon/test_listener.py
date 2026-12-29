@@ -26,14 +26,14 @@ def _leave_stale_socket(path):
 
 def _assert_reaches(path, listener):
     """A new client of ``path`` gets a connection that ``listener`` accepts."""
-    listener.settimeout(5)
+    listener.settimeout(WAIT_SECONDS)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(5)
+        client.settimeout(WAIT_SECONDS)
         client.connect(str(path))
         client.sendall(b"ping")
         server_end, _ = listener.accept()
         with server_end:
-            server_end.settimeout(5)
+            server_end.settimeout(WAIT_SECONDS)
             assert server_end.recv(4) == b"ping"
 
 
@@ -85,7 +85,7 @@ def test_a_live_socket_is_left_alone(path):
         with pytest.raises(DaemonRunningError, match="already running"):
             bind_listener(path)
         assert path.stat().st_ino == inode
-        first.settimeout(5)
+        first.settimeout(WAIT_SECONDS)
         first.accept()[0].close()  # the probe's own connection
         _assert_reaches(path, first)
 
@@ -190,15 +190,15 @@ def test_daemons_that_start_together_get_one_listener(short_tmp):
             assert sorted(results) == sorted([WON] + [RUNNING] * (workers - 1)), path.name
             # The winner still holds the only listener, so a connection can only reach that one.
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(5)
+                client.settimeout(WAIT_SECONDS)
                 client.connect(str(path))
     finally:
         checked.set()
         for process in processes:
-            process.join(5)
+            process.join(WAIT_SECONDS)
             if process.is_alive():
                 process.kill()
-                process.join(5)
+                process.join(WAIT_SECONDS)
         for receiver in receivers:
             receiver.close()
 

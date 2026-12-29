@@ -2,7 +2,6 @@
 
 import contextlib
 import errno
-import gc
 import io
 import os
 import stat
@@ -12,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from open_files import open_files
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
@@ -127,10 +127,9 @@ def write(repo, commands, clock, dest):
 @pytest.fixture(autouse=True)
 def _nothing_stays_open():
     """No test leaves a file or folder open, whichever way it ends."""
-    gc.collect()  # so that nothing an earlier test left in memory is closed while this one runs
-    before = os.listdir("/dev/fd")
+    before = open_files()
     yield
-    assert len(os.listdir("/dev/fd")) == len(before)
+    assert open_files() <= before
 
 
 def _found(dest: Path) -> dict[str, bytes | None]:

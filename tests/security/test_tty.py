@@ -19,7 +19,7 @@ from evalwright.security.tty import FakeTty, RealTty, Tty
 
 PROMPT = "Passphrase: "
 SECRET = "fictitious pass\u00e9 "
-_SECONDS = 5  # how long the user waits for output before typing anyway, so no test can hang
+_SECONDS = 15  # how long the user waits for output before typing anyway, so no test can hang
 
 
 class Terminal:

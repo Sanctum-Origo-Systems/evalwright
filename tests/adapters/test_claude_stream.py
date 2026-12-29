@@ -4,12 +4,12 @@ import gc
 import json
 import os
 import re
-import time
 from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 from fake_tokens import FAKE_TOKENS
+from growth import LINEAR, TIMES, growth
 
 from evalwright.adapters import claude_stream
 from evalwright.adapters.base import Trajectory, to_jsonl
@@ -249,23 +249,13 @@ def test_the_time_grows_in_proportion_to_the_number_of_events(build):
             lines.append(json.dumps(_user(_result(f"c{n}"))))
         return lines
 
-    def seconds(lines):
-        start = time.process_time()
-        build(*lines)
-        return time.process_time() - start
-
-    short, long = stream(3_000), stream(12_000)
+    small, large = stream(750), stream(TIMES * 750)
     gc.collect()
     gc.disable()  # a collection goes through the objects of every other test too
     try:
-        # In turns, so that a busy moment of the machine slows down both.
-        times = [(seconds(short), seconds(long)) for _ in range(5)]
+        assert growth(lambda: build(*small), lambda: build(*large)) < LINEAR
     finally:
         gc.enable()
-    # The least CPU time of each: other work on the machine can only add to it.
-    least_short, least_long = map(min, zip(*times, strict=True))
-    # Four times the events: linear takes about 4 times as long, quadratic about 16 times.
-    assert least_long < 8 * least_short
 
 
 # Calls and results

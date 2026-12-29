@@ -1,7 +1,6 @@
 """The sweep: what it reads, what it deletes, and what it writes down before."""
 
 import errno
-import gc
 import json
 import os
 import shutil
@@ -16,6 +15,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from open_files import open_files
 
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
@@ -674,12 +674,11 @@ def test_no_folder_stays_open(home):
     linked.rename(home.path / "moved")
     linked.symlink_to(home.path / "moved")
     read_snapshot(home.conn, home.path)  # SQLite opens its files at the first query
-    gc.collect()  # so that nothing an earlier test left in memory is closed meanwhile
-    before = len(os.listdir("/dev/fd"))
+    before = open_files()
 
     assert len(home.run().swept) == 2
 
-    assert len(os.listdir("/dev/fd")) == before
+    assert open_files() <= before
 
 
 def test_a_purge_that_fails_for_one_task_is_finished_by_the_next_sweep(home, monkeypatch, capsys):
