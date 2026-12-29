@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import stat
+import subprocess
 from collections.abc import Iterable
 from contextlib import closing
 from importlib.resources import files
@@ -31,6 +32,13 @@ from evalwright.store import db
 FOLDERS = ["tasks", "evidence", "cache", "logs", "selftest", "evals", "reset-exports"]
 ITEMS = [*(f"{name}/" for name in FOLDERS), "config.yaml", "evalwright.db"]
 DEFAULTS = (files("evalwright.config") / "defaults.yaml").read_text(encoding="utf-8")
+NO_VERSION = 'tested_version: "0.0.0"'
+VERSION = "2.1.358"
+CONFIG_CREATED = f"config.yaml: created, for Claude Code {VERSION}"
+CONFIG_WITHOUT_VERSION = (
+    "config.yaml: created, without a Claude Code version: "
+    "install it, then set harness.claude_code.tested_version"
+)
 LIMIT = 107  # on Linux
 PASSPHRASE = "fictitious pass\u00e9 phrase"
 KEY_CREATED = "keys/user.key: created, public key written to config.yaml"
@@ -60,19 +68,57 @@ class RaisingTty(FakeTty):
         raise self._error
 
 
+class FakeClaude:
+    """A harness that only has a version, or raises an error in place of it. It counts the calls."""
+
+    def __init__(self, answer: str | Exception = VERSION) -> None:
+        self.calls = 0
+        self._answer = answer
+
+    def version(self) -> str:
+        self.calls += 1
+        if isinstance(self._answer, Exception):
+            raise self._answer
+        return self._answer
+
+
 def _user() -> CountingTty:
     """A user who types the same passphrase twice."""
     return CountingTty([PASSPHRASE, PASSPHRASE])
 
 
-def _main(*argv: str, tty: FakeTty | RealTty | None = None, platform: str = "linux") -> int:
-    return main(argv, platform=platform, tty=_user() if tty is None else tty)
+def _main(
+    *argv: str,
+    tty: FakeTty | RealTty | None = None,
+    platform: str = "linux",
+    claude: FakeClaude | None = None,
+) -> int:
+    return main(
+        argv,
+        platform=platform,
+        tty=_user() if tty is None else tty,
+        harness=FakeClaude() if claude is None else claude,
+    )
 
 
 def _init(
-    home: Path, *flags: str, tty: FakeTty | RealTty | None = None, platform: str = "linux"
+    home: Path,
+    *flags: str,
+    tty: FakeTty | RealTty | None = None,
+    platform: str = "linux",
+    claude: FakeClaude | None = None,
 ) -> int:
-    return _main("--home", str(home), *flags, "init", tty=tty, platform=platform)
+    return _main("--home", str(home), *flags, "init", tty=tty, platform=platform, claude=claude)
+
+
+def _config_before_the_key(home: Path, claude: FakeClaude) -> str:
+    """The text of ``config.yaml`` after an ``init`` that has no terminal to make a key with."""
+    assert _init(home, tty=FakeTty(interactive=False), claude=claude) == 5
+    return (home / "config.yaml").read_bytes().decode()
+
+
+def _tested_version(home: Path) -> str:
+    return load(home).data["harness"]["claude_code"]["tested_version"]
 
 
 def _signing(home: Path) -> dict[str, str]:
@@ -141,12 +187,14 @@ def test_first_run_creates_every_item(short_tmp, capsys):
         ["keys", *(item.rstrip("/") for item in ITEMS)]
     )
     assert capsys.readouterr().out.splitlines() == [
-        *(f"{item}: created" for item in [str(home), *ITEMS]),
+        *(f"{item}: created" for item in [str(home), *(f"{name}/" for name in FOLDERS)]),
+        CONFIG_CREATED,
+        "evalwright.db: created",
         KEY_CREATED,
     ]
 
 
-def test_written_config_is_the_valid_defaults_and_the_key(short_tmp):
+def test_written_config_is_the_valid_defaults_the_version_and_the_key(short_tmp):
     home = short_tmp / "h"
     assert _init(home) == 0
     text = (home / "config.yaml").read_text(encoding="utf-8")
@@ -154,12 +202,67 @@ def test_written_config_is_the_valid_defaults_and_the_key(short_tmp):
     validate(doc)
     key = doc["signing"]
     assert key["key_store"] == "auto"
-    assert text == DEFAULTS.replace(
+    assert text == DEFAULTS.replace(NO_VERSION, f'tested_version: "{VERSION}"').replace(
         'key_id: "", public_key: ""',
         f'key_id: "{key["key_id"]}", public_key: "{key["public_key"]}"',
     )
     assert not {"socket", "db"} & doc.keys()
-    assert doc["harness"]["claude_code"]["tested_version"] == "0.0.0"
+    assert doc["harness"]["claude_code"]["tested_version"] == VERSION
+
+
+# The last has a letter and a digit beyond ASCII, which the adapter's pattern takes too.
+@pytest.mark.parametrize("version", [VERSION, "2.1.358-beta.1+x", "2.1.358-\u00e9\U0001d7d8"])
+def test_a_new_config_gets_the_installed_version_and_no_other_change(short_tmp, capsys, version):
+    home = short_tmp / "h"
+    claude = FakeClaude(version)
+    assert DEFAULTS.count(NO_VERSION) == 1
+    text = _config_before_the_key(home, claude)
+    assert text == DEFAULTS.replace(NO_VERSION, f'tested_version: "{version}"')
+    assert _tested_version(home) == version
+    assert claude.calls == 1
+    out = capsys.readouterr().out.splitlines()
+    assert f"config.yaml: created, for Claude Code {version}" in out
+
+
+def test_without_a_version_the_config_is_the_defaults(short_tmp):
+    claude = FakeClaude(RuntimeError("fictitious text"))
+    assert _config_before_the_key(short_tmp / "h", claude) == DEFAULTS
+    assert claude.calls == 1
+
+
+@pytest.mark.parametrize("flags", [[], ["--debug"]], ids=["plain", "debug"])
+def test_without_a_version_init_goes_on(short_tmp, capsys, flags):
+    home = short_tmp / "h"
+    assert _init(home, *flags, claude=FakeClaude(RuntimeError("fictitious text"))) == 0
+    assert _tested_version(home) == "0.0.0"
+    assert _signing(home)["key_id"]
+    out, err = capsys.readouterr()
+    assert out.splitlines()[-3:] == [CONFIG_WITHOUT_VERSION, "evalwright.db: created", KEY_CREATED]
+    assert "fictitious text" not in out
+    assert err == ""
+
+
+def test_a_config_of_the_users_own_keeps_its_version(short_tmp):
+    home = short_tmp / "h"
+    home.mkdir(mode=0o700)
+    (home / "config.yaml").write_text(DEFAULTS, encoding="utf-8")
+    claude = FakeClaude()
+    assert _config_before_the_key(home, claude) == DEFAULTS
+    assert claude.calls == 0
+
+
+def test_by_default_the_version_is_that_of_claude_on_path(short_tmp, monkeypatch):
+    calls = []
+
+    def run(argv, **options):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, f"{VERSION} (Claude Code)\n".encode(), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    home = short_tmp / "h"
+    assert main(["--home", str(home), "init"], platform="linux", tty=_user()) == 0
+    assert calls == [["claude", "--version"]]
+    assert _tested_version(home) == VERSION
 
 
 def test_database_has_the_migrated_schema(short_tmp):
@@ -181,9 +284,9 @@ def test_second_run_changes_nothing(short_tmp, capsys):
     before = _snapshot(home)
     capsys.readouterr()
 
-    tty = _user()
-    assert _init(home, tty=tty) == 0
-    assert tty.prompts == 0
+    tty, claude = _user(), FakeClaude("9.8.7")
+    assert _init(home, tty=tty, claude=claude) == 0
+    assert (tty.prompts, claude.calls) == (0, 0)
     assert _snapshot(home) == before
     assert capsys.readouterr().out.splitlines() == [
         *(f"{item}: already there" for item in [str(home), *ITEMS]),

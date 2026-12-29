@@ -72,7 +72,7 @@ def cli_exit(monkeypatch, capsys):
     """The exit code of a command that fails with the given error, which must print one line."""
 
     def run(error: Exception) -> int:
-        def fail(home, platform, tty):
+        def fail(home, platform, tty, harness_version):
             raise error
 
         monkeypatch.setattr(cli, "init_home", fail)

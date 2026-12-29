@@ -12,6 +12,7 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fake_tokens import FAKE_TOKENS
@@ -66,10 +67,11 @@ sys.exit(code)
 
 @pytest.fixture
 def home(short_tmp, capsys):
-    """A home that ``init`` has just made."""
+    """A home that ``init`` made just before Claude Code was updated to ``INSTALLED``."""
     home = short_tmp / "h"
     tty = FakeTty([PASSPHRASE, PASSPHRASE])
-    assert main(["init", "--home", str(home)], platform="linux", tty=tty) == 0
+    harness = SimpleNamespace(version=lambda: "1.2.2")
+    assert main(["init", "--home", str(home)], platform="linux", tty=tty, harness=harness) == 0
     capsys.readouterr()
     return home
 
