@@ -21,6 +21,7 @@ from pathlib import Path
 import loop_processes
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daemon.test_spawner import eventually
 from loop_processes import FETCHING, REMOVING, TICKED, ReviewHarness, pass_self_test
 
 import evalwright
@@ -1022,10 +1023,13 @@ def test_a_clock_a_year_ahead_of_the_newest_audit_row_deletes_nothing(
     line = _next_line(process.stderr)
     assert line.startswith("evalwright: nothing is deleted before ")
     assert line.endswith(": the clock went ahead by 365 days, check it")
+    path = short_tmp / "logs/daemon.log"
+    # It's on stderr first, and a stop doesn't wait for the thread that writes it.
+    assert eventually(lambda: f"{line}\n" in path.read_text())
 
     process.send_signal(signal.SIGTERM)
     process.communicate(timeout=WAIT_SECONDS)
-    logged = _without_times((short_tmp / "logs/daemon.log").read_text())
+    logged = _without_times(path.read_text())
     assert logged == f"{STARTED}{line}\n{STOPPED}"
     assert old.review(task_id).exists()
     assert old.evidence(task_id).exists()
