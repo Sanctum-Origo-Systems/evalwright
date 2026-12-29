@@ -138,7 +138,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
 
 def _endpoint_for_tasks(config: Config) -> Mapping[str, object]:
-    """The config's entry of the endpoint that tasks run on: the first.
+    """The config's first endpoint, checked before the daemon starts.
+
+    A task may also run on a later one, which needs no check here: ``doctor`` checks it before its
+    self-test, and without a passing self-test no task runs on it.
 
     Raises ``DaemonStartError`` or ``ConfigError`` for what would make every attempt fail: a
     built-in class that doesn't load, no endpoint, or an endpoint ``env`` that a run refuses.

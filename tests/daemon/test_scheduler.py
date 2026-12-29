@@ -14,8 +14,9 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.ids import new_ulid
 from evalwright.core.types import Attempt, AttemptState, Check, Lease, TaskLabel, TaskState
+from evalwright.daemon import scheduler as scheduler_module
 from evalwright.daemon.leases import FakeSpawner, Leases
-from evalwright.daemon.preflight import Preflight, SelfTestCheck
+from evalwright.daemon.preflight import Preflight
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
@@ -51,6 +52,10 @@ class Daemon:
         self.clock = FakeClock(NOW)
         self.store = SqliteStore(conn, self.clock)
         self.spawner = Spawner(self.clock)
+        self.chosen = []  # the task of each choice of an endpoint
+        self.choose = lambda task: "fake-endpoint"
+        self.allows = lambda endpoint, task: True
+        self.tested_version = lambda: None
         self.checked = []  # the (task, path) of each check
         self.check = lambda task, path: Check(True, "fake", "")
         self.version_calls = 0
@@ -66,11 +71,22 @@ class Daemon:
             load(self.home),
             Preflight([self._run_check]),
             self.spawner,
-            endpoint="fake-endpoint",
+            choose_endpoint=self._choose_endpoint,
+            endpoint_allows=self._endpoint_allows,
             harness="fake-harness",
             harness_version=self._read_version,
+            tested_version=lambda: self.tested_version(),
             rng=_rng(),
         )
+
+    def _choose_endpoint(self, task):
+        assert not self.conn.in_transaction  # it starts a process
+        self.chosen.append(task)
+        return self.choose(task)
+
+    def _endpoint_allows(self, endpoint, task):
+        assert self.conn.in_transaction  # so the label can't change before the attempt starts
+        return self.allows(endpoint, task)
 
     def _read_version(self):
         assert not self.conn.in_transaction  # it starts a process
@@ -86,14 +102,16 @@ class Daemon:
         self.scheduler.tick()
         assert not self.conn.in_transaction
 
-    def add_task(self, *, not_before=0, source_key=None):
+    def add_task(
+        self, *, not_before=0, source_key=None, class_="research", label=TaskLabel.PRIVATE
+    ):
         task_id = self.store.insert_task(
             owner="user",
-            class_="research",
+            class_=class_,
             template="research",
             spec_path="spec.md",
             spec_sha256="a" * 64,
-            label=TaskLabel.PRIVATE,
+            label=label,
             source_key=source_key,
         )
         self.write("UPDATE tasks SET not_before = ? WHERE id = ?", not_before, task_id)
@@ -294,6 +312,198 @@ def test_a_reset_that_failed_is_tried_again(daemon):
     assert daemon.audit(task_id)[0] == ("preflight_reset", {})
 
 
+# The endpoint
+
+
+def _raise_label(daemon, label):
+    """A check during which the user raises the task's label. It passes."""
+
+    def check(task, path):
+        daemon.write("UPDATE tasks SET label = ? WHERE id = ?", label, task.id)
+        return Check(True, "fake", "")
+
+    return check
+
+
+def test_a_dispatch_goes_from_the_class_to_the_endpoint_to_the_checks(daemon, monkeypatch):
+    events = []
+
+    def step(name, result):
+        def record(*args, **options):
+            events.append(name)
+            return result
+
+        return record
+
+    monkeypatch.setattr(scheduler_module, "class_spec", step("class", None))
+    daemon.choose = step("choose", "fake-endpoint")
+    daemon.check = step("check", Check(True, "fake", ""))
+    daemon.version = step("version", "1.2.3")
+    daemon.allows = step("allows", True)
+    spawn = daemon.spawner.spawn
+    monkeypatch.setattr(
+        daemon.spawner, "spawn", lambda *args: (events.append("spawn"), spawn(*args))[1]
+    )
+    task_id = daemon.add_task()
+    daemon.tick()
+    assert daemon.states(task_id) == ["running"]
+    assert events == ["class", "choose", "check", "version", "allows", "spawn"]
+
+
+def test_the_attempt_has_the_endpoint_chosen_for_its_task(daemon):
+    daemon.configure("scheduler: { workers: 2 }")
+    tasks = [daemon.add_task(), daemon.add_task()]
+    asked = []
+    daemon.choose = lambda task: f"endpoint-{task.id}"
+    daemon.allows = lambda endpoint, task: asked.append((endpoint, task.id)) is None
+    daemon.tick()
+    chosen = [(f"endpoint-{task_id}", task_id) for task_id in tasks]
+    assert [(attempt.endpoint, attempt.task_id) for attempt in daemon.attempts()] == chosen
+    assert asked == chosen
+    assert [task.id for task in daemon.chosen] == tasks
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "name"),
+    [
+        (
+            EvalwrightError(ErrorCode.LABEL_BLOCKED, MARKER, {"check": "label", "hint": MARKER}),
+            "LABEL_BLOCKED",
+            "label",
+        ),
+        (
+            EvalwrightError(ErrorCode.SELFTEST_REQUIRED, MARKER, {"check": "selftest"}),
+            "SELFTEST_REQUIRED",
+            "selftest",
+        ),
+        (RuntimeError(MARKER), "PREFLIGHT_FAILED", "RuntimeError"),
+    ],
+    ids=["label", "self-test", "bug"],
+)
+def test_a_task_without_an_endpoint_fails_for_good_before_any_check(
+    daemon, capfd, caplog, error, code, name
+):
+    first, second = daemon.add_task(), daemon.add_task()
+    choose = daemon.choose
+
+    def fail(task):
+        raise error
+
+    daemon.choose = fail
+    daemon.tick()
+
+    task = daemon.store.get_task(first)
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", code, name)
+    assert daemon.audit(first) == [
+        ("preflight_started", {}),
+        ("preflight_failed", {"check": name, "code": code}),
+    ]
+    assert daemon.checked == []
+    assert daemon.version_calls == 0
+    daemon.assert_nothing_started()
+    assert daemon.spawner.spawns == []
+    assert MARKER not in "\n".join(daemon.conn.iterdump())
+    assert MARKER not in "".join(capfd.readouterr()) + caplog.text
+
+    daemon.choose = choose
+    daemon.clock.advance(3600)
+    daemon.tick()
+    assert daemon.states(first, second) == ["failed", "running"]
+
+
+def test_a_class_that_does_not_load_fails_the_task_with_its_own_code(daemon):
+    task_id = daemon.add_task(class_="unknown")
+    daemon.tick()
+    task = daemon.store.get_task(task_id)
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "NOT_FOUND", None)
+    assert daemon.audit(task_id)[-1] == ("preflight_failed", {"check": None, "code": "NOT_FOUND"})
+    assert daemon.chosen == daemon.checked == []
+    daemon.assert_nothing_started()
+
+
+def test_a_label_raised_beyond_the_endpoint_during_the_checks_stops_the_dispatch(daemon):
+    task_id = daemon.add_task(label=TaskLabel.PUBLIC)
+    waiting = daemon.add_task(label=TaskLabel.PUBLIC)
+    daemon.allows = lambda endpoint, task: task.label is TaskLabel.PUBLIC
+    daemon.check = _raise_label(daemon, TaskLabel.WORK_CONFIDENTIAL)
+    daemon.tick()
+
+    task = daemon.store.get_task(task_id)
+    assert (task.state, task.fail_code) == ("failed", "LABEL_BLOCKED")
+    assert (task.fail_reason, task.finished_at) == ("endpoint_label", NOW)
+    assert daemon.audit(task_id) == [
+        ("preflight_started", {}),
+        ("preflight_failed", {"check": "endpoint_label", "code": "LABEL_BLOCKED"}),
+    ]
+    assert len(daemon.chosen) == 1  # not chosen again, and the tick ended
+    assert daemon.states(waiting) == ["queued"]
+    daemon.assert_nothing_started()
+    assert daemon.spawner.spawns == []
+
+    daemon.clock.advance(3600)
+    daemon.check = lambda task, path: Check(True, "fake", "")
+    daemon.tick()
+    assert daemon.states(task_id, waiting) == ["failed", "running"]
+
+
+def test_a_raised_label_that_the_endpoint_also_allows_does_not_stop_the_dispatch(daemon):
+    task_id = daemon.add_task(label=TaskLabel.PUBLIC)
+    daemon.allows = lambda endpoint, task: task.label is TaskLabel.WORK_CONFIDENTIAL
+    daemon.check = _raise_label(daemon, TaskLabel.WORK_CONFIDENTIAL)
+    daemon.tick()
+    assert daemon.states(task_id) == ["running"]
+    assert len(daemon.chosen) == 1
+    [spawned] = daemon.spawner.spawns
+    assert spawned.task.label is TaskLabel.WORK_CONFIDENTIAL
+
+
+def test_a_task_cancelled_after_its_label_was_raised_stays_cancelled(daemon):
+    task_id = daemon.add_task(label=TaskLabel.PUBLIC)
+    daemon.allows = lambda endpoint, task: task.label is TaskLabel.PUBLIC
+    raise_label = _raise_label(daemon, TaskLabel.PRIVATE)
+
+    def check(task, path):
+        result = raise_label(task, path)
+        daemon.cancel(task.id)
+        return result
+
+    daemon.check = check
+    daemon.tick()
+    assert daemon.states(task_id) == ["cancelled"]
+    assert daemon.store.get_task(task_id).fail_code is None
+
+
+def test_a_retry_chooses_again(daemon, monkeypatch):
+    daemon.configure("scheduler: { workers: 2 }")
+    moved, blocked = daemon.add_task(), daemon.add_task()
+    config = {moved: ["one", "two"], blocked: ["one"]}
+
+    def choose(task):
+        if not config[task.id]:
+            raise EvalwrightError(ErrorCode.LABEL_BLOCKED, "", {"check": "endpoint_label"})
+        return config[task.id][0]
+
+    daemon.choose = choose
+    with monkeypatch.context() as patch:
+        _refuse(daemon, patch, lambda task: True)
+        daemon.tick(), daemon.tick()  # each ends after a runner that can't be started
+    before = daemon.attempts()
+    assert [(attempt.task_id, attempt.endpoint) for attempt in before] == [
+        (moved, "one"),
+        (blocked, "one"),
+    ]
+
+    for endpoints in config.values():
+        endpoints.remove("one")
+    daemon.clock.advance(60)
+    daemon.tick()
+    assert daemon.states(moved, blocked) == ["running", "failed"]
+    assert daemon.store.get_task(blocked).fail_code == "LABEL_BLOCKED"
+    *unchanged, second = daemon.attempts()
+    assert unchanged == before
+    assert (second.task_id, second.n, second.endpoint) == (moved, 2, "two")
+
+
 # Preflight
 
 
@@ -358,7 +568,7 @@ def test_a_failed_preflight_fails_the_task_for_good(daemon, capfd, caplog, check
     assert [spawned.task.id for spawned in daemon.spawner.spawns] == [second]
 
 
-@pytest.mark.parametrize("failing", ["check", "version"])
+@pytest.mark.parametrize("failing", ["choose", "check", "version"])
 def test_a_failure_while_the_daemon_stops_leaves_the_task_to_the_next_start(daemon, failing):
     first, second = daemon.add_task(), daemon.add_task()
     asked = []
@@ -476,19 +686,19 @@ def test_the_harness_version_is_read_once_for_each_dispatch(daemon):
     assert [attempt.harness_version for attempt in daemon.attempts()] == ["1.2.1", "1.2.2"]
 
 
-def test_a_version_that_changed_since_its_check_fails_the_task_for_good(daemon):
+def test_a_version_that_changed_since_the_choice_fails_the_task_for_good(daemon):
     first, second = daemon.add_task(), daemon.add_task()
     versions = iter(["1.2.3", "1.2.4", "1.2.4", "1.2.4"])
-    daemon.version = lambda: next(versions)
-    daemon.check = lambda task, path: SelfTestCheck(True, "fake", "", daemon.version())
+    daemon.tested_version = daemon.version = lambda: next(versions)
 
     daemon.tick()
 
     task = daemon.store.get_task(first)
-    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "SELFTEST_REQUIRED", "fake")
+    name = "selftest_present"
+    assert (task.state, task.fail_code, task.fail_reason) == ("failed", "SELFTEST_REQUIRED", name)
     assert daemon.audit(first) == [
         ("preflight_started", {}),
-        ("preflight_failed", {"check": "fake", "code": "SELFTEST_REQUIRED"}),
+        ("preflight_failed", {"check": name, "code": "SELFTEST_REQUIRED"}),
     ]
     daemon.assert_nothing_started()
     assert daemon.spawner.spawns == []

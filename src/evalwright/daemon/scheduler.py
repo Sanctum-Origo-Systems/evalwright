@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import fields, replace
 from typing import NamedTuple
 
+from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
@@ -38,12 +39,23 @@ _ATTEMPT_COLUMNS = ", ".join(field.name for field in fields(Attempt))
 # Ctrl-C or a closed terminal may end a check's process this long before the daemon is stopping.
 _STOP_WAIT_S = 1
 
+# data.check of what the scheduler itself refuses, as ``choose`` in security/endpoints.py names it.
+_ENDPOINT_LABEL = "endpoint_label"
+_SELFTEST_PRESENT = "selftest_present"
+
 
 class _Failure(NamedTuple):
     """Why a task didn't pass preflight. It never holds an exception's message."""
 
     code: ErrorCode
     check: str | None  # None if the error doesn't name its check
+
+
+class _Ready(NamedTuple):
+    """What a task that passed preflight runs with."""
+
+    endpoint: str  # its ID in the config
+    harness_version: str
 
 
 def _bug(error: Exception) -> _Failure:
@@ -59,11 +71,18 @@ class Scheduler:
     """Starts attempts, on a connection from ``db.connect``, already migrated.
 
     It works only while ``tick`` runs. The number of worker slots, the lease TTL and the home
-    folder are those of ``config``. ``harness_version`` is called once for each dispatch, because
-    the harness may be updated between two of them. If the self-test check looked up another
-    version, the task fails as if that check had failed. ``rng(n)`` returns ``n`` random bytes. It
-    makes the tokens as well as the attempt's ``uid``, so outside tests it must be
-    ``secrets.token_bytes``.
+    folder are those of ``config``. ``rng(n)`` returns ``n`` random bytes. It makes the tokens as
+    well as the attempt's ``uid``, so outside tests it must be ``secrets.token_bytes``.
+
+    ``choose_endpoint(task)`` returns the ID of the endpoint that the task runs on, or raises an
+    ``EvalwrightError``, whose code the failed task gets. It is called at most once for each
+    dispatch, before any check. ``endpoint_allows(id, task)`` says whether that endpoint allows the
+    task's label and class. It is called in a transaction, so it must do no I/O.
+
+    ``harness_version`` is called once for each dispatch, because the harness may be updated between
+    two of them. ``tested_version()`` is the version whose self-test the last ``choose_endpoint``
+    went by, or None if it went by none. If the two differ, the task fails with
+    ``SELFTEST_REQUIRED``.
 
     ``stops_within(seconds)`` waits until the daemon is stopping, but no longer than that, and
     returns whether it is. The loop sets it. By default it says no at once.
@@ -77,9 +96,11 @@ class Scheduler:
         preflight: Preflight,
         spawner: Spawner,
         *,
-        endpoint: str,
+        choose_endpoint: Callable[[Task], str],
+        endpoint_allows: Callable[[str, Task], bool],
         harness: str,
         harness_version: Callable[[], str],
+        tested_version: Callable[[], str | None] = lambda: None,
         rng: Callable[[int], bytes],
     ) -> None:
         scheduler = config.data["scheduler"]
@@ -90,9 +111,11 @@ class Scheduler:
         self._ttl_s = 60 * scheduler["lease_ttl_minutes"]
         self._preflight = preflight
         self._spawner = spawner
-        self._endpoint = endpoint
+        self._choose_endpoint = choose_endpoint
+        self._endpoint_allows = endpoint_allows
         self._harness = harness
         self._harness_version = harness_version
+        self._tested_version = tested_version
         self._rng = rng
         self._store = SqliteStore(conn, clock)
         self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry
@@ -106,10 +129,10 @@ class Scheduler:
         A tick ends early after a task that fails its checks or whose runner can't be started.
         The next one goes on with the next task.
 
-        Call it outside a transaction. What a check or ``harness_version`` raises fails the task,
-        unless the daemon is stopping, and is not raised here. Nor is what the spawner raises when
-        it starts a runner: one that can't be started is a lost worker, so its attempt has ended
-        and the retry rule applies.
+        Call it outside a transaction. What ``choose_endpoint``, a check or ``harness_version``
+        raises fails the task, unless the daemon is stopping, and is not raised here. Nor is what
+        the spawner raises when it starts a runner: one that can't be started is a lost worker, so
+        its attempt has ended and the retry rule applies.
         What it raises while a lease is handled is logged. An error from the database is raised.
         One while an attempt is being started leaves no attempt, and the task stays in
         ``preflight`` until the first tick of a new ``Scheduler``.
@@ -185,13 +208,17 @@ class Scheduler:
             )
             return self._store.get_task(task_id)
 
-    def _run_preflight(self, task: Task) -> str | _Failure:
-        """Run the checks and then read the harness version, outside a transaction.
+    def _run_preflight(self, task: Task) -> _Ready | _Failure:
+        """Choose the endpoint, run the checks and read the harness version, in that order.
 
-        Returns the version, or why the task can't run with it.
+        All of it is outside a transaction. The checks may ask the task's source host, so none runs
+        for a task whose class doesn't load or that has no endpoint.
         """
         try:
-            self_test = self._preflight.run(task, self._home / "tasks" / str(task.id))
+            class_spec(task.class_)
+            endpoint = self._choose_endpoint(task)
+            tested_version = self._tested_version()
+            self._preflight.run(task, self._home / "tasks" / str(task.id))
         except EvalwrightError as error:
             check = (error.data or {}).get("check")
             return _Failure(error.code, check if isinstance(check, str) else None)
@@ -201,10 +228,10 @@ class Scheduler:
             version = self._harness_version()  # it starts a process
         except Exception as error:
             return _bug(error)
-        # The harness may have updated itself since the check, such as during a slow fetch.
-        if self_test is not None and version != self_test.harness_version:
-            return _Failure(ErrorCode.SELFTEST_REQUIRED, self_test.name)
-        return version
+        # The harness may have updated itself since the choice, such as during a slow fetch.
+        if tested_version is not None and version != tested_version:
+            return _Failure(ErrorCode.SELFTEST_REQUIRED, _SELFTEST_PRESENT)
+        return _Ready(endpoint, version)
 
     def _fail(self, task_id: int, failure: _Failure) -> bool:
         """Fail the task. Returns False, or True if it was cancelled and so is left alone.
@@ -216,29 +243,34 @@ class Scheduler:
         if self.stops_within(_STOP_WAIT_S):  # outside a transaction: it waits
             return False
         with transaction(self._conn):
-            if self._cancelled(task_id):
+            if self._store.get_task(task_id).state is TaskState.CANCELLED:
                 return True
-            apply_transition(
-                self._conn,
-                at=self._clock.now(),
-                task_id=task_id,
-                expected=TaskState.PREFLIGHT,
-                new=TaskState.FAILED,
-                actor="core",
-                action="preflight_failed",
-                meta={"check": failure.check, "code": failure.code.name},
-            )
-            self._conn.execute(
-                "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
-                (failure.code.name, failure.check, task_id),
-            )
+            self._add_failure(task_id, failure)
         return False
 
-    def _start_attempt(self, task_id: int, harness_version: str) -> bool:
+    def _add_failure(self, task_id: int, failure: _Failure) -> None:
+        """Move the task from ``preflight`` to ``failed``. Committing is up to the caller."""
+        apply_transition(
+            self._conn,
+            at=self._clock.now(),
+            task_id=task_id,
+            expected=TaskState.PREFLIGHT,
+            new=TaskState.FAILED,
+            actor="core",
+            action="preflight_failed",
+            meta={"check": failure.check, "code": failure.code.name},
+        )
+        self._conn.execute(
+            "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
+            (failure.code.name, failure.check, task_id),
+        )
+
+    def _start_attempt(self, task_id: int, ready: _Ready) -> bool:
         """Add the attempt with its tokens and lease, and spawn its runner.
 
         Returns False if the runner can't be started, and True if it has been or if the task was
-        cancelled, which leaves it alone.
+        cancelled during its checks, which leaves it alone. If its label changed during them to one
+        that the chosen endpoint doesn't allow, the task fails instead: also False.
 
         This is one transaction. If the runner can't be started, or its start time can't be read,
         the same transaction ends the attempt as ``worker_lost``, without a lease. After any other
@@ -253,10 +285,14 @@ class Scheduler:
         pid = None
         try:
             with transaction(self._conn):
-                if self._cancelled(task_id):
+                task = self._store.get_task(task_id)
+                if task.state is TaskState.CANCELLED:
                     return True
+                if not self._endpoint_allows(ready.endpoint, task):
+                    self._add_failure(task_id, _Failure(ErrorCode.LABEL_BLOCKED, _ENDPOINT_LABEL))
+                    return False
                 now = self._clock.now()
-                attempt = self._add_attempt(task_id, harness_version, now)
+                attempt = self._add_attempt(task_id, ready, now)
                 runner_token, bridge_token = issue_tokens_in(
                     self._conn, task_id, attempt.id, at=now, rng=self._rng
                 )
@@ -319,11 +355,7 @@ class Scheduler:
         )
         self._leases.retry_or_fail(task, FailReason.WORKER_LOST)
 
-    def _cancelled(self, task_id: int) -> bool:
-        """Whether the user cancelled the task while its checks ran."""
-        return self._store.get_task(task_id).state is TaskState.CANCELLED
-
-    def _add_attempt(self, task_id: int, harness_version: str, now: int) -> Attempt:
+    def _add_attempt(self, task_id: int, ready: _Ready, now: int) -> Attempt:
         uid = new_ulid(now * 1000, self._rng)
         [row] = self._conn.execute(
             "INSERT INTO attempts (uid, task_id, n, endpoint, harness, harness_version, state, "
@@ -334,9 +366,9 @@ class Scheduler:
             {
                 "uid": uid,
                 "task_id": task_id,
-                "endpoint": self._endpoint,
+                "endpoint": ready.endpoint,
                 "harness": self._harness,
-                "harness_version": harness_version,
+                "harness_version": ready.harness_version,
                 "state": AttemptState.RUNNING,
                 "started_at": now,
                 "evidence_dir": str(self._home / "evidence" / uid),

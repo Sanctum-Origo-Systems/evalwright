@@ -58,13 +58,23 @@ class ReviewHarness(FakeHarness):
         return super().policy_hash(tools, sandbox)
 
 
-def pass_self_test(store: SqliteStore, config, version: str = "1.2.3") -> None:
-    """Record a passing self-test of ``ReviewHarness`` for the config's first endpoint."""
-    endpoint = config.data["endpoints"][0]
+def pass_self_test(
+    store: SqliteStore,
+    config,
+    version: str = "1.2.3",
+    *,
+    index: int = 0,
+    report: SelfTestReport = PASSING,
+) -> None:
+    """Record a passing self-test of ``ReviewHarness`` for the config's endpoint at ``index``.
+
+    With another ``report``, record that one.
+    """
+    endpoint = config.data["endpoints"][index]
     policy_hash = ReviewHarness().policy_hash(class_spec("mr_review").allowed_tools, False)
     settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
     key = (endpoint["id"], version, policy_hash, endpoint["auth"], settings)
-    selftests.record(store, *key, PASSING, None, home=config.home)
+    selftests.record(store, *key, report, None, home=config.home)
 
 
 def _block(self, url, dest):
