@@ -46,7 +46,7 @@ def _run(argv: list[str], stdin: bytes):
 
 
 def _ctx(home: Path, **changes: object) -> DoctorContext:
-    """A context in which every check passes, if ``home`` is 0700, with ``changes``."""
+    """A context in which every base check passes, if ``home`` is 0700, with ``changes``."""
     fields = {
         "config": None if "config" in changes else load(home),
         "home": home,
@@ -89,11 +89,18 @@ def test_the_checks_are_listed_in_order():
         "no_inet_listener",
         "lease_stuck",
         "sweep_job",
+        "harness_installed",
+        "harness_version",
+        "sandbox_prereqs",
+        "selftest",
     ]
 
 
-def test_a_healthy_home_passes_every_check_but_the_skipped_one(short_tmp):
-    ctx = _ctx(short_tmp)
+def test_a_healthy_home_passes_every_check_but_the_skipped_ones(short_tmp):
+    (short_tmp / "config.yaml").write_text("harness: {claude_code: {tested_version: 1.2.3}}")
+    version = subprocess.CompletedProcess([], 0, b"1.2.3 (Claude Code)\n", b"")
+    tools = _which("uv", "git", "ssh", "claude", "bwrap", "socat")
+    ctx = _ctx(short_tmp, which=tools, run=lambda argv, stdin: version)
     no_match = subprocess.CompletedProcess([], 1, b"", b"")
     inside = DaemonContext(
         db_path=short_tmp / "evalwright.db",
@@ -104,7 +111,10 @@ def test_a_healthy_home_passes_every_check_but_the_skipped_one(short_tmp):
     with serve(short_tmp, doctor=inside):
         results = [check(ctx) for check in CHECKS.values()]
     assert [result.name for result in results] == list(CHECKS)
-    assert results[:-1] == [CheckResult(name, Status.PASS, "") for name in list(CHECKS)[:-1]]
+    skipped = [result.name for result in results if result.status == Status.SKIP]
+    assert skipped == ["sweep_job", "selftest"]
+    others = [result for result in results if result.name not in skipped]
+    assert others == [CheckResult(result.name, Status.PASS, "") for result in others]
 
 
 def test_the_statuses_are_the_four_words():
