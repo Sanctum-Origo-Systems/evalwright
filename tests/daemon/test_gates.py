@@ -22,7 +22,13 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon import gates
-from evalwright.daemon.gates import decide, files_match, gate_artifacts, verify_stored
+from evalwright.daemon.gates import (
+    decide,
+    files_match,
+    gate_artifacts,
+    list_gates,
+    verify_stored,
+)
 from evalwright.security import signing
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
@@ -1319,6 +1325,33 @@ def test_a_tampered_decision_on_a_purged_task_only_marks_the_gate(conn, store, c
     assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
 
 
+def verify_in_a_list(
+    store: HomeStore, clock: FakeClock, public_key: str, gate_id: int, *, home: Path
+) -> bool:
+    """``verify_stored`` as ``gate.list`` does it. Only a gate whose decision holds isn't listed."""
+    listed = list_gates(store, clock, public_key, {}, home=home)["gates"]
+    return gate_id not in [entry["gate_id"] for entry in listed]
+
+
+@pytest.fixture(params=["alone", "in a list"])
+def each_way(request, monkeypatch) -> None:
+    """Run the test twice: a list reads the later decisions of all gates at once."""
+    if request.param == "in a list":
+        monkeypatch.setitem(globals(), "verify_stored", verify_in_a_list)
+
+
+def reject_a_change(
+    store: HomeStore, clock: FakeClock, signer: Signer, gate: tuple[int, int]
+) -> None:
+    """Change the draft of an accepted gate, and reject that once the change is found."""
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    assert verify(store, clock, signer, gate) is False
+    signed = hashes(FILES | {"review.md": CHANGED})
+    values = {"nonce": OTHER_NONCE, "decision": "rejected", "artifacts": signed}
+    submit(store, clock, signer, signer.payload(gate, **values))
+    assert_holds(store, clock, signer, gate)
+
+
 def put_back_the_first(
     store: HomeStore, clock: FakeClock, signer: Signer, first: Signer | None = None
 ) -> tuple[tuple[int, int], int]:
@@ -1328,16 +1361,9 @@ def put_back_the_first(
     the rejection.
     """
     gate = decided_gate(store, clock, first or signer)
-    draft = store.artifacts(gate) / "review.md"
-    draft.write_bytes(CHANGED)
-    assert verify(store, clock, signer, gate) is False
-    signed = hashes(FILES | {"review.md": CHANGED})
-    values = {"nonce": OTHER_NONCE, "decision": "rejected", "artifacts": signed}
-    submit(store, clock, signer, signer.payload(gate, **values))
-    assert_holds(store, clock, signer, gate)
-
+    reject_a_change(store, clock, signer, gate)
     accepted, rejected = (approval["id"] for approval in rows(store.conn, "approvals"))
-    draft.write_bytes(FILES["review.md"])
+    (store.artifacts(gate) / "review.md").write_bytes(FILES["review.md"])
     tamper(store.conn, "gates", gate[0], approval_id=accepted)
     return gate, rejected
 
@@ -1376,6 +1402,7 @@ HIDE = {
 }
 
 
+@pytest.mark.usefixtures("each_way")
 @pytest.mark.parametrize("hide", HIDE.values(), ids=HIDE)
 def test_an_older_decision_that_is_put_back_reopens_the_task(conn, store, clock, signer, hide):
     gate, rejected = put_back_the_first(store, clock, signer)
@@ -1386,6 +1413,7 @@ def test_an_older_decision_that_is_put_back_reopens_the_task(conn, store, clock,
     assert_holds(store, clock, signer, gate)
 
 
+@pytest.mark.usefixtures("each_way")
 def test_a_later_decision_is_found_without_the_audit_log(conn, store, clock, signer):
     gate, _ = put_back_the_first(store, clock, signer)
     delete_audit(conn)
@@ -1397,12 +1425,14 @@ def test_an_older_decision_by_another_key_stays_unverified(store, clock, signer)
     assert_unverified(store, clock, signer.public_key, gate)
 
 
+@pytest.mark.usefixtures("each_way")
 def test_a_decision_without_an_audit_row_holds(conn, store, clock, signer):
     gate = decided_gate(store, clock, signer)
     delete_audit(conn)
     assert_holds(store, clock, signer, gate)
 
 
+@pytest.mark.usefixtures("each_way")
 def test_a_later_decision_on_another_gate_changes_nothing(store, clock, signer):
     gate = decided_gate(store, clock, signer)
     other = decided_gate(store, clock, signer, nonce=OTHER_NONCE)
@@ -1410,6 +1440,7 @@ def test_a_later_decision_on_another_gate_changes_nothing(store, clock, signer):
     assert_holds(store, clock, signer, other)
 
 
+@pytest.mark.usefixtures("each_way")
 def test_a_later_approval_of_another_kind_changes_nothing(conn, store, clock, signer):
     gate = decided_gate(store, clock, signer)
     payload = signer.payload(gate, kind="label_change", nonce=OTHER_NONCE)
@@ -1430,6 +1461,7 @@ NO_GATE = {
 every_text_without_a_gate = pytest.mark.parametrize("text", NO_GATE.values(), ids=NO_GATE)
 
 
+@pytest.mark.usefixtures("each_way")
 @every_text_without_a_gate
 def test_a_later_row_that_names_no_gate_changes_nothing(conn, store, clock, signer, text):
     gate = decided_gate(store, clock, signer)
@@ -1439,6 +1471,7 @@ def test_a_later_row_that_names_no_gate_changes_nothing(conn, store, clock, sign
     assert snapshot(conn, "gates", "tasks", "audit") == before
 
 
+@pytest.mark.usefixtures("each_way")
 @every_text_without_a_gate
 def test_an_audit_row_that_names_no_gate_is_passed_over(conn, store, clock, signer, text):
     """The row of the rejection, which is before it, still counts as the gate's newest."""
@@ -1452,6 +1485,48 @@ def test_an_audit_row_that_names_no_gate_is_passed_over(conn, store, clock, sign
         )
     assert verify(store, clock, signer, gate) is False
     assert gate_row(conn, gate)["status"] == "tampered"
+
+
+def test_a_decision_made_during_a_list_is_not_reopened(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+
+    class Meanwhile(FakeClock):
+        """``verify_stored`` asks for the time after the list has read the newest decisions."""
+
+        asked = False
+
+        def now(self) -> int:
+            if not self.asked:
+                self.asked = True
+                reject_a_change(store, clock, signer, gate)
+            return super().now()
+
+    meanwhile = Meanwhile(NOW)
+    listed = list_gates(store, meanwhile, signer.public_key, {}, home=store.home)
+    assert meanwhile.asked
+    assert listed == {"gates": []}
+    assert_holds(store, clock, signer, gate)
+
+
+def test_the_work_of_a_list_does_not_grow_with_the_square_of_the_decisions(
+    conn, store, clock, signer
+):
+    """Counted in steps of SQLite, which are the same on every machine."""
+    decided, counts = 0, []
+    for total in (50, 200):
+        while decided < total:
+            decided += 1
+            decided_gate(store, clock, signer, nonce=f"{decided:032x}")
+        steps = []
+        conn.set_progress_handler(lambda steps=steps: steps.append(1), 10)
+        try:
+            listed = list_gates(store, clock, signer.public_key, {}, home=store.home)
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert listed == {"gates": []}
+        counts.append(len(steps))
+    few, many = counts
+    assert 0 < many < 8 * few  # 4 times the decisions
 
 
 def replace_with_a_link(artifacts: Path) -> None:
