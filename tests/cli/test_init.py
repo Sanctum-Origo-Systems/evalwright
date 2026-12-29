@@ -251,18 +251,29 @@ def test_a_config_of_the_users_own_keeps_its_version(short_tmp):
     assert claude.calls == 0
 
 
-def test_by_default_the_version_is_that_of_claude_on_path(short_tmp, monkeypatch):
+@pytest.mark.parametrize(
+    ("printed", "version"),
+    [
+        (f"{VERSION} (Claude Code)\n", VERSION),
+        ("claude 9.9.9.1234 (Example Build, channel stable)\n", "9.9.9.1234"),
+    ],
+)
+def test_by_default_the_version_is_that_of_claude_on_path(
+    short_tmp, monkeypatch, capsys, printed, version
+):
     calls = []
 
     def run(argv, **options):
         calls.append(argv)
-        return subprocess.CompletedProcess(argv, 0, f"{VERSION} (Claude Code)\n".encode(), b"")
+        return subprocess.CompletedProcess(argv, 0, printed.encode(), b"")
 
     monkeypatch.setattr(subprocess, "run", run)
     home = short_tmp / "h"
     assert main(["--home", str(home), "init"], platform="linux", tty=_user()) == 0
     assert calls == [["claude", "--version"]]
-    assert _tested_version(home) == VERSION
+    assert _tested_version(home) == version
+    out = capsys.readouterr().out.splitlines()
+    assert f"config.yaml: created, for Claude Code {version}" in out
 
 
 def test_database_has_the_migrated_schema(short_tmp):

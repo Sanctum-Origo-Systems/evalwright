@@ -17,6 +17,7 @@ from evalwright.adapters.claude_stream import (
     StreamTrajectory,
     read_usage,
     to_trajectory,
+    version_in,
 )
 from evalwright.core.errors import ErrorCode
 
@@ -599,6 +600,46 @@ def test_without_a_final_result_nothing_is_reported(usage, tmp_path):
 def test_the_model_of_several_is_the_one_the_run_was_started_with(usage, used, model):
     result = {**FULL_RESULT, "modelUsage": dict.fromkeys(used, {})}
     assert usage({**INIT, "model": "model-b"}, result)["model"] == model
+
+
+# What `claude --version` prints
+
+NAMED_VERSION = "claude 9.9.9.1234 (Example Build, channel stable)\n"
+
+
+@pytest.mark.parametrize(
+    ("output", "version"),
+    [
+        (NAMED_VERSION, "9.9.9.1234"),
+        ("claude   9.9.9.1234\n", "9.9.9.1234"),
+        ("9.9.9.1234 (Example Build, channel stable)", "9.9.9.1234"),
+        ("2.1.358 (Claude Code)", "2.1.358"),
+        ("2.1.358", "2.1.358"),
+        ("claude 2.1.358-beta.1+x", "2.1.358-beta.1+x"),
+    ],
+)
+def test_the_version_is_read_alone_with_or_without_the_name_before_it(output, version):
+    assert version_in(output) == version
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "claude",
+        "claude unknown",
+        "claude (Example Build 7.8.9)",
+        "claude: node 18.0.0 not found",
+        "claude9.9.9",
+        "claude\n9.9.9",
+        "Node 18.0.0 is deprecated",
+        f"Node 18.0.0 is deprecated\n{NAMED_VERSION}",
+        "Proxy 192.0.2.10 in use",
+        f"Proxy 192.0.2.10 in use\n{NAMED_VERSION}",
+    ],
+)
+def test_a_number_after_anything_but_the_name_is_no_version(output):
+    assert version_in(output) is None
 
 
 # Unknown input
