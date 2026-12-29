@@ -112,13 +112,6 @@ def test_canonical_of_another_url_raises_without_the_url(driver):
     assert PROJECT not in str(caught.value)
 
 
-def test_nothing_is_fetched_yet(driver, started, tmp_path):
-    with pytest.raises(NotImplementedError):
-        driver.fetch(URL, tmp_path / "work")
-    assert started == []
-    assert not (tmp_path / "work").exists()
-
-
 # Login
 
 
