@@ -8,6 +8,7 @@ import errno
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -28,6 +29,18 @@ _STATUS = (
     "FROM tasks"
 )
 
+# The rule "Clock" of SPEC.md#retention, in seconds.
+_STEP_S = 14 * 86_400  # more than this from one audit row to the next is a step of the clock
+_HOLD_S = 20 * 3_600  # nothing is deleted for this long after a step
+_AHEAD_S = 86_400  # a newest row further ahead than this shows that the clock was set back
+
+# The newest step that isn't in the future: when it was, and its size. ``seq`` has no gaps.
+_NEWEST_STEP = (
+    "SELECT this.at, this.at - before.at FROM audit AS this "
+    "JOIN audit AS before ON before.seq = this.seq - 1 "
+    "WHERE this.at - before.at > ? AND this.at <= ? ORDER BY this.seq DESC LIMIT 1"
+)
+
 
 @dataclass(frozen=True)
 class Swept:
@@ -43,6 +56,25 @@ class SweepResult:
     """What one sweep did, or would do."""
 
     swept: tuple[Swept, ...]  # in the order of the plan
+    held_until: int | None = None  # in Unix seconds: until then a step of the clock holds it all
+
+
+@dataclass(frozen=True)
+class _Hold:
+    """Nothing is deleted before ``until``, because the clock went ahead by ``step`` seconds."""
+
+    until: int
+    step: int
+
+
+@dataclass(frozen=True)
+class _Due:
+    """What is due at ``now``, and what the audit log says about the clock."""
+
+    now: int
+    deletions: tuple[Deletion, ...]
+    hold: _Hold | None  # None too if nothing is due
+    unrecorded: bool  # the clock was set, and the audit log needs a row that shows it
 
 
 def read_snapshot(conn: sqlite3.Connection, home: Path) -> Snapshot:
@@ -102,40 +134,92 @@ class Sweep:
         self._turn = threading.Lock()
 
     def planned(self, conn: sqlite3.Connection) -> SweepResult:
-        """What ``run`` would do now. Changes nothing, and doesn't wait for a ``run``."""
-        now = self._clock.now()
+        """What ``run`` would do now. Changes nothing, and doesn't wait for a ``run``.
+
+        With a ``held_until``, ``swept`` is what is due and has to wait.
+        """
         with _open_home(self._home) as home:
-            deletions = plan(_snapshot(conn, home), self._retention, now)
+            snapshot = _snapshot(conn, home)
+            with _reading(conn):
+                due = self._due(conn, snapshot)
             return SweepResult(
                 swept=tuple(
                     Swept(deletion, self._sizes(home, deletion), (False,) * len(deletion.paths))
-                    for deletion in deletions
-                )
+                    for deletion in due.deletions
+                ),
+                held_until=due.hold.until if due.hold else None,
             )
 
     def run(self, conn: sqlite3.Connection) -> SweepResult:
         """Delete what is due now. A task that is no longer due when its turn comes is left out.
+
+        For 20 hours after a step of the clock it deletes nothing, gives their end as
+        ``held_until`` and logs it.
 
         A second call from another thread waits for the first. What can't be deleted is logged, and
         the sweep goes on. Raises ``sqlite3.Error``, which ends the sweep: nothing is deleted
         without its audit row. Raises ``OSError`` as ``read_snapshot`` does, deleting nothing.
         """
         with self._turn, _open_home(self._home) as home:
-            # The only reading, so that a clock that is set meanwhile makes nothing else due.
-            now = self._clock.now()
             snapshot = _snapshot(conn, home)
+            with transaction(conn):
+                due = self._due(conn, snapshot)
+                if due.unrecorded:
+                    append_audit(
+                        conn,
+                        at=due.now,
+                        task_id=None,
+                        actor="sweep",
+                        action="refused",
+                        meta={"reason": "clock_step"},
+                    )
+            if due.hold is not None:
+                until = time.strftime("%Y-%m-%d %H:%M", time.localtime(due.hold.until))
+                days = due.hold.step // 86_400
+                log(
+                    f"nothing is deleted before {until}: "
+                    f"the clock went ahead by {days} days, check it"
+                )
+                return SweepResult(swept=(), held_until=due.hold.until)
+
             tasks = {task.id: task for task in snapshot.tasks}
             swept = []
-            for deletion in plan(snapshot, self._retention, now):
+            for deletion in due.deletions:
                 if self._stopping():
                     break
                 sizes = self._sizes(home, deletion)
-                if self._record(conn, tasks[deletion.task_id], deletion.kind, sum(sizes), now):
+                if self._record(conn, tasks[deletion.task_id], deletion.kind, sum(sizes), due.now):
                     failed = tuple(
                         not self._remove(home, deletion, path) for path in deletion.paths
                     )
                     swept.append(Swept(deletion, sizes, failed))
             return SweepResult(swept=tuple(swept))
+
+    def _due(self, conn: sqlite3.Connection, snapshot: Snapshot) -> _Due:
+        """Read the clock and the audit log, in the transaction that the caller has opened."""
+        newest = conn.execute("SELECT at FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+        # The only reading of a sweep, so that a clock that is set meanwhile makes nothing else due.
+        # It comes after the first query, which fixes the rows that are seen. The other way round, a
+        # row written in between would look like one of the future, and a step there holds nothing.
+        now = self._clock.now()
+        deletions = plan(snapshot, self._retention, now)
+        if newest is None:
+            return _Due(now, deletions, hold=None, unrecorded=False)
+
+        (newest_at,) = newest
+        was_set_back = newest_at - now > _AHEAD_S
+        if not deletions:
+            return _Due(now, deletions, hold=None, unrecorded=was_set_back)
+        if now - newest_at > _STEP_S:
+            hold = _Hold(until=now + _HOLD_S, step=now - newest_at)
+            return _Due(now, deletions, hold, unrecorded=True)
+        hold = None
+        step = conn.execute(_NEWEST_STEP, (_STEP_S, now)).fetchone()
+        if step is not None:
+            at, size = step
+            if now < at + _HOLD_S:
+                hold = _Hold(until=at + _HOLD_S, step=size)
+        return _Due(now, deletions, hold, unrecorded=was_set_back)
 
     def _record(
         self, conn: sqlite3.Connection, task: TaskFolders, kind: str, size: int, now: int
