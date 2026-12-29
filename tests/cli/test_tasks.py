@@ -497,6 +497,24 @@ def test_show_prints_the_gate_status(short_tmp, daemon, run):
 
 
 @pytest.mark.parametrize(
+    ("gate", "status"),
+    [("decided", "unverified"), ("tampered", "tampered")],  # the config has no key
+)
+def test_show_prints_a_decision_that_is_not_intact_in_capitals(
+    short_tmp, daemon, run, gate, status
+):
+    _insert_ended_task(daemon, 40, state="done", gate=gate)
+    code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert f"  gate_status: {status.upper()}" in out.splitlines()
+    assert "made again" not in out
+
+    code, out, err = run(*SHOW, "--json", "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["gate_status"] == status
+
+
+@pytest.mark.parametrize(
     ("gate", "decide"),
     [("open", "then decide"), ("tampered", "the decision has to be made again")],
 )
@@ -517,6 +535,7 @@ def test_show_ends_with_how_to_decide_on_a_waiting_task(short_tmp, daemon, run, 
         ("running", None),
         ("done", "decided"),
         ("done", "tampered"),  # it was purged, so it takes no new decision
+        ("done", "unverified"),  # it needs none if the right key comes back
         ("failed", None),
         ("cancelled", "closed"),
     ],

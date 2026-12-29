@@ -277,8 +277,8 @@ def test_every_part_of_the_answer_is_from_the_same_moment(daemon):
 
     with closing(db.connect(daemon.config.db_path())) as reader:
         reader.set_trace_callback(write_before_the_attempts_are_read)
-        before = show_task(reader, {"task_id": task_id}, {})
-        after = show_task(reader, {"task_id": task_id}, {})
+        before = show_task(reader, {"task_id": task_id}, {}, public_key="")
+        after = show_task(reader, {"task_id": task_id}, {}, public_key="")
 
     assert (before["state"], before["attempts"]) == ("queued", [])
     assert (after["state"], len(after["attempts"])) == ("running", 1)
@@ -299,6 +299,27 @@ def test_a_newer_gate_does_not_hide_a_tampered_one(daemon):
     _add_gate(daemon, task_id, attempt_id, "tampered")
     _add_gate(daemon, task_id, attempt_id, "open")
     assert _show(daemon, task_id)["gate_status"] == "tampered"
+
+
+@pytest.mark.parametrize(
+    ("statuses", "shown"),
+    [
+        (["decided"], "unverified"),
+        (["decided", "open"], "unverified"),
+        (["decided", "tampered"], "tampered"),
+        (["tampered", "decided"], "tampered"),
+    ],
+    ids=str,
+)
+def test_without_a_key_a_decided_gate_is_unverified(daemon, statuses, shown):
+    """No newer gate hides it, but a tampered one matters more."""
+    task_id = _add(daemon)
+    attempt_id = _add_attempt(daemon, task_id, state="ok", terminal_reason="ok")
+    for status in statuses:
+        _add_gate(daemon, task_id, attempt_id, status)
+    assert _show(daemon, task_id)["gate_status"] == shown
+    stored = daemon.conn.execute("SELECT status FROM gates ORDER BY id").fetchall()
+    assert stored == [(status,) for status in statuses]
 
 
 def test_it_shows_why_a_task_failed(daemon):

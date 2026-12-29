@@ -66,11 +66,15 @@ def keys(tmp_path_factory):
 @pytest.fixture
 def daemon(short_tmp, keys):
     """A daemon with the owner's public key in its config, as ``evalwright init`` leaves it."""
-    public_key = keys.public_key()
-    key = {"key_id": _key_id(public_key), "public_key": public_key}
-    (short_tmp / "config.yaml").write_text(json.dumps({"signing": key}))
+    _configure(short_tmp, keys.public_key())
     with serve(short_tmp) as running:
         yield running
+
+
+def _configure(home, public_key, key_id=None):
+    """Write the config of ``home``. A daemon that is serving doesn't read it again."""
+    key = {"key_id": key_id or _key_id(public_key), "public_key": public_key}
+    (home / "config.yaml").write_text(json.dumps({"signing": key}))
 
 
 def _key_id(public_key):
@@ -563,6 +567,112 @@ def test_a_done_fixture_task_is_not_tampered(daemon):
     assert _show(daemon, (None, real)) == ("done", None, "tampered")
 
 
+# Decisions that can't be checked
+
+
+def _change_letter(public_key, to):
+    return public_key[:20] + to + public_key[21:]
+
+
+# What the config can have instead of the owner's public key, made from that one.
+WRONG_KEYS = {
+    "another key": lambda right: "ed25519:" + base64.b64encode(b"\1" * 32).decode("ascii"),
+    "none": lambda right: "",
+    "a wrong letter": lambda right: _change_letter(right, "B" if right[20] == "A" else "A"),
+    "a wrong character": lambda right: _change_letter(right, "*"),
+    "cut": lambda right: right[:-4],
+}
+
+
+@pytest.mark.parametrize("wrong", WRONG_KEYS.values(), ids=WRONG_KEYS)
+def test_a_wrong_key_in_the_config_reopens_nothing(short_tmp, keys, wrong):
+    right = keys.public_key()
+    _configure(short_tmp, right)
+    with serve(short_tmp) as daemon:
+        decided = [
+            _decided(daemon, keys, decision=decision)
+            for decision in ("accepted", "edited", "rejected")
+        ]
+        waiting = _add_gate(daemon)
+        before = _rows(daemon, *TABLES, "audit")
+
+    # The config's key_id stays that of the owner: only the public key counts.
+    _configure(short_tmp, wrong(right), key_id=_key_id(right))
+    with serve(short_tmp) as daemon:
+        for _ in range(2):
+            unverified = [_entry(gate, "unverified") for gate in decided]
+            assert _list(daemon) == [*unverified, _entry(waiting)]
+            for gate in decided:
+                assert _show(daemon, gate) == ("done", NOW, "unverified")
+        assert _rows(daemon, *TABLES, "audit") == before
+
+    _configure(short_tmp, right)
+    with serve(short_tmp) as daemon:
+        assert _list(daemon) == [_entry(waiting)]
+        for gate in decided:
+            assert _show(daemon, gate) == ("done", NOW, "decided")
+        assert _rows(daemon, *TABLES, "audit") == before
+
+
+def test_a_wrong_key_id_in_the_config_does_not_matter(short_tmp, keys):
+    _configure(short_tmp, keys.public_key(), key_id="0" * 16)
+    with serve(short_tmp) as daemon:
+        gate = _decided(daemon, keys)
+        assert _list(daemon) == []
+        assert _show(daemon, gate) == ("done", NOW, "decided")
+
+
+@pytest.mark.parametrize("first", ["gate.list", "task.show"])
+def test_a_changed_key_id_is_unverified_and_nothing_is_written(daemon, keys, first):
+    kept, gate = _decided(daemon, keys, decision="rejected"), _decided(daemon, keys)
+    _write(daemon, "UPDATE approvals SET key_id = ? WHERE decision = 'accepted'", "0" * 16)
+    before = _rows(daemon, *TABLES, "audit")
+
+    for method in (first, "gate.list", "task.show"):
+        if method == "gate.list":
+            assert _list(daemon) == [_entry(gate, "unverified")]
+        else:
+            assert _show(daemon, gate) == ("done", NOW, "unverified")
+    assert _show(daemon, kept) == ("done", NOW, "decided")
+    assert _rows(daemon, *TABLES, "audit") == before
+
+
+@pytest.mark.parametrize("decision", ["accepted", "edited", "rejected"])
+def test_another_key_can_decide_again_and_the_task_stays_done(short_tmp, keys, decision):
+    _configure(short_tmp, keys.public_key())
+    with serve(short_tmp) as daemon:
+        gate, purged = _decided(daemon, keys), _decided(daemon, keys)
+        _purge(daemon, purged)
+
+    other = _key_store(short_tmp / "other")
+    _configure(short_tmp, other.public_key())
+    with serve(short_tmp) as daemon:
+        daemon.nonces = 10  # those of the first daemon are used
+        daemon.clock.advance(60)
+
+        _decide(daemon, other, gate, decision=decision)
+
+        assert _show(daemon, gate) == ("done", NOW, "decided")
+        assert _list(daemon) == [_entry(purged, "unverified")]
+        assert len(_events(daemon, "gate_decided")) == 3
+        assert _events(daemon, "gate_tampered") == []
+        for refused in (gate, purged):
+            params = _signed(other, _payload(daemon, other, refused))
+            _refused(daemon, INVALID_STATE, "invalid_state", **params)
+
+
+def test_a_tampered_gate_stays_so_with_a_wrong_key(short_tmp, keys):
+    _configure(short_tmp, keys.public_key())
+    with serve(short_tmp) as daemon:
+        gate = _decided(daemon, keys)
+        _tamper(daemon)
+        assert _list(daemon) == [_entry(gate, "tampered")]
+    _configure(short_tmp, "")
+    with serve(short_tmp) as daemon:
+        assert _list(daemon) == [_entry(gate, "tampered")]
+        assert _show(daemon, gate) == ("waiting_gate", None, "tampered")
+
+
 # What a verification can run into
 
 
@@ -780,6 +890,17 @@ def test_a_damaged_row_does_not_hide_the_other_gates(daemon, keys, capsys, colum
 
     _decide(daemon, keys, other)
     assert _list(daemon) == [_entry(gate, status, {})]
+
+
+@pytest.mark.parametrize("column", ["evidence_files.sha256", "tasks.state"])
+def test_a_damaged_row_does_not_hide_that_a_decision_is_unverified(daemon, keys, column):
+    gate = _decided(daemon, keys)
+    _write(daemon, "UPDATE approvals SET key_id = ?", "0" * 16)
+    _damage(daemon, column, gate[1])
+    before = _rows(daemon, *TABLES, "evidence_files", "audit")
+    assert _list(daemon) == [_entry(gate, "unverified", {})]
+    assert _rows(daemon, *TABLES, "evidence_files", "audit") == before
+    _refused(daemon, INVALID_STATE, "invalid_state", **_signed(keys, _payload(daemon, keys, gate)))
 
 
 def test_a_changed_file_is_still_found_when_the_state_is_damaged(daemon, keys):

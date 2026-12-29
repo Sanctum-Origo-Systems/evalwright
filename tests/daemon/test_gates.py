@@ -972,7 +972,7 @@ def test_a_changed_signature_reopens_the_task(conn, store, clock, signer, index,
     assert_tampered(store, clock, signer, gate)
 
 
-@pytest.mark.parametrize("column", ["payload", "signature", "key_id", "nonce", "note_sha256"])
+@pytest.mark.parametrize("column", ["payload", "signature", "nonce", "note_sha256"])
 def test_a_column_that_is_not_utf_8_reopens_the_task(conn, store, clock, signer, column):
     """Python can't read such a text, so this puts it back before it looks at the rows."""
     gate = decided_gate(store, clock, signer)
@@ -1011,7 +1011,6 @@ def test_a_tampered_gate_stays_so_when_the_change_is_undone(conn, store, clock, 
         ("note_sha256", "f" * 64),
         ("note_sha256", None),
         ("nonce", OTHER_NONCE),
-        ("key_id", "0" * 16),
     ],
 )
 def test_a_changed_approval_column_reopens_the_task(conn, store, clock, signer, column, value):
@@ -1123,9 +1122,172 @@ def test_a_stored_id_that_is_a_float_does_not_match(conn, store, clock, signer, 
     assert_tampered(store, clock, signer, gate)
 
 
-def test_another_public_key_reopens_the_task(store, clock, signer):
+def test_a_payload_that_names_another_key_than_its_row_reopens_the_task(conn, store, clock, signer):
+    """The row's ``key_id`` is the configured one, so the decision is checked."""
     gate = decided_gate(store, clock, signer)
-    assert_tampered(store, clock, Signer(), gate)
+    swap_approval(conn, signer, signer.payload(gate, key_id=Signer().key_id))
+    assert_tampered(store, clock, signer, gate)
+
+
+def another_letter(public_key: str) -> str:
+    return change_byte(public_key, 20, "B" if public_key[20] == "A" else "A")
+
+
+# What the config can have instead of the key that signed, made from that one.
+WRONG_KEYS = {
+    "another key": lambda right: Signer().public_key,
+    "another letter": another_letter,
+    "none": lambda right: "",
+    "no prefix": lambda right: right.removeprefix("ed25519:"),
+    "not base64": lambda right: change_byte(right, 20, "*"),
+    "not ASCII": lambda right: change_byte(right, 20, "\u00e9"),
+    "too short": lambda right: right[:-4],
+    "too long": lambda right: right.replace("ed25519:", "ed25519:AAAA"),
+}
+every_wrong_key = pytest.mark.parametrize("wrong", WRONG_KEYS.values(), ids=WRONG_KEYS)
+
+
+def assert_unverified(
+    store: HomeStore, clock: FakeClock, public_key: str, gate: tuple[int, int]
+) -> None:
+    """Check that the stored decision doesn't count as intact and that nothing is written."""
+    before = snapshot(store.conn, *TABLES, "audit")
+    assert verify_stored(store, clock, public_key, gate[0], home=store.home) is False
+    assert not store.conn.in_transaction
+    assert snapshot(store.conn, *TABLES, "audit") == before
+
+
+@every_wrong_key
+@pytest.mark.parametrize("purged", [False, True])
+def test_a_wrong_key_changes_nothing_and_the_right_one_verifies_again(
+    store, clock, signer, wrong, purged
+):
+    gate = decided_gate(store, clock, signer)
+    if purged:
+        mark_purged(store, gate)
+    assert_unverified(store, clock, wrong(signer.public_key), gate)
+    assert_holds(store, clock, signer, gate)
+
+
+@every_wrong_key
+def test_a_tampered_decision_is_only_found_with_the_right_key(store, clock, signer, wrong):
+    gate = decided_gate(store, clock, signer)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    assert_unverified(store, clock, wrong(signer.public_key), gate)
+    assert_tampered(store, clock, signer, gate)
+
+
+@pytest.mark.parametrize("value", ["0" * 16, ""])
+def test_a_changed_key_id_is_unverified(conn, store, clock, signer, value):
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    tamper(conn, "approvals", approval["id"], key_id=value)
+    assert_unverified(store, clock, signer.public_key, gate)
+    tamper(conn, "approvals", approval["id"], key_id=approval["key_id"])
+    assert_holds(store, clock, signer, gate)
+
+
+def test_a_key_id_that_is_not_utf_8_is_unverified(conn, store, clock, signer):
+    """Python can't read such a text, so this puts it back before it looks at the rows."""
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    before = snapshot(conn, *TABLES, "audit")
+    with transaction(conn):
+        conn.execute("UPDATE approvals SET key_id = CAST(x'ff' || substr(key_id, 2) AS TEXT)")
+
+    assert verify(store, clock, signer, gate) is False
+
+    tamper(conn, "approvals", approval["id"], key_id=approval["key_id"])
+    assert snapshot(conn, *TABLES, "audit") == before
+
+
+def test_without_a_valid_key_a_missing_approval_is_unverified_too(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    tamper(conn, "gates", gate[0], approval_id=None)
+    assert_unverified(store, clock, "", gate)
+    assert_tampered(store, clock, signer, gate)
+
+
+@pytest.mark.parametrize("decision", DECISIONS)
+def test_a_new_key_can_decide_again_on_an_unverified_gate(conn, store, clock, signer, decision):
+    gate = decided_gate(store, clock, signer)
+    [first], [task], audit = (rows(conn, table) for table in ("approvals", "tasks", "audit"))
+    owner = Signer()
+    clock.advance(60)
+
+    payload = owner.payload(gate, nonce=OTHER_NONCE, ts=clock.now(), decision=decision)
+    submit(store, clock, owner, payload)
+
+    [kept, second] = rows(conn, "approvals")
+    assert kept == first
+    assert (second["key_id"], second["decision"]) == (owner.key_id, decision)
+    decided = gate_row(conn, gate)
+    assert (decided["status"], decided["decided_at"]) == ("decided", NOW + 60)
+    assert decided["approval_id"] == second["id"]
+    assert task["finished_at"] == NOW
+    assert rows(conn, "tasks") == [task]
+    *earlier, event = rows(conn, "audit")
+    assert earlier == audit
+    assert (event["action"], event["actor"]) == ("gate_decided", "user")
+    assert (event["task_id"], event["at"]) == (gate[1], NOW + 60)
+    assert json.loads(event["meta"]) == {
+        "gate_id": gate[0],
+        "approval_id": second["id"],
+        "decision": decision,
+    }
+    assert [score["value_text"] for score in rows(conn, "scores")] == ["accepted", decision]
+    assert_holds(store, clock, owner, gate)
+    assert_unverified(store, clock, signer.public_key, gate)
+
+    # It is intact now, so the same key can't decide a third time.
+    payload = owner.payload(gate, nonce="ab" * 16, ts=clock.now())
+    assert refused(store, clock, owner, payload) is ErrorCode.INVALID_STATE
+
+
+def test_a_decision_with_a_changed_key_id_can_be_made_again(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    [approval] = rows(conn, "approvals")
+    tamper(conn, "approvals", approval["id"], key_id="0" * 16)
+    submit(store, clock, signer, signer.payload(gate, nonce=OTHER_NONCE))
+    assert_holds(store, clock, signer, gate)
+
+
+def test_a_new_decision_on_an_intact_one_is_refused(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    payload = signer.payload(gate, nonce=OTHER_NONCE)
+    assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
+
+
+def test_an_unverified_gate_of_a_purged_task_is_refused(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    mark_purged(store, gate)
+    owner = Signer()
+    payload = owner.payload(gate, nonce=OTHER_NONCE)
+    assert refused(store, clock, owner, payload) is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("state", [s for s in TaskState if s is not TaskState.DONE])
+def test_an_unverified_gate_of_a_task_that_is_not_done_is_refused(
+    conn, store, clock, signer, state
+):
+    gate = decided_gate(store, clock, signer)
+    tamper(conn, "tasks", gate[1], state=state)
+    owner = Signer()
+    payload = owner.payload(gate, nonce=OTHER_NONCE)
+    assert refused(store, clock, owner, payload) is ErrorCode.INVALID_STATE
+
+
+def test_an_unverified_gate_does_not_take_a_changed_draft_as_accepted(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    (store.artifacts(gate) / "review.md").write_bytes(CHANGED)
+    owner = Signer()
+    signed = hashes(FILES | {"review.md": CHANGED})
+    payload = owner.payload(gate, nonce=OTHER_NONCE, artifacts=signed)
+    assert refused(store, clock, owner, payload) is ErrorCode.INVALID_STATE
+
+    values = {"nonce": OTHER_NONCE, "decision": "edited", "artifacts": signed}
+    submit(store, clock, owner, owner.payload(gate, **values))
+    assert_holds(store, clock, owner, gate)
 
 
 def test_a_new_decision_on_a_reopened_gate_holds(conn, store, clock, signer):
