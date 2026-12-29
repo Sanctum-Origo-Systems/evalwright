@@ -109,6 +109,10 @@ class Scheduler:
 
     ``stops_within(seconds)`` waits until the daemon is stopping, but no longer than that, and
     returns whether it is. The loop sets it. By default it says no at once.
+
+    ``installation_changed()`` says whether evalwright was updated since the daemon started. It is
+    called right before each pick, outside a transaction. While it says yes, no task is picked,
+    because the new code of a runner may not understand the daemon. By default it says no.
     """
 
     def __init__(
@@ -125,6 +129,7 @@ class Scheduler:
         harness_version: Callable[[], str],
         tested_version: Callable[[], str | None] = lambda: None,
         selftest_id: Callable[[], int | None] = lambda: None,
+        installation_changed: Callable[[], bool] = lambda: False,
         rng: Callable[[int], bytes],
     ) -> None:
         scheduler = config.data["scheduler"]
@@ -141,6 +146,7 @@ class Scheduler:
         self._harness_version = harness_version
         self._tested_version = tested_version
         self._selftest_id = selftest_id
+        self._installation_changed = installation_changed
         self._rng = rng
         self._store = SqliteStore(conn, clock)
         self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry
@@ -152,7 +158,8 @@ class Scheduler:
 
         The first tick begins by requeuing the tasks that an earlier daemon left in ``preflight``.
         A tick ends early after a task that fails its checks or whose runner can't be started.
-        The next one goes on with the next task.
+        The next one goes on with the next task. While ``installation_changed`` says yes, a tick
+        starts no task, but still does all the rest.
 
         Call it outside a transaction. What ``choose_endpoint``, a check or ``harness_version``
         raises fails the task, unless the daemon is stopping, and is not raised here. Nor is what
@@ -166,7 +173,7 @@ class Scheduler:
             self._reset_preflight()
             self._preflight_reset = True  # only now, so that a reset that failed is tried again
         self._leases.expire(self._clock.now(), self._spawner)
-        while (task := self._pick()) is not None:
+        while not self._installation_changed() and (task := self._pick()) is not None:
             if not self._dispatch(task):
                 break
 
