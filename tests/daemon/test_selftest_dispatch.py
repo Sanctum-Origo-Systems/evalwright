@@ -7,6 +7,7 @@ clock and the start of the runner's process are fake.
 import hashlib
 import json
 from contextlib import closing
+from functools import partial
 
 import pytest
 from task_daemon import NOW, serve
@@ -21,7 +22,7 @@ from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon import context, selftests
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import EndpointChooser
-from evalwright.daemon.preflight import Preflight
+from evalwright.daemon.preflight import Preflight, fetch_source
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.daemon.selftests import SelfTestKey, latest_passed, record_sandbox_off
 from evalwright.store import db
@@ -67,9 +68,12 @@ class Harness(FakeHarness):
 
 
 class World:
-    """A daemon that is serving, and a scheduler on its database that checks for a self-test."""
+    """A daemon that is serving, and a scheduler on its database that checks for a self-test.
 
-    def __init__(self, daemon):
+    After that the scheduler runs ``checks``.
+    """
+
+    def __init__(self, daemon, checks=()):
         self.daemon = daemon
         self.conn, self.clock, self.store = daemon.conn, daemon.clock, daemon.store
         self.home = daemon.config.home
@@ -84,7 +88,7 @@ class World:
             self.conn,
             self.clock,
             daemon.config,
-            Preflight([]),
+            Preflight(checks),
             self.spawner,
             choose_endpoint=self.chooser.choose_endpoint,
             endpoint_allows=self.chooser.endpoint_allows,
@@ -227,6 +231,61 @@ def test_the_error_says_what_to_do_and_a_pass_gives_the_endpoint_and_the_version
     world.passes(world.key(PARSED_ONLY, sandbox=False))
     assert world.chooser.choose_endpoint(task) == "claude-max"
     assert world.chooser.tested_version() == VERSION
+
+
+class AskedDriver:
+    """Handles every URL. ``asked`` is each URL it was asked about."""
+
+    def __init__(self):
+        self.asked = []
+
+    def handles(self, url):
+        self.asked.append(url)
+        return True
+
+
+@pytest.mark.parametrize(
+    ("method", "error", "check", "reason"),
+    [
+        (
+            "version",
+            RuntimeError(MARKER),
+            "harness_installed",
+            "harness_installed: the daemon can't start claude: install it, or put it on the PATH "
+            "that the daemon is started with",
+        ),
+        ("version", KeyError(MARKER), "KeyError", "KeyError"),
+        ("policy_hash", RuntimeError(MARKER), "RuntimeError", "RuntimeError"),
+    ],
+    ids=["not-started", "bug-in-version", "bug-in-policy-hash"],
+)
+def test_a_harness_that_cannot_be_asked_fails_the_task_for_good(
+    short_tmp, monkeypatch, capfd, caplog, method, error, check, reason
+):
+    def fail(*args):
+        raise error
+
+    driver = AskedDriver()
+    with serve(short_tmp) as daemon:
+        world = World(daemon, [partial(fetch_source, drivers=[driver])])
+        monkeypatch.setattr(world.harness, method, fail)
+        task = world.dispatch(PARSED_ONLY, fixture=True)
+        world.outlast_the_backoff()
+
+        assert world.store.get_task(task.id) == task  # it isn't retried
+        assert task.state is TaskState.FAILED
+        assert (task.fail_code, task.fail_reason) == ("PREFLIGHT_FAILED", reason)
+        events = [event[2:] for event in daemon.audit() if event[1] == task.id]
+        assert events == [
+            ("core", "preflight_started", {}),
+            ("core", "preflight_failed", {"check": check, "code": "PREFLIGHT_FAILED"}),
+        ]
+        assert driver.asked == []
+        for table in ("attempts", "leases", "identities"):
+            assert world.rows(f"SELECT * FROM {table} WHERE task_id = ?", task.id) == []
+        assert world.spawner.spawns == []
+        assert MARKER not in "\n".join(world.conn.iterdump())
+    assert MARKER not in "".join(capfd.readouterr()) + caplog.text
 
 
 def test_a_newer_sandbox_off_takes_a_pass_away(world):
