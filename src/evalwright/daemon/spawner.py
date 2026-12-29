@@ -134,7 +134,7 @@ def _write(stdin: IO[bytes], data: bytes) -> None:
     """Write the context and close stdin, whatever happens.
 
     An error is dropped. The runner has ended, or it gets a cut-off context, which it refuses.
-    Either way its lease expires, which ends the attempt.
+    Either way it is dead soon, and the next tick ends the attempt.
     """
     with contextlib.suppress(OSError), stdin:
         stdin.write(data)

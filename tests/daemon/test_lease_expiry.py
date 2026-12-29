@@ -18,6 +18,7 @@ from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
 
 NOW = 5000  # when the lease expires
+EARLY = 10 - 1500  # 10 s into a lease of 25 minutes, counted from ``NOW``
 ATTEMPT = 41
 RUNNER, RUNNER_STARTED = 1001, 7
 GROUP, GROUP_STARTED = 500, 77
@@ -204,6 +205,62 @@ def test_a_dead_runner_is_worker_lost_and_its_pid_is_never_signalled(daemon, sta
     assert daemon.expire(30) == [(GROUP, KILL, True)]
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_dead_runner_ends_the_attempt_long_before_its_lease_expires(daemon, restart):
+    daemon.end_runner()
+    if restart:
+        daemon.restart()
+    assert daemon.expire(EARLY) == [(GROUP, TERM, True)]
+    ended = NOW + EARLY
+    assert daemon.attempt() == ("worker_lost", "worker_lost", ended)
+    assert daemon.revoked_at() == [ended, ended]
+    assert daemon.lease() == (ended, None)
+    assert daemon.task.state is TaskState.RUNNING
+    meta = {"attempt": 1, "terminal_reason": "worker_lost"}
+    assert daemon.events("attempt_ended") == [(ended, daemon.task_id, "core", meta)]
+
+    daemon.end_group()
+    if restart:
+        daemon.restart()
+    assert daemon.expire(EARLY + 5) == []
+    assert daemon.lease() is None
+    task = daemon.task
+    assert (task.state, task.not_before) == (TaskState.QUEUED, ended + 5 + 60)
+    meta = {"attempt": 1, "reason": "worker_lost"}
+    assert daemon.events("requeued") == [(ended + 5, daemon.task_id, "core", meta)]
+    assert len(daemon.events("attempt_ended")) == 1
+
+
+@pytest.mark.parametrize("started_at", [None, RUNNER_STARTED + 1], ids=["absent", "reused"])
+def test_a_harness_that_outlives_its_runner_is_stopped_before_the_lease_expires(daemon, started_at):
+    daemon.end_runner()
+    if started_at is not None:
+        daemon.spawner.processes[RUNNER] = started_at  # another process, which gets no signal
+    for after, sig in [(0, TERM), (29, TERM), (30, KILL), (60, KILL)]:
+        assert daemon.expire(EARLY + after) == [(GROUP, sig, True)]
+        assert daemon.lease() == (NOW + EARLY, None)
+        assert daemon.task.state is TaskState.RUNNING
+    daemon.end_group()
+    assert daemon.expire(EARLY + 61) == []
+    assert (daemon.lease(), daemon.task.state) == (None, TaskState.QUEUED)
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_a_runner_that_cannot_be_checked_keeps_its_lease(daemon, monkeypatch, capsys, alive):
+    before = daemon.contents()
+    with monkeypatch.context() as patch:
+        _break(daemon, patch, "process_alive")
+        for after in (EARLY, -1):
+            assert daemon.expire(after) == []
+            assert daemon.contents() == before
+    assert capsys.readouterr().err == "evalwright: lease of attempt 41 failed: PermissionError\n"
+    if not alive:
+        daemon.end_runner()
+    daemon.expire()
+    reason = "lease_lost" if alive else "worker_lost"
+    assert daemon.attempt() == (reason, "worker_lost", NOW)
+
+
 def test_a_failure_after_the_revocation_undoes_the_whole_expiry(daemon):
     daemon.write(
         "CREATE TRIGGER fail_late BEFORE UPDATE ON attempts "
@@ -358,6 +415,18 @@ def test_a_cancelled_task_is_stopped_and_stays_cancelled(daemon):
     daemon.expire(60)
     assert daemon.lease() is None
     assert daemon.task == cancelled
+
+
+def test_a_cancelled_task_whose_runner_is_dead_stays_cancelled(daemon):
+    daemon.cancel()
+    cancelled = daemon.task
+    daemon.end_runner()
+    assert daemon.expire(EARLY) == [(GROUP, TERM, True)]
+    assert daemon.attempt() == ("worker_lost", "worker_lost", NOW + EARLY)
+    daemon.end_group()
+    assert daemon.expire(EARLY + 30) == []
+    assert (daemon.lease(), daemon.task) == (None, cancelled)
+    assert daemon.events("requeued") == []
 
 
 # Stuck

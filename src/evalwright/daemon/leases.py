@@ -205,7 +205,9 @@ class Leases:
         return state == TaskState.CANCELLED
 
     def expire(self, now: int, spawner: Spawner) -> None:
-        """End every attempt whose lease has expired, and take each stop as far as it can go.
+        """End every attempt whose lease has expired or whose runner is dead, and go on with stops.
+
+        If it can't tell whether a runner is alive, the lease waits for its expiry.
 
         Call it on every tick and at daemon start, outside a transaction. It never waits: what is
         still alive gets a signal, and a later call looks again. How far a stop has come is only
@@ -216,29 +218,35 @@ class Leases:
         A lease that fails in the same way on every call is logged once. An error from the store
         is raised.
         """
-        for lease in self._select("expires_at <= ? AND stop_started_at IS NULL", now):
+        for lease in self._select("stop_started_at IS NULL"):
             self._end_attempt(lease, now, spawner)
         for lease in self._select("stop_started_at IS NOT NULL"):
             self._stop(lease, now, spawner)
 
-    def _select(self, where: str, *values: int) -> list[Lease]:
-        rows = self._conn.execute(f"SELECT {_LEASE_COLUMNS} FROM leases WHERE {where}", values)
+    def _select(self, where: str) -> list[Lease]:
+        rows = self._conn.execute(f"SELECT {_LEASE_COLUMNS} FROM leases WHERE {where}")
         return [Lease(*row) for row in rows.fetchall()]
 
     def _end_attempt(self, lease: Lease, now: int, spawner: Spawner) -> None:
-        """End the attempt and start its stop, unless it was ended or extended in the meantime."""
+        """End the attempt and start its stop, if its runner is dead or its lease has expired.
+
+        Changes nothing if the attempt was ended in the meantime, or if the lease of a live runner
+        was extended.
+        """
         failures = []
         with _collect(failures):
             alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
         self._report(lease, failures)
         if failures:  # the terminal reason isn't known, so a later call ends the attempt
             return
+        if alive and lease.expires_at > now:
+            return
         reason = TerminalReason.LEASE_LOST if alive else TerminalReason.WORKER_LOST
         with transaction(self._conn):
             updated = self._conn.execute(
                 "UPDATE leases SET stop_started_at = :now WHERE attempt_id = :attempt_id "
-                "AND expires_at <= :now AND stop_started_at IS NULL",
-                {"now": now, "attempt_id": lease.attempt_id},
+                "AND (expires_at <= :now OR NOT :alive) AND stop_started_at IS NULL",
+                {"now": now, "attempt_id": lease.attempt_id, "alive": alive},
             ).rowcount
             if not updated:
                 return

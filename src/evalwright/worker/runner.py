@@ -153,7 +153,7 @@ def run_attempt(
     if more interrupts follow, and is then raised. If the sandbox wasn't confirmed and the
     harness's ``collect`` or ``trajectory`` fails, the finish has an empty usage and trajectory.
     Any other error from the daemon, its database or the harness is raised, and so is one that
-    leaves no valid evidence to send. Then the lease runs out.
+    leaves no valid evidence to send. The process then ends, and so the daemon ends the attempt.
     """
     started_at = clock.now()
     daemon = _Daemon(ctx, client, clock, wait)
@@ -253,7 +253,7 @@ def _stop(harness: Harness, handle: RunHandle) -> None:
     """Stop the harness, even if that is interrupted.
 
     An interrupted ``cancel`` may not have sent SIGKILL yet, so it's called again without a grace
-    period. If ``cancel`` fails by itself, the lease runs out and the daemon stops what is left.
+    period. If ``cancel`` fails by itself, the daemon stops what is left after this process ends.
     """
     grace: dict[str, int] = {}
     while True:

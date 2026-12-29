@@ -1044,7 +1044,7 @@ def test_a_database_error_while_a_lost_attempt_is_ended_undoes_it(daemon, monkey
     _assert_undone(daemon, task_id)
 
 
-# Leases that run out
+# Leases that run out or whose runner is dead
 
 
 def test_an_expired_lease_is_stopped_and_keeps_its_slot(daemon):
@@ -1076,6 +1076,46 @@ def test_an_expired_lease_is_stopped_and_keeps_its_slot(daemon):
     daemon.end_processes()
     daemon.tick()
     assert daemon.states(first, second) == ["queued", "running"]
+    assert [Lease(*row).task_id for row in daemon.rows("leases")] == [second]
+
+
+def test_a_harness_whose_runner_is_dead_keeps_the_slot_only_until_it_is_gone(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.tick()
+    [runner] = daemon.spawner.processes
+    daemon.start_harness()
+    del daemon.spawner.processes[runner]
+
+    daemon.clock.advance(10)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        daemon.spawner.signals.clear()
+        daemon.tick()
+        assert daemon.spawner.signals == [(GROUP, sig, True)]
+        assert daemon.states(first, second) == ["running", "queued"]
+        assert len(daemon.spawner.spawns) == 1
+        daemon.clock.advance(30)
+    [attempt] = daemon.attempts()
+    assert (attempt.terminal_reason, attempt.ended_at) == ("worker_lost", NOW + 10)
+
+    daemon.end_processes()
+    daemon.tick()
+    assert daemon.states(first, second) == ["queued", "running"]
+    assert [Lease(*row).task_id for row in daemon.rows("leases")] == [second]
+
+
+def test_a_cancelled_task_whose_runner_is_dead_frees_its_slot(daemon):
+    first, second = daemon.add_task(), daemon.add_task()
+    daemon.tick()
+    daemon.store.transition(
+        first, TaskState.RUNNING, TaskState.CANCELLED, actor="user", action="cancelled", meta={}
+    )
+    daemon.clock.advance(10)
+    daemon.tick()
+    assert daemon.states(first, second) == ["cancelled", "queued"]  # its runner is alive
+
+    daemon.end_processes()
+    daemon.tick()
+    assert daemon.states(first, second) == ["cancelled", "running"]
     assert [Lease(*row).task_id for row in daemon.rows("leases")] == [second]
 
 
