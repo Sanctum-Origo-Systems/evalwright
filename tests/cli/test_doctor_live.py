@@ -1221,7 +1221,8 @@ def live(home, short_tmp):
             listener.close()  # a stand-in that isn't connected yet fails to, and ends
             for connection in connections:
                 with connection:
-                    connection.shutdown(socket.SHUT_WR)
+                    with suppress(OSError):  # macOS raises it if the stand-in is already gone
+                        connection.shutdown(socket.SHUT_WR)
                     while connection.recv(16):  # until both processes of the stand-in have ended
                         pass
             for process in processes:
