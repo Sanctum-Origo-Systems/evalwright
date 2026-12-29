@@ -6,11 +6,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from drivers.git_host import HOST, GitHost
 
+from evalwright.core.clock import FakeClock
 from evalwright.core.types import Check, FetchResult
 from evalwright.drivers.base import SourceDriver
+from evalwright.drivers.commands import Commands
 from evalwright.drivers.fake import FakeDriver, FakeSource
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.gitlab import GitLabDriver
 
 FIXTURES = Path(__file__).resolve().parents[2] / "evals" / "fixtures"
 
@@ -24,7 +28,7 @@ class Case:
     unserved: str
 
 
-def _fake() -> Case:
+def _fake(folder: Path) -> Case:
     served = "https://git.example.test/demo/greeter/pull/1"
     source = FakeSource(
         title="Add a greeting",
@@ -39,20 +43,44 @@ def _fake() -> Case:
     return Case(FakeDriver({served: source}), served, "https://other.example.test/demo/pull/2")
 
 
-def _fixture() -> Case:
+def _fixture(folder: Path) -> Case:
     unserved = "https://git.example.test/demo/greeter/pull/1"
     return Case(FixtureDriver(FIXTURES), "fixture://mr-none-check", unserved)
+
+
+def _gitlab(folder: Path) -> Case:
+    project = "demo/greeter"
+    host = GitHost(folder / "host")
+    with open(host.repository(project) / "config", "a", encoding="ascii") as config:
+        config.write("[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n")
+    base = host.commit(project, {"greet.py": b"x = 1\n"})
+    host.commit(
+        project, {"greet.py": b"x = 2\n"}, parents=(base,), ref="refs/merge-requests/1/head"
+    )
+    driver = GitLabDriver([HOST], Commands(host.environ, poll_s=0.01), FakeClock(1000))
+    path = f"{project}/-/merge_requests/1"
+    return Case(driver, f"https://{HOST}/{path}", f"https://other.example.test/{path}")
 
 
 FACTORIES = [
     pytest.param(_fake, id="FakeDriver"),
     pytest.param(_fixture, id="FixtureDriver"),
+    pytest.param(_gitlab, id="GitLabDriver"),
 ]
 
 
 @pytest.fixture(params=FACTORIES)
-def case(request: pytest.FixtureRequest) -> Case:
-    return request.param()
+def case(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Case:
+    """Each factory gets a folder of its own, for what its driver reads from."""
+    return request.param(tmp_path_factory.mktemp("source"))
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    """An empty ``work/``, in a task folder that a driver may use during a fetch."""
+    path = tmp_path / "work"
+    path.mkdir()
+    return path
 
 
 def test_handles_only_a_served_url(case):
@@ -99,35 +127,35 @@ def test_visibility_is_one_of_the_three_values(case):
     assert case.driver.visibility(case.served) in {"public", "private", "unknown"}
 
 
-def test_fetch_writes_exactly_the_three_entries(case, tmp_path):
-    case.driver.fetch(case.served, tmp_path)
-    assert {entry.name for entry in tmp_path.iterdir()} == {"meta.json", "diff.patch", "files"}
-    assert (tmp_path / "files").is_dir()
+def test_fetch_writes_exactly_the_three_entries(case, work):
+    case.driver.fetch(case.served, work)
+    assert {entry.name for entry in work.iterdir()} == {"meta.json", "diff.patch", "files"}
+    assert (work / "files").is_dir()
 
 
-def test_fetch_returns_the_three_paths(case, tmp_path):
-    result = case.driver.fetch(case.served, tmp_path)
+def test_fetch_returns_the_three_paths(case, work):
+    result = case.driver.fetch(case.served, work)
     assert isinstance(result, FetchResult)
-    assert result.meta == tmp_path / "meta.json"
-    assert result.diff == tmp_path / "diff.patch"
-    assert result.files == tmp_path / "files"
+    assert result.meta == work / "meta.json"
+    assert result.diff == work / "diff.patch"
+    assert result.files == work / "files"
 
 
-def test_fetched_meta_is_meta_v1(case, tmp_path):
-    result = case.driver.fetch(case.served, tmp_path)
+def test_fetched_meta_is_meta_v1(case, work):
+    result = case.driver.fetch(case.served, work)
     meta = json.loads(result.meta.read_text(encoding="utf-8"))
     assert set(meta) == {"schema", "source", "title", "body", "base", "head", "changed"}
     assert meta["schema"] == "meta.v1"
     assert meta["source"] == case.served
 
 
-def test_fetch_of_the_canonical_url_writes_it_as_the_source(case, tmp_path):
+def test_fetch_of_the_canonical_url_writes_it_as_the_source(case, work):
     canonical = case.driver.canonical(case.served)
-    result = case.driver.fetch(canonical, tmp_path)
+    result = case.driver.fetch(canonical, work)
     assert json.loads(result.meta.read_text(encoding="utf-8"))["source"] == canonical
 
 
-def test_fetch_of_an_unserved_url_raises_and_writes_nothing(case, tmp_path):
+def test_fetch_of_an_unserved_url_raises_and_writes_nothing(case, work):
     with pytest.raises(Exception):  # noqa: B017 - the contract doesn't fix the type
-        case.driver.fetch(case.unserved, tmp_path)
-    assert list(tmp_path.iterdir()) == []
+        case.driver.fetch(case.unserved, work)
+    assert list(work.iterdir()) == []

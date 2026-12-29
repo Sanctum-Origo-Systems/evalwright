@@ -1,5 +1,7 @@
 """The source driver for GitLab merge requests of SPEC.md#gitlab-driver, with git over SSH."""
 
+import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -8,24 +10,32 @@ from typing import Literal
 
 from evalwright.core.clock import Clock
 from evalwright.core.types import Check, FetchResult
-from evalwright.drivers.base import Visibility
+from evalwright.drivers.base import Visibility, refuse
 from evalwright.drivers.commands import Budget, CommandError, Commands
+from evalwright.drivers.gitlab_diff import read_diff
+from evalwright.drivers.gitlab_repos import fetch_files, read_history, scratch
 from evalwright.drivers.gitlab_url import MergeRequestRef, parse
+from evalwright.drivers.snapshot import write_snapshot
+from evalwright.worker.folders import SOURCE_FOLDER
 
 _LOGIN = "source_login"
 _PROBE = "source_probe"
+_FETCH = "fetch_source"
 _SECONDS = 30  # for a login, and for a probe
+_FETCH_SECONDS = 300
 _MAX_LISTING = 1024 * 1024
+_MAX_SCRATCH = 1 << 30  # bytes on disk for both repositories
+_MAX_BRANCH = 255  # bytes
 
 _HOST = re.compile(r"[A-Za-z0-9_.-]+")
 _SHA = re.compile(rb"([0-9a-f]{40}|[0-9a-f]{64})")
-# git allows no space or control character in a ref name.
-_BRANCH = re.compile(rb"ref: refs/heads/([^\x00-\x20\x7f]+)")
+_BRANCH = re.compile(rb"ref: refs/heads/(.+)", re.DOTALL)
+_NOT_IN_A_REF = re.compile(rb"[\x00-\x20\x7f]")  # git allows none of these in a name
+# C0, DEL and C1, and what changes the direction of the text around it.
+_HIDDEN = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
-_MISSING = {
-    "head": "no such merge request, or it was closed or merged over 14 days ago",
-    "target": "no such target branch: name it with --target",
-}
+_NOT_HANDLED = "use the URL of a merge request on a host in drivers.gitlab.hosts"
+_BAD_BRANCH = "the name of the target branch can't be used here"
 
 
 @dataclass(frozen=True)
@@ -45,10 +55,18 @@ class MissingRef(Exception):
         self.what = what
 
 
+class UnusableBranch(MissingRef):
+    """The project has a target branch, but its name can't be used here."""
+
+    def __init__(self) -> None:
+        super().__init__("target")
+
+
 def read_revisions(commands: Commands, ref: MergeRequestRef, budget: Budget) -> Revisions:
     """List the refs of the project once. Raises ``CommandError`` or ``MissingRef``.
 
-    If both refs are missing, as in an empty repository, ``target`` is the one named.
+    If both refs are missing, as in an empty repository, ``target`` is the one named. A default
+    branch whose name isn't UTF-8, or isn't one that git allows, is an ``UnusableBranch``.
     """
     target_ref = "HEAD" if ref.target is None else f"refs/heads/{ref.target}"
     listing = commands.git(
@@ -57,29 +75,54 @@ def read_revisions(commands: Commands, ref: MergeRequestRef, budget: Budget) -> 
         max_output=_MAX_LISTING,
     )
     target = _find(listing, _SHA, target_ref)
-    branch = _find(listing, _BRANCH, "HEAD") if ref.target is None else ref.target
+    branch = _find(listing, _BRANCH, "HEAD") if ref.target is None else ref.target.encode()
     if target is None or branch is None:
         raise MissingRef("target")
     head = _find(listing, _SHA, ref.head_ref)
     if head is None:
         raise MissingRef("head")
-    return Revisions(head, target, branch)
+    return Revisions(head.decode("ascii"), target.decode("ascii"), _branch_name(branch))
 
 
-def _find(listing: bytes, form: re.Pattern[bytes], name: str) -> str | None:
+def _branch_name(name: bytes) -> str:
+    if _NOT_IN_A_REF.search(name) is not None:
+        raise UnusableBranch
+    try:
+        return name.decode("utf-8")
+    except UnicodeDecodeError:
+        raise UnusableBranch from None
+
+
+def _find(listing: bytes, form: re.Pattern[bytes], name: str) -> bytes | None:
     """What ``form`` captures in the line of the ref ``name``, or None if there is no such line.
 
     git also lists refs that only end in ``name``, so the whole name is compared.
     """
     for line in listing.split(b"\n"):
-        value, _, listed = line.partition(b"\t")
+        value, _, listed = line.rpartition(b"\t")
         match = form.fullmatch(value)
         if match is not None and listed == name.encode():
-            try:
-                return match[1].decode("utf-8")
-            except UnicodeDecodeError:
-                return None
+            return match[1]
     return None
+
+
+def _missing_hint(error: MissingRef) -> str:
+    if error.what == "head":
+        return "no such merge request, or it was closed or merged over 14 days ago"
+    return "no such target branch: name it with --target"
+
+
+def _failure(error: CommandError, host: str) -> tuple[str, str]:
+    """The check and the hint for a command that failed during a fetch."""
+    match error.kind:
+        case "timeout":
+            return "fetch_timeout", f"the fetch took over {_FETCH_SECONDS} s: try again"
+        case "folder":
+            return "fetch_too_large", "the repository is over 1 GiB"
+        case "memory":
+            return "fetch_too_large", "git needs too much memory for this repository"
+    login = f"check your login with: ssh -T git@{host}"
+    return _FETCH, f"git couldn't read the merge request: {login}"
 
 
 class GitLabDriver:
@@ -117,12 +160,11 @@ class GitLabDriver:
         """Whether the head and the target of the merge request exist and can be read."""
         ref = parse(url, self._hosts)
         if ref is None:
-            hint = "use the URL of a merge request on a host in drivers.gitlab.hosts"
-            return Check(False, _PROBE, hint)
+            return Check(False, _PROBE, _NOT_HANDLED)
         try:
             read_revisions(self._commands, ref, Budget(self._clock, _SECONDS))
         except MissingRef as error:
-            return Check(False, _PROBE, _MISSING[error.what])
+            return Check(False, _PROBE, _missing_hint(error))
         except CommandError as error:
             if error.kind == "timeout":
                 return Check(False, _PROBE, f"the host didn't answer in {_SECONDS} s")
@@ -135,4 +177,57 @@ class GitLabDriver:
         return "unknown"
 
     def fetch(self, url: str, dest: Path) -> FetchResult:
-        raise NotImplementedError("the GitLab driver can't fetch yet")
+        """Write the merge request into the folder ``dest``, all of it from one head commit.
+
+        The folder above ``dest`` is the task's. It holds the scratch repositories meanwhile.
+        ``meta.json`` is written last: without it, what is there is incomplete.
+
+        Raises ``PREFLIGHT_FAILED``, or ``OSError`` if something can't be written or removed.
+        """
+        ref = parse(url, self._hosts)
+        if ref is None:
+            refuse(_FETCH, _NOT_HANDLED)
+        try:
+            return self._fetch(ref, dest)
+        except UnusableBranch:
+            refuse(_FETCH, _BAD_BRANCH)
+        except MissingRef as error:
+            refuse(_FETCH, _missing_hint(error))
+        except CommandError as error:
+            refuse(*_failure(error, ref.host))
+
+    def _fetch(self, ref: MergeRequestRef, dest: Path) -> FetchResult:
+        commands, task_dir = self._commands, dest.parent
+        result = FetchResult(dest / "meta.json", dest / "diff.patch", dest / "files")
+        budget = Budget(
+            self._clock, _FETCH_SECONDS, folder=task_dir / SOURCE_FOLDER, max_bytes=_MAX_SCRATCH
+        )
+        with scratch(task_dir, commands, budget) as repos:
+            revisions = read_revisions(commands, ref, budget)
+            head, branch = revisions.head, revisions.branch
+            if len(branch.encode("utf-8")) > _MAX_BRANCH or _HIDDEN.search(branch):
+                raise UnusableBranch
+            history = read_history(commands, ref.remote, revisions, repos.commits, budget)
+            fetch_files(commands, ref.remote, history.base, head, repos.files, budget)
+            diff = read_diff(commands, repos.files, history.base, head, budget)
+            write_snapshot(commands, repos.files, head, result.files, budget)
+        meta = {
+            "schema": "meta.v1",
+            "source": ref.canonical,
+            "title": "",  # git doesn't have it
+            "body": history.messages,
+            "base": branch,
+            "head": head,
+            "changed": list(diff.changed),
+        }
+        _write_new(result.diff, diff.patch)
+        text = json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+        _write_new(result.meta, text.encode("utf-8"))
+        return result
+
+
+def _write_new(path: Path, content: bytes) -> None:
+    """Write a file that only the owner can read. Raises if anything has its name, even a link."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with open(os.open(path, flags, 0o600), "wb") as file:
+        file.write(content)
