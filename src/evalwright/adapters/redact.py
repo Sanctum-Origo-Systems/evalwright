@@ -9,10 +9,17 @@ MAX_ARGS_CHARS = 200
 
 
 def redact_args(text: str, secret_values: Iterable[str] = ()) -> str:
-    """``text`` with each secret replaced by ``[REDACTED]``, then cut to 200 characters.
+    """What ``redact`` returns, cut to 200 characters.
 
-    ``secret_values`` holds the values of the configured secret environment variables. The cut
-    comes last, because a secret cut in half would no longer be recognized.
+    The cut comes last, because a secret cut in half would no longer be recognized.
+    """
+    return redact(text, secret_values)[:MAX_ARGS_CHARS]
+
+
+def redact(text: str, secret_values: Iterable[str] = ()) -> str:
+    """``text`` with each secret replaced by ``[REDACTED]``.
+
+    ``secret_values`` holds the values of the configured secret environment variables.
     """
     parts = []
     kept_to = 0
@@ -20,4 +27,4 @@ def redact_args(text: str, secret_values: Iterable[str] = ()) -> str:
         parts += [text[kept_to:start], REDACTED]
         kept_to = end
     parts.append(text[kept_to:])
-    return "".join(parts)[:MAX_ARGS_CHARS]
+    return "".join(parts)

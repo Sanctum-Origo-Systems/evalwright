@@ -23,6 +23,7 @@ from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.adapters.base import Harness, SelfTestReport
 from evalwright.adapters.claude_code import ClaudeCode, signed_in
 from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.adapters.redact import redact
 from evalwright.adapters.selftest import (
     EndedReport,
     SelfTestError,
@@ -31,7 +32,7 @@ from evalwright.adapters.selftest import (
     plan,
 )
 from evalwright.classes.loader import class_names, class_spec
-from evalwright.cli import gates, tasks
+from evalwright.cli import doctor, gates, tasks
 from evalwright.cli.client import (
     DEFAULT_HOME,
     ClientError,
@@ -58,6 +59,7 @@ from evalwright.drivers import registry
 from evalwright.drivers.commands import Commands
 from evalwright.mcp.worker_server import BridgeError, server_from_env
 from evalwright.security.keystore import KeyStoreError
+from evalwright.security.keystore_macos import Runner
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
@@ -74,7 +76,7 @@ _PING_WAIT_S = 5  # for the daemon to answer doctor
 
 
 class _UsageError(Exception):
-    """The arguments don't fit the config. The message is one line."""
+    """The arguments don't fit each other or the config. The message is one line."""
 
 
 def _versions() -> dict[str, object]:
@@ -206,6 +208,18 @@ def _check_command_on_path() -> None:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    if args.live:
+        if args.only is not None:
+            raise _UsageError("--only does not work with --live: leave one of them out")
+        return _self_test(args)
+    if args.endpoint is not None:
+        raise _UsageError("--endpoint only works with --live: add --live, or leave it out")
+    if args.only is not None and args.only not in doctor.CHECKS:
+        raise _UsageError(f"no check is named {redact(args.only)}: evalwright doctor lists them")
+    return doctor.run_checks(args)
+
+
+def _self_test(args: argparse.Namespace) -> int:
     """Self-test one endpoint, once for each tool list that its classes have."""
     config = load_config(args.home)
     endpoint, path = _endpoint_to_test(config, args.endpoint)
@@ -584,20 +598,22 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.set_defaults(func=_cmd_daemon)
     tasks.add_commands(commands, partial(_global_flags, top=False))
     gates.add_commands(commands, partial(_global_flags, top=False))
-    doctor = commands.add_parser("doctor", help="check that the harness is confined")
-    _global_flags(doctor, top=False)
-    doctor.add_argument(
+    doctor_command = commands.add_parser(
+        "doctor", help="check the setup, or with --live that the harness is confined"
+    )
+    _global_flags(doctor_command, top=False)
+    doctor_command.add_argument("--only", metavar="<check>", help="run just this check")
+    doctor_command.add_argument(
         "--live",
         action="store_true",
-        required=True,
         help="self-test one endpoint with real harness runs, which use quota or cost money",
     )
-    doctor.add_argument(
+    doctor_command.add_argument(
         "--endpoint",
         metavar="<id>",
-        help="the endpoint to test (default: the first one in the config)",
+        help="the endpoint that --live tests (default: the first one in the config)",
     )
-    doctor.set_defaults(func=_cmd_doctor)
+    doctor_command.set_defaults(func=_cmd_doctor)
     launch_command = commands.add_parser(
         "launch",
         help="internal: record a new process group, then run a program in it",
@@ -631,15 +647,18 @@ def main(
     harness: Harness | None = None,
     rand: Callable[[int], bytes] = os.urandom,
     wait: Callable[[float], object] = time.sleep,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Runner | None = None,
 ) -> int:
     """Run one command and return its exit code (SPEC.md#versions-and-the-cli).
 
     ``platform`` is a ``sys.platform`` value. ``tty`` is the user's terminal, by default the
     real one. ``clock`` is what ``status`` and ``show`` measure ages with, and what dates a signed
     decision and the results that ``doctor`` stores, by default the machine's. ``harness`` is what
-    ``doctor`` tests and what ``daemon`` asks for its version and policy, by default the one that
-    the config names. ``rand(n)`` returns n random bytes, for a decision's nonce. ``wait`` is how
-    ``doctor`` waits, in seconds, for a locked database.
+    ``doctor --live`` tests and what ``daemon`` asks for its version and policy, by default the one
+    that the config names. ``rand(n)`` returns n random bytes, for a decision's nonce. ``wait`` is
+    how ``doctor --live`` waits, in seconds, for a locked database. ``which`` finds a program for
+    the checks of ``doctor`` and ``run`` runs it, by default ``doctor.run_program``.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
@@ -648,6 +667,8 @@ def main(
     args.harness = harness
     args.rand = rand
     args.wait = wait
+    args.which = which
+    args.run = run
     try:
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.

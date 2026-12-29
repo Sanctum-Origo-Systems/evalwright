@@ -51,7 +51,7 @@ def _not_passed(result: CheckResult, name: str, status: Status) -> str:
 
 
 def test_the_harness_checks_come_last_in_order_and_go_by_their_names(tmp_path):
-    assert list(CHECKS)[-4:] == HARNESS_CHECKS
+    assert list(CHECKS)[-5:] == [*HARNESS_CHECKS, "lease_stuck"]  # the daemon's own check
     for name in HARNESS_CHECKS:
         assert CHECKS[name] is getattr(checks, name)
         assert CHECKS[name](_ctx(tmp_path)).name == name
