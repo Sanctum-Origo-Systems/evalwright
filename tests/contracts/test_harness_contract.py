@@ -1,6 +1,8 @@
 """The contract every ``Harness`` keeps. A new adapter joins by adding a line to FACTORIES.
 
-A factory takes a ``RunSpec`` and returns an object with the methods of ``Runs``.
+A factory takes a ``RunSpec`` and returns an object with the methods of ``Runs``. An adapter whose
+runs are over once they have started joins in INSTANT_FACTORIES instead: it has no
+``in_progress``, so only the test that stops such a run leaves it out.
 """
 
 import json
@@ -23,6 +25,7 @@ from evalwright.adapters.base import (
 )
 from evalwright.adapters.claude_code import ClaudeCode, Recording
 from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.adapters.replay import ReplayHarness
 from evalwright.core.clock import FakeClock
 
 STREAMS = Path(__file__).resolve().parents[2] / "tests/fixtures/streams"
@@ -42,7 +45,7 @@ class Scenario:
     caps_hit: str | None = None
 
 
-class Runs(Protocol):
+class InstantRuns(Protocol):
     def completing(self, *, reports_usage: bool = True) -> Scenario:
         """A run that exits by itself, with 0 unless it hits a cap.
 
@@ -50,6 +53,8 @@ class Runs(Protocol):
         """
         ...
 
+
+class Runs(InstantRuns, Protocol):
     def in_progress(self) -> Scenario:
         """A run that is still going right after ``start``."""
         ...
@@ -153,9 +158,43 @@ class ClaudeRuns:
         return self.completing()
 
 
+class ReplayRuns:
+    """``ReplayHarness`` with a recording folder made from a recorded stream."""
+
+    def __init__(self, recorded: Recorded, run: RunSpec) -> None:
+        self._recorded = recorded
+        self._run = run
+
+    def completing(self, *, reports_usage: bool = True) -> Scenario:
+        stream, usage = self._recorded.stream.read_bytes(), self._recorded.usage
+        exit_code = self._recorded.exit_code
+        if not reports_usage:
+            stream = json.dumps({"type": "result", "is_error": False}).encode() + b"\n"
+            usage = Usage(*(None,) * 6, harness_version="unavailable")
+            exit_code = 0
+        folder = self._run.task_dir.parent / "recording"
+        folder.mkdir()
+        (folder / "harness.jsonl").write_bytes(stream)
+        (folder / "hooks.jsonl").touch()
+        clock = FakeClock(1000)
+        return Scenario(
+            harness=ReplayHarness(folder, clock=clock),
+            run=self._run,
+            clock=clock,
+            duration_s=0,
+            lines=tuple(stream.decode("utf-8").splitlines()),
+            usage=usage,
+            exit_code=exit_code,
+            caps_hit=self._recorded.caps_hit,
+        )
+
+
 FACTORIES = [
     pytest.param(FakeRuns, id="FakeHarness"),
     *(pytest.param(partial(ClaudeRuns, r), id=f"ClaudeCode-{r.name}") for r in RECORDED),
+]
+INSTANT_FACTORIES = [
+    pytest.param(partial(ReplayRuns, r), id=f"ReplayHarness-{r.name}") for r in RECORDED
 ]
 
 
@@ -169,8 +208,13 @@ def _no_process(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "Popen", refuse)
 
 
+@pytest.fixture(params=[*FACTORIES, *INSTANT_FACTORIES])
+def runs(request: pytest.FixtureRequest, run_spec: RunSpec) -> InstantRuns:
+    return request.param(run_spec)
+
+
 @pytest.fixture(params=FACTORIES)
-def runs(request: pytest.FixtureRequest, run_spec: RunSpec) -> Runs:
+def lasting_runs(request: pytest.FixtureRequest, run_spec: RunSpec) -> Runs:
     return request.param(run_spec)
 
 
@@ -223,8 +267,18 @@ def test_a_recording_gives_its_golden_trajectory_and_stays_unchanged(recorded, r
     assert recorded.stream.read_bytes() == before
 
 
-def test_a_cancelled_run_is_killed_and_stays_killed(runs):
-    scenario = runs.in_progress()
+def test_cancelling_a_run_that_is_over_changes_nothing(runs):
+    scenario = runs.completing()
+    handle = scenario.harness.start(scenario.run)
+    scenario.clock.advance(scenario.duration_s + 1)
+    result = scenario.harness.collect(handle)
+    scenario.harness.cancel(handle)
+    assert scenario.harness.status(handle) == RunStatus("exited", scenario.exit_code)
+    assert scenario.harness.collect(handle) == result
+
+
+def test_a_cancelled_run_is_killed_and_stays_killed(lasting_runs):
+    scenario = lasting_runs.in_progress()
     handle = scenario.harness.start(scenario.run)
     assert scenario.harness.status(handle) == RunStatus("running")
 
