@@ -1,7 +1,6 @@
 """The self-test's bridge-token probes, against the real ``Daemon`` on real sockets."""
 
 import os
-import select
 import shutil
 import sqlite3
 import subprocess
@@ -11,7 +10,9 @@ import threading
 from contextlib import closing
 from pathlib import Path
 
+import loop_processes
 import pytest
+from loop_processes import TICKED
 
 import evalwright
 from evalwright.adapters.selftest import plan
@@ -336,15 +337,17 @@ def snapshot(home):
     }
 
 
-def test_a_running_daemon_and_its_home_are_not_touched(watched, short_tmp):
-    # A process of its own, as the user's is.
-    command = [sys.executable, "-m", "evalwright.cli.main", "daemon", "--foreground"]
+def test_a_running_daemon_and_its_home_are_not_touched(watched, short_tmp, no_hang):
+    # A process of its own, as the user's is, which says when its first tick is over: until then, it
+    # may still make files of its own.
+    (short_tmp / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
+    command = [sys.executable, loop_processes.__file__, "diff-daemon", "daemon", "--foreground"]
     process = subprocess.Popen(
         [*command, "--home", str(short_tmp)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     )
     try:
-        assert select.select([process.stdout], [], [], WAIT_SECONDS)[0]
-        assert process.stdout.readline() == b"evalwright daemon ready\n"
+        lines = {process.stdout.readline(), process.stdout.readline()}
+        assert lines == {b"evalwright daemon ready\n", f"{TICKED}\n".encode()}
         before = snapshot(short_tmp)
         assert {"evalwright.db", "evalwright.sock"} <= set(before)
         assert probe() == {FINISH: None, HEARTBEAT: None}
