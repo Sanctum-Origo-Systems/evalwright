@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import loop_processes
@@ -45,6 +46,8 @@ BIN = Path(sys.executable).parent
 COMMAND = BIN / "evalwright"  # the real command
 PATH_HINT = "add the folder of the evalwright command to PATH, then start again"
 SIGNUMS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # those that stop it
+STARTED = f"evalwright: daemon started: version {evalwright.__version__}\n"
+STOPPED = "evalwright: daemon stopped\n"
 
 
 @pytest.fixture(autouse=True)
@@ -88,9 +91,14 @@ def spawn():
 
 @pytest.fixture
 def spawn_ready(spawn):
-    """Start a daemon on a home and return it once it says it's ready."""
+    """Start a daemon on a home and return it once it says it's ready.
 
-    def run(home, **options):
+    The home gets the folder ``logs/`` first, as from ``evalwright init``, unless ``logs`` is False.
+    """
+
+    def run(home, logs=True, **options):
+        if logs:
+            (home / "logs").mkdir(exist_ok=True)
         process = spawn(*FOREGROUND, "--home", home, **options)
         readable, _, _ = select.select([process.stdout], [], [], WAIT_SECONDS)
         assert readable, "the daemon printed nothing"
@@ -135,6 +143,7 @@ def run_steps(short_tmp, monkeypatch):
 
 def _run_to_the_end(home: Path, **options) -> int:
     """Run the daemon in this process, and return once the thread of its scheduler has ended too."""
+    (home / "logs").mkdir(exist_ok=True)  # as ``evalwright init`` does
     code = main([*FOREGROUND, "--home", str(home)], **options)
     for thread in threading.enumerate():
         if thread.name == "evalwright-scheduler":
@@ -171,7 +180,7 @@ def test_a_signal_stops_it_cleanly(short_tmp, spawn_ready, signum):
     process.send_signal(signum)
     out, err = process.communicate(timeout=WAIT_SECONDS)
     assert process.returncode == 0
-    assert (out, err) == ("", "")  # the ready line was the only one
+    assert (out, err) == ("", STARTED + STOPPED)  # on stdout, the ready line was the only one
     assert not os.path.lexists(short_tmp / "evalwright.sock")
 
 
@@ -190,7 +199,7 @@ def test_a_daemon_started_with_sighup_ignored_ends_only_on_sigterm(short_tmp, sp
     process.send_signal(signal.SIGHUP)
     assert call("daemon.ping", {}, home=short_tmp) == PING_RESULT
     process.send_signal(signal.SIGTERM)
-    assert process.communicate(timeout=WAIT_SECONDS) == ("", "")
+    assert process.communicate(timeout=WAIT_SECONDS) == ("", STARTED + STOPPED)
     assert process.returncode == 0
     assert not os.path.lexists(short_tmp / "evalwright.sock")
 
@@ -289,7 +298,7 @@ def test_a_signal_whose_handler_has_not_run_ends_the_wait(run_steps, monkeypatch
     # Python may only run the handler after the wait. Here the handler never does anything.
     monkeypatch.setattr(Daemon, "shutdown", lambda self: None)
     code = run_steps(lambda: signal.raise_signal(signum))
-    assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", "")
+    assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", STARTED + STOPPED)
 
 
 def test_a_signal_whose_handler_has_not_run_ends_the_wait_of_a_shortage(
@@ -345,7 +354,7 @@ def test_another_signal_leaves_it_serving(short_tmp, run_steps, capsys):
         code = run_steps(lambda: signal.raise_signal(signal.SIGUSR1), client.start, lambda: None)
     finally:
         signal.signal(signal.SIGUSR1, before)
-    assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", "")
+    assert (code, *capsys.readouterr()) == (0, "evalwright daemon ready\n", STARTED + STOPPED)
     client.join(WAIT_SECONDS)
     assert handled == [1]
     assert answers == [PING_RESULT]
@@ -381,6 +390,114 @@ def test_a_ping_that_names_an_endpoint_is_told_which_self_test_counts(short_tmp,
     for name in ("other", None, ["claude-max"]):
         answer = call("daemon.ping", {"endpoint": name}, home=short_tmp)
         assert answer == {**PING_RESULT, "selftest": None}
+
+
+# The log file
+
+
+def _without_times(text: str) -> str:
+    """The text of a log file without the time that each line starts with."""
+    lines = text.splitlines(keepends=True)
+    for line in lines:
+        datetime.strptime(line.partition(" ")[0], "%Y-%m-%dT%H:%M:%SZ")
+    return "".join(line.partition(" ")[2] for line in lines)
+
+
+def test_the_log_file_has_the_start_and_last_the_stop(short_tmp, spawn_ready):
+    process = spawn_ready(short_tmp)
+    path = short_tmp / "logs/daemon.log"
+    assert _without_times(path.read_text()) == STARTED
+    process.send_signal(signal.SIGTERM)
+    process.communicate(timeout=WAIT_SECONDS)
+    assert _without_times(path.read_text()) == STARTED + STOPPED
+
+
+def test_a_start_that_fails_after_the_log_is_open_still_logs_the_stop(
+    short_tmp, monkeypatch, capsys
+):
+    def fail(conn, clock):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(main_module, "revoke_finished_attempts", fail)
+    assert _run_to_the_end(short_tmp) == 1
+    assert _without_times((short_tmp / "logs/daemon.log").read_text()) == STARTED + STOPPED
+    assert capsys.readouterr().err.startswith(STARTED + STOPPED)
+
+
+def test_a_second_daemon_adds_nothing_to_the_log(short_tmp, spawn, spawn_ready):
+    spawn_ready(short_tmp)
+    path = short_tmp / "logs/daemon.log"
+    before = path.read_bytes()
+    second = spawn(*FOREGROUND, "--home", short_tmp)
+    _, err = second.communicate(timeout=WAIT_SECONDS)
+    assert second.returncode == 1
+    assert "daemon started" not in err
+    assert "daemon stopped" not in err
+    assert path.read_bytes() == before
+    assert os.listdir(short_tmp / "logs") == ["daemon.log"]
+
+
+def test_a_command_that_is_not_the_daemon_writes_no_log(short_tmp, spawn, spawn_ready):
+    (short_tmp / "logs").mkdir()
+    assert main(["status", "--home", str(short_tmp)]) == 3  # no daemon is running
+    assert os.listdir(short_tmp / "logs") == []
+    spawn_ready(short_tmp)
+    before = (short_tmp / "logs/daemon.log").read_bytes()
+    assert main(["status", "--home", str(short_tmp)]) == 0
+    assert (short_tmp / "logs/daemon.log").read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["symlink", "folder", "fifo", "no-logs"])
+def test_a_log_file_that_cannot_be_opened_leaves_a_daemon_that_answers(
+    short_tmp, spawn_ready, case
+):
+    logs, target = short_tmp / "logs", short_tmp / "target"
+    target.write_text("kept")
+    if case != "no-logs":
+        logs.mkdir()
+    if case == "symlink":
+        (logs / "daemon.log").symlink_to(target)
+    elif case == "folder":
+        (logs / "daemon.log").mkdir()
+    elif case == "fifo":
+        os.mkfifo(logs / "daemon.log")
+    process = spawn_ready(short_tmp, logs=False)
+    assert call("daemon.ping", {}, home=short_tmp) == PING_RESULT
+    process.send_signal(signal.SIGTERM)
+    _, err = process.communicate(timeout=WAIT_SECONDS)
+    assert process.returncode == 0
+    report, *lines = err.splitlines(keepends=True)
+    assert report.startswith("evalwright: cannot write logs/daemon.log: ")
+    assert lines == [STARTED, STOPPED]
+    assert target.read_text() == "kept"
+    assert logs.exists() == (case != "no-logs")
+
+
+def test_a_full_disk_leaves_a_daemon_that_answers(short_tmp, run_steps, monkeypatch, capsys):
+    path = short_tmp / "logs/daemon.log"
+    real = os.write
+    answers = []
+
+    def write(fd, data):
+        if path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(fd, data)
+
+    def ping_then_stop():
+        try:
+            answers.append(call("daemon.ping", {}, home=short_tmp))
+        finally:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(os, "write", write)
+    client = threading.Thread(target=ping_then_stop, daemon=True)
+    assert run_steps(client.start, lambda: None) == 0
+    client.join(WAIT_SECONDS)
+    assert answers == [PING_RESULT]
+    reason = os.strerror(errno.ENOSPC)
+    report = f"evalwright: cannot write logs/daemon.log: {reason}: check it and its folder\n"
+    assert capsys.readouterr().err == STARTED + report + STOPPED
+    assert path.read_bytes() == b""
 
 
 # The command on PATH
@@ -570,12 +687,13 @@ def test_a_daemon_with_an_empty_queue_leaves_the_harness_alone(run_steps, monkey
 
     assert run_steps(end, harness=harness) == 0
     assert harness.calls == []
-    assert capsys.readouterr() == ("evalwright daemon ready\n", "")
+    assert capsys.readouterr() == ("evalwright daemon ready\n", STARTED + STOPPED)
 
 
 def test_sigterm_during_a_fetch_ends_the_daemon_and_the_next_one_resets_the_task(short_tmp):
     (short_tmp / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
-    (short_tmp / "tasks").mkdir()
+    for name in ("tasks", "logs"):  # as ``evalwright init`` does
+        (short_tmp / name).mkdir()
     command = [sys.executable, loop_processes.__file__, "daemon", *FOREGROUND]
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
     processes = []
@@ -598,7 +716,7 @@ def test_sigterm_during_a_fetch_ends_the_daemon_and_the_next_one_resets_the_task
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
             first.send_signal(signal.SIGTERM)
-            assert first.communicate(timeout=WAIT_SECONDS) == ("", "")
+            assert first.communicate(timeout=WAIT_SECONDS) == ("", STARTED + STOPPED)
             assert first.returncode == 0
             assert not os.path.lexists(short_tmp / "evalwright.sock")
             query = "SELECT task_id FROM audit WHERE action = 'preflight_reset'"
@@ -616,7 +734,8 @@ def test_a_daemon_whose_installation_was_updated_starts_no_task_until_a_restart(
     short_tmp, monkeypatch, capsys
 ):
     home, lib = short_tmp / "h", short_tmp / "lib"
-    (home / "tasks").mkdir(parents=True)
+    for name in ("tasks", "logs"):  # as ``evalwright init`` does
+        (home / name).mkdir(parents=True)
     (home / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
     package = Path(evalwright.__file__).parent
     shutil.copytree(package, lib / "evalwright", ignore=shutil.ignore_patterns("__pycache__"))
@@ -651,7 +770,8 @@ def test_a_daemon_whose_installation_was_updated_starts_no_task_until_a_restart(
 
             first.send_signal(signal.SIGTERM)
             line = "evalwright: evalwright was updated: restart the daemon to run more tasks\n"
-            assert first.communicate(timeout=WAIT_SECONDS) == ("", line)
+            logged = STARTED + line + STOPPED
+            assert first.communicate(timeout=WAIT_SECONDS) == ("", logged)
             assert first.returncode == 0
 
             start("daemon", FETCHING)

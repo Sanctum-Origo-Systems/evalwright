@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import NoReturn
@@ -53,6 +53,7 @@ from evalwright.daemon.context import build_context
 from evalwright.daemon.finalize_guards import revoke_finished_attempts
 from evalwright.daemon.installation import InstallationWatch
 from evalwright.daemon.listener import DaemonStartError
+from evalwright.daemon.log import close_log, log, open_log
 from evalwright.daemon.loop import SchedulerLoop, open_scheduler
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
 from evalwright.daemon.spawner import ProcessSpawner
@@ -145,11 +146,14 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
         def on_ready() -> None:
             # No request is answered until this returns, and no other daemon has this home.
+            open_log(config.home, clock)
+            at_stop.callback(close_log, "daemon stopped")
+            log(f"daemon started: version {__version__}")
             revoke_finished_attempts(conn, clock)
             thread.start()
             print("evalwright daemon ready", flush=True)
 
-        with _on_stop_signals(daemon.shutdown) as signals:
+        with _on_stop_signals(daemon.shutdown) as signals, ExitStack() as at_stop:
             try:
                 daemon.serve_forever(on_ready=on_ready, signals=signals)
             finally:

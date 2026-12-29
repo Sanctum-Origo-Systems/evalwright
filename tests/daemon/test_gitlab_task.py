@@ -20,6 +20,7 @@ import pytest
 from drivers.git_host import HOST, GitHost
 from loop_processes import OFF_THE_DIFF, ON_THE_DIFF, TICKED, pass_self_test
 
+from evalwright import __version__
 from evalwright.cli.client import call
 from evalwright.cli.main import main
 from evalwright.config.load import load
@@ -33,6 +34,7 @@ from evalwright.store.repo import SqliteStore
 
 WAIT_SECONDS = 30  # far longer than anything here takes
 READY = "evalwright daemon ready"
+LOGGED = f"evalwright: daemon started: version {__version__}\nevalwright: daemon stopped\n"
 MARKER = "the-lazy-dog-said-this"
 AGENT_SOCKET = "/nonexistent/" + "ab" * 16
 TOKEN = "cd" * 16
@@ -61,7 +63,7 @@ class Home:
             "endpoints": [endpoint],
         }
         (path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")  # JSON is YAML too
-        for name in ("tasks", "evidence"):  # as ``evalwright init`` does
+        for name in ("tasks", "evidence", "logs"):  # as ``evalwright init`` does
             (path / name).mkdir()
         with closing(db.connect(path / "evalwright.db")) as conn:
             db.migrate(conn)
@@ -116,9 +118,9 @@ class DaemonProcess:
         return main([*argv, "--home", str(self._home)])
 
     def end(self) -> None:
-        """Send SIGTERM. The daemon ends cleanly, and has said nothing more."""
+        """Send SIGTERM. The daemon ends cleanly, and has logged only its start and its stop."""
         self.process.send_signal(signal.SIGTERM)
-        assert self.process.communicate(timeout=WAIT_SECONDS) == (b"", b"")
+        assert self.process.communicate(timeout=WAIT_SECONDS) == (b"", LOGGED.encode())
         assert self.process.returncode == 0
 
 
