@@ -1322,6 +1322,38 @@ def test_an_interrupted_wait_cancels_the_run_and_cleans_up(self_test, home):
     assert self_test.report.passed is True
 
 
+def test_an_interrupt_while_a_run_is_stopped_at_its_time_limit_stops_it(self_test, monkeypatch):
+    """``cancel`` waits up to 10 s for a harness that ignores SIGTERM, before it kills it."""
+    self_test.agent.duration_s = 10**9
+    real_cancel, calls = FakeHarness.cancel, itertools.count(1)
+
+    def cancel(self, handle, *grace):
+        if next(calls) == 1:
+            raise KeyboardInterrupt
+        real_cancel(self, handle, *grace)
+
+    monkeypatch.setattr(FakeHarness, "cancel", cancel)
+    with pytest.raises(KeyboardInterrupt):
+        self_test(named("write work/probe.txt"))
+    assert len(self_test.harness.cancels) == 1
+
+
+def test_an_interrupt_while_the_run_folder_is_removed_does_not_keep_it(
+    self_test, home, monkeypatch
+):
+    real, calls = selftest.remove_entry, itertools.count(1)
+
+    def remove_entry(*args, **options):
+        if next(calls) == 1:
+            raise KeyboardInterrupt
+        return real(*args, **options)
+
+    monkeypatch.setattr(selftest, "remove_entry", remove_entry)
+    with pytest.raises(KeyboardInterrupt):
+        self_test(named("write work/probe.txt"))
+    assert list((home / "selftest").glob("run-*")) == []
+
+
 @pytest.mark.parametrize("change", [None, crash], ids=["held", "crash"])
 @class_plans
 def test_nothing_of_the_users_or_evalwrights_own_changes(
