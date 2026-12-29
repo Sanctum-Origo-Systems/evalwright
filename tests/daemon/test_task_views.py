@@ -1,15 +1,19 @@
 """``task.list`` and ``task.show`` on the daemon's socket (SPEC.md#identities-and-scopes)."""
 
+import base64
 import hashlib
 import json
+import uuid
 from contextlib import closing
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from task_daemon import FIXTURE_URL, NOW, serve
 
 from evalwright.core.types import TaskState
 from evalwright.daemon.identities import issue_tokens
 from evalwright.daemon.task_views import clean_status, show_task
+from evalwright.security import signing
 from evalwright.store import db
 from evalwright.store.repo import transaction
 
@@ -64,6 +68,89 @@ def _add_gate(daemon, task_id, attempt_id, status):
         attempt_id,
         status,
     )
+
+
+class _FakeKeys:
+    """A key store in memory. Unlike those of ``FakeKeyStore``, its signatures can be verified."""
+
+    def __init__(self, seed):
+        self._private = Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32)
+        raw = self._private.public_key().public_bytes_raw()
+        self.key_id = signing.key_id(raw)
+        self._public_key = "ed25519:" + base64.b64encode(raw).decode("ascii")
+
+    def public_key(self):
+        return self._public_key
+
+    def sign(self, payload):
+        return self._private.sign(payload)
+
+
+OWNER, OTHER = _FakeKeys(1), _FakeKeys(2)
+
+
+def _configure(home, keys):
+    """Write the config of ``home``. A daemon that is serving doesn't read it again."""
+    key = {"key_id": keys.key_id, "public_key": keys.public_key()}
+    (home / "config.yaml").write_text(json.dumps({"signing": key}))
+
+
+@pytest.fixture
+def signed_daemon(short_tmp):
+    """A daemon with the public key of ``OWNER`` in its config."""
+    _configure(short_tmp, OWNER)
+    with serve(short_tmp) as running:
+        yield running
+
+
+def _draft(daemon, task_id):
+    return daemon.task_dir(task_id) / "artifacts" / "review.md"
+
+
+def _add_waiting(daemon):
+    """A task that waits at an open gate, with one file to decide on."""
+    task_id = _add(daemon)
+    _set_state(daemon, task_id, "waiting_gate")
+    attempt_id = _add_attempt(daemon, task_id, state="ok", terminal_reason="ok")
+    _add_gate(daemon, task_id, attempt_id, "open")
+    draft = _draft(daemon, task_id)
+    draft.parent.mkdir()
+    draft.write_bytes(b"draft")
+    _write(
+        daemon,
+        "INSERT INTO evidence_files (attempt_id, path, bytes, sha256) VALUES (?, ?, ?, ?)",
+        *(attempt_id, "review.md", 5, hashlib.sha256(b"draft").hexdigest()),
+    )
+    return task_id
+
+
+def _decide(daemon, task_id, decision):
+    """Sign a decision on the task's draft as it is now, and send it. Returns what is stored."""
+    gate = daemon.conn.execute("SELECT id FROM gates WHERE task_id = ?", (task_id,)).fetchone()
+    used = daemon.conn.execute("SELECT count(*) FROM approvals").fetchone()
+    sha256 = hashlib.sha256(_draft(daemon, task_id).read_bytes()).hexdigest()
+    fields = {
+        "v": 1,
+        "kind": "gate_decision",
+        "key_id": OWNER.key_id,
+        "nonce": uuid.UUID(int=used[0] + 1).hex,
+        "ts": daemon.clock.now(),
+        "gate_id": gate[0],
+        "task_id": task_id,
+        "decision": decision,
+        "note_sha256": "ef" * 32,
+        "artifacts": {"review.md": sha256},
+    }
+    payload = signing.canonical(fields)
+    signature = base64.b64encode(OWNER.sign(payload)).decode("ascii")
+    response = daemon.call("gate.decide", payload=payload.decode("utf-8"), sig=signature)
+    assert response["result"]["state"] == "done"
+    return fields | {"payload": payload.decode("utf-8"), "signature": signature}
+
+
+def _decision(daemon, task_id):
+    shown = _show(daemon, task_id)
+    return shown["gate_status"], shown["decision"], shown["decided_at"]
 
 
 def _list(daemon, **params):
@@ -205,6 +292,8 @@ def test_a_queued_task_has_no_attempts_and_no_results(daemon):
         "attempts": [],
         "status_line": None,
         "gate_status": None,
+        "decision": None,
+        "decided_at": None,
         "files": [],
     }
 
@@ -326,6 +415,97 @@ def test_without_a_key_a_decided_gate_is_unverified(daemon, statuses, shown):
     assert _show(daemon, task_id)["gate_status"] == shown
     stored = daemon.conn.execute("SELECT status FROM gates ORDER BY id").fetchall()
     assert stored == [(status,) for status in statuses]
+
+
+def test_it_shows_each_tasks_own_decision_and_its_time(signed_daemon):
+    daemon = signed_daemon
+    accepted, edited, rejected = [_add_waiting(daemon) for _ in range(3)]
+    daemon.clock.advance(10)
+    _decide(daemon, accepted, "accepted")
+    daemon.clock.advance(10)
+    _draft(daemon, edited).write_text("changed by hand")
+    _decide(daemon, edited, "edited")
+    daemon.clock.advance(10)
+    _decide(daemon, rejected, "rejected")
+    daemon.clock.advance(1000)
+
+    assert _decision(daemon, accepted) == ("decided", "accepted", NOW + 10)
+    assert _decision(daemon, edited) == ("decided", "edited", NOW + 20)
+    assert _decision(daemon, rejected) == ("decided", "rejected", NOW + 30)
+
+
+def test_without_a_decision_there_is_none_to_show(signed_daemon):
+    daemon = signed_daemon
+    without_gate, waiting, cancelled = _add(daemon), _add_waiting(daemon), _add_waiting(daemon)
+    assert daemon.call("task.cancel", task_id=cancelled)["result"]["state"] == "cancelled"
+    assert _decision(daemon, without_gate) == (None, None, None)
+    assert _decision(daemon, waiting) == ("open", None, None)
+    assert _decision(daemon, cancelled) == ("closed", None, None)
+
+
+def test_a_tampered_decision_is_not_shown_but_a_new_one_is(signed_daemon):
+    daemon = signed_daemon
+    task_id = _add_waiting(daemon)
+    _decide(daemon, task_id, "accepted")
+    _draft(daemon, task_id).write_text("changed later")
+    for _ in range(2):  # the call that finds it, and one after that
+        assert _decision(daemon, task_id) == ("tampered", None, None)
+
+    daemon.clock.advance(60)
+    _decide(daemon, task_id, "rejected")
+    assert _decision(daemon, task_id) == ("decided", "rejected", NOW + 60)
+
+
+def test_an_unverified_decision_is_shown_again_with_the_right_key_back(short_tmp):
+    _configure(short_tmp, OWNER)
+    with serve(short_tmp) as daemon:
+        task_id = _add_waiting(daemon)
+        daemon.clock.advance(10)
+        _decide(daemon, task_id, "rejected")
+    _configure(short_tmp, OTHER)
+    with serve(short_tmp) as daemon:
+        assert _decision(daemon, task_id) == ("unverified", None, None)
+    _configure(short_tmp, OWNER)
+    with serve(short_tmp) as daemon:
+        assert _decision(daemon, task_id) == ("decided", "rejected", NOW + 10)
+
+
+def test_nothing_else_of_the_approval_is_returned(signed_daemon):
+    daemon = signed_daemon
+    undecided, task_id = _add(daemon), _add_waiting(daemon)
+    stored = _decide(daemon, task_id, "accepted")
+
+    shown = _show(daemon, task_id)
+
+    assert shown["decision"] == "accepted"
+    assert shown.keys() == _show(daemon, undecided).keys()  # which has a test of its own
+    returned = json.dumps(shown)
+    for name in ("nonce", "key_id", "note_sha256", "signature", "payload"):
+        assert name not in returned
+        assert stored[name] not in returned
+    assert stored["artifacts"]["review.md"] not in returned
+
+
+def test_the_decision_is_from_the_same_moment_as_the_rest(signed_daemon):
+    daemon = signed_daemon
+    task_id = _add_waiting(daemon)
+    _decide(daemon, task_id, "accepted")
+    seen = []
+
+    def write_before_the_attempts_are_read(statement):
+        if "FROM attempts" in statement and not seen:
+            seen.append(statement)
+            _write(daemon, "UPDATE approvals SET decision = 'rejected'")
+            _write(daemon, "UPDATE gates SET decided_at = 7")
+
+    params, public_key = {"task_id": task_id}, OWNER.public_key()
+    with closing(db.connect(daemon.config.db_path())) as reader:
+        reader.set_trace_callback(write_before_the_attempts_are_read)
+        before = show_task(reader, params, {}, public_key=public_key)
+        after = show_task(reader, params, {}, public_key=public_key)
+
+    assert (before["decision"], before["decided_at"]) == ("accepted", NOW)
+    assert (after["decision"], after["decided_at"]) == ("rejected", 7)
 
 
 def test_it_shows_why_a_task_failed(daemon):

@@ -37,6 +37,8 @@ _TASK_FIELDS = (
     "finished_at",
     "purged_at",
     "gate_status",
+    "decision",
+    "decided_at",
     "fail_code",
     "fail_reason",
     "status_line",

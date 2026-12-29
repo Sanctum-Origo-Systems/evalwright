@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping
 
 from evalwright.adapters.redact import redact_args
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import TaskState
+from evalwright.core.types import GateStatus, TaskState
 from evalwright.daemon.gates import gate_status
 from evalwright.daemon.identities import find_tokens
 from evalwright.daemon.rpc import InvalidParamsError
@@ -111,11 +111,12 @@ def show_task(
     *,
     public_key: str,
 ) -> dict[str, object]:
-    """One task with its attempts, latest status line, gate status and files.
+    """One task with its attempts, latest status line, gate status, decision and files.
 
     ``statuses`` holds the latest status of each attempt by ID, as the harness sent it. The gate
     status is the one from ``gates.gate_status`` with ``public_key``, the owner's in the config: no
-    signature is checked here. A value the task doesn't have is None.
+    signature is checked here. ``decision`` and ``decided_at`` are None unless that status is
+    ``decided``. A value the task doesn't have is None.
 
     Raises ``InvalidParamsError`` for params it can't use and ``NOT_FOUND`` for an unknown task.
     """
@@ -157,12 +158,29 @@ def _show(
     artifacts = conn.execute(
         "SELECT path, bytes FROM artifacts WHERE task_id = ? ORDER BY path", (task_id,)
     )
+    status = gate_status(conn, public_key, task_id)
+    decision, decided_at = None, None
+    if status == GateStatus.DECIDED:  # a tampered or unverified decision doesn't count
+        decision, decided_at = _newest_decision(conn, task_id)
     return _task(_SHOW_COLUMNS, row) | {
         "attempts": attempts,
         "status_line": _status_line(conn, task_id, attempts, statuses),
-        "gate_status": gate_status(conn, public_key, task_id),
+        "gate_status": status,
+        "decision": decision,
+        "decided_at": decided_at,
         "files": _files(artifacts),
     }
+
+
+def _newest_decision(conn: sqlite3.Connection, task_id: int) -> tuple[str | None, int | None]:
+    """The decision that the task's newest gate names, and its time. Both None without one."""
+    row = conn.execute(
+        "SELECT approvals.decision, gates.decided_at FROM gates "
+        "JOIN approvals ON approvals.id = gates.approval_id "
+        "WHERE gates.id = (SELECT max(id) FROM gates WHERE task_id = ?)",
+        (task_id,),
+    ).fetchone()
+    return row or (None, None)
 
 
 def _task(columns: tuple[str, ...], row: tuple) -> dict[str, object]:

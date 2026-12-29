@@ -129,11 +129,18 @@ def _insert_task(daemon, task_id, *, state, label, class_="mr_review", attempts=
 def _shown_task(**fields):
     """A task as ``task.show`` gives it, with some fields changed."""
     absent = ("finished_at", "purged_at", "fail_code", "fail_reason", "status_line", "gate_status")
+    absent += ("decision", "decided_at")
     return (
         _task(attempts=[], files=[], template="mr", source=FIXTURE_URL, pinned=False, not_before=0)
         | dict.fromkeys(absent)
         | fields
     )
+
+
+def _older_shown_task():
+    """A task as ``task.show`` gave it before it had the decision."""
+    newer = ("decision", "decided_at")
+    return {name: value for name, value in _shown_task().items() if name not in newer}
 
 
 def _write(daemon, sql, *values):
@@ -527,6 +534,40 @@ def test_show_prints_a_decision_that_is_not_intact_in_capitals(
     assert json.loads(out)["gate_status"] == status
 
 
+@pytest.mark.parametrize("decision", ["accepted", "edited", "rejected"])
+def test_show_prints_the_decision_after_the_gate_status(short_tmp, run, decision):
+    fields = {"gate_status": "decided", "decision": decision, "decided_at": NOW - 300}
+    result = _shown_task(state="done", **fields)
+    with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
+        code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    lines = out.splitlines()
+    start = lines.index("  gate_status: decided")
+    assert lines[start + 1 : start + 3] == [f"  decision: {decision}", "  decided_at: 5m ago"]
+
+
+@pytest.mark.parametrize(
+    ("state", "gate"),
+    [
+        ("queued", None),
+        ("waiting_gate", "open"),
+        ("cancelled", "closed"),
+        ("waiting_gate", "tampered"),
+        ("done", "decided"),  # unverified, because the config has no key
+    ],
+)
+def test_show_prints_no_decision_for_any_other_task(short_tmp, daemon, run, state, gate):
+    if gate is None:
+        _insert_task(daemon, 40, state=state, label="public")
+    else:
+        _insert_ended_task(daemon, 40, state=state, gate=gate)
+    code, out, err = run(*SHOW, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert f"  state: {state}" in out.splitlines()
+    assert "decision:" not in out
+    assert "decided_at" not in out
+
+
 @pytest.mark.parametrize(
     ("gate", "decide"),
     [("open", "then decide"), ("tampered", "the decision has to be made again")],
@@ -868,6 +909,7 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
         (SHOW, _shown_task(attempts=[{}])),
         (SHOW, _shown_task(files=None)),
         (SHOW, _shown_task(created_at="today")),
+        (SHOW, _older_shown_task()),
         (CANCEL, {}),
         (PIN, {}),
         (UNPIN, {}),
@@ -884,6 +926,7 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
         "show-attempt",
         "show-files",
         "show-created-at",
+        "show-older-daemon",
         "cancel",
         "pin",
         "unpin",
@@ -927,7 +970,7 @@ def test_add_mr_escapes_what_the_daemon_sends(short_tmp, run):
 
 def test_show_escapes_what_the_daemon_sends(short_tmp, run):
     names = ("class", "template", "source", "label", "state", "gate_status")
-    names += ("fail_code", "fail_reason", "status_line")
+    names += ("decision", "fail_code", "fail_reason", "status_line")
     result = _shown_task(**dict.fromkeys(names, HOSTILE))
     with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
         code, out, err = run(*SHOW, "--home", short_tmp)
