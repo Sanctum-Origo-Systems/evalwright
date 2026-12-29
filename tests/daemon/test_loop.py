@@ -4,6 +4,7 @@ Most tests call ``run`` in the test's own thread, with a ``wait`` that does the 
 """
 
 import fcntl
+import json
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ from loop_processes import PASSING, ReviewHarness, pass_self_test
 from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
 
 from evalwright.adapters import claude_settings
+from evalwright.adapters.base import SelfTestReport
 from evalwright.adapters.claude_code import policy_hash
 from evalwright.classes.loader import class_spec
 from evalwright.config.load import load
@@ -25,7 +27,7 @@ from evalwright.core.types import TaskLabel
 from evalwright.daemon import selftests, server
 from evalwright.daemon.context import build_context
 from evalwright.daemon.leases import FakeSpawner
-from evalwright.daemon.loop import SchedulerLoop, open_scheduler
+from evalwright.daemon.loop import EndpointChooser, SchedulerLoop, open_scheduler
 from evalwright.daemon.server import Daemon
 from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.drivers.fake import FakeDriver, FakeSource
@@ -38,6 +40,30 @@ TICK_S = 7
 NEVER_S = 100_000  # a tick interval that no test lives to see the end of
 MARKER = "marker-51be"
 URLS = tuple(f"https://example.com/x/y/pull/{n}" for n in (1, 2))
+FAILING = SelfTestReport(False, '{"probes": []}', None)
+
+
+def endpoints_config(*entries, **others):
+    """A config with an endpoint for each ID, labels and region, in that order."""
+    endpoints = [
+        {
+            "id": id_,
+            "harness": "claude_code",
+            "auth": "cloud_profile",
+            "labels": labels,
+            "env": {"EXAMPLE_REGION": region},
+        }
+        for id_, labels, region in entries
+    ]
+    return json.dumps({"endpoints": endpoints} | others)  # JSON is YAML too
+
+
+ONE_EACH = endpoints_config(
+    ("open", ["public"], "region-1"), ("work", ["work_confidential"], "region-2")
+)
+BOTH_PUBLIC = endpoints_config(
+    ("one", ["public"], "region-1"), ("two", ["public", "work_confidential"], "region-2")
+)
 
 
 class Steps:
@@ -277,9 +303,12 @@ class RecordingDriver(FixtureDriver):
 
 
 class Home:
-    """An evalwright home with a passing self-test, and the parts of its scheduler."""
+    """An evalwright home, and the parts of its scheduler.
 
-    def __init__(self, path, conn):
+    With ``passed``, the first endpoint has a passing self-test.
+    """
+
+    def __init__(self, path, conn, passed):
         self.config = load(path)
         self.conn = conn
         self.clock = FakeClock(NOW)
@@ -287,16 +316,17 @@ class Home:
         self.spawner = FakeSpawner(self.clock)
         self.harness = ReviewHarness()
         self.driver = RecordingDriver()
-        pass_self_test(self.store, self.config)
+        if passed:
+            pass_self_test(self.store, self.config)
 
-    def add_task(self, source=FIXTURE_URL):
+    def add_task(self, source=FIXTURE_URL, label=TaskLabel.PUBLIC):
         task_id = self.store.insert_task(
             owner="user",
             class_="mr_review",
             template="mr",
             spec_path="spec.md",
             spec_sha256="a" * 64,
-            label=TaskLabel.PUBLIC,
+            label=label,
             source=source,
             source_key=source,
         )
@@ -321,11 +351,21 @@ def make_home(tmp_path, no_hang):
     with closing(db.connect(tmp_path / "evalwright.db")) as conn:
         db.migrate(conn)
 
-        def make(config=""):
+        def make(config="", passed=True):
             (tmp_path / "config.yaml").write_text(config)
-            return Home(tmp_path, conn)
+            return Home(tmp_path, conn, passed)
 
         yield make
+
+
+def assert_refused(home, task_id, code):
+    """The task failed for good with ``code``, and nothing was fetched or started for it."""
+    task = home.store.get_task(task_id)
+    assert (task.state, task.fail_code) == ("failed", code)
+    assert home.driver.fetched == []
+    for table in ("attempts", "identities", "leases"):
+        assert home.rows(f"SELECT * FROM {table}") == []
+    assert home.spawner.spawns == []
 
 
 def test_a_task_is_dispatched_with_the_first_endpoint_and_the_harness(make_home):
@@ -341,6 +381,104 @@ def test_a_task_is_dispatched_with_the_first_endpoint_and_the_harness(make_home)
     assert (home.config.home / "tasks" / str(task_id) / "work/diff.patch").is_file()
     [spawned] = home.spawner.spawns
     assert spawned.runner_token != spawned.bridge_token
+
+
+def test_each_task_runs_on_the_endpoint_for_its_label_with_its_env(make_home):
+    home = make_home(ONE_EACH)
+    pass_self_test(home.store, home.config, index=1)
+    work = home.add_task(label=TaskLabel.WORK_CONFIDENTIAL)
+    public = home.add_task()
+
+    def free_the_slot():
+        home.write("DELETE FROM leases")
+
+    home.run(free_the_slot)
+    attempts = home.rows("SELECT task_id, endpoint FROM attempts ORDER BY id")
+    assert attempts == [(work, "work"), (public, "open")]
+    contexts = [
+        build_context(*spawned, config=home.config, harness=home.harness)
+        for spawned in home.spawner.spawns
+    ]
+    assert [ctx.run_spec.endpoint_env for ctx in contexts] == [
+        {"EXAMPLE_REGION": "region-2"},
+        {"EXAMPLE_REGION": "region-1"},
+    ]
+
+
+@pytest.mark.parametrize("config", ["", ONE_EACH, BOTH_PUBLIC], ids=["default", "each", "both"])
+def test_a_private_task_has_no_endpoint(make_home, config):
+    home = make_home(config)
+    for index in range(1, len(home.config.data["endpoints"])):
+        pass_self_test(home.store, home.config, index=index)
+    task_id = home.add_task(label=TaskLabel.PRIVATE)
+    home.run()
+    assert_refused(home, task_id, "LABEL_BLOCKED")
+    assert home.harness.calls == []
+
+
+def test_a_later_endpoint_is_used_if_only_that_one_has_passed(make_home):
+    home = make_home(BOTH_PUBLIC, passed=False)
+    pass_self_test(home.store, home.config, index=1)
+    task_id = home.add_task()
+    home.run()
+    assert home.store.get_task(task_id).state == "running"
+    assert home.rows("SELECT endpoint FROM attempts") == [("two",)]
+
+
+def test_an_endpoint_that_never_passed_runs_nothing(make_home):
+    home = make_home(ONE_EACH)  # the endpoint that did pass doesn't allow the label
+    task_id = home.add_task(label=TaskLabel.WORK_CONFIDENTIAL)
+    home.run()
+    assert_refused(home, task_id, "SELFTEST_REQUIRED")
+
+
+def test_an_endpoint_whose_newest_self_test_failed_runs_nothing(make_home):
+    home = make_home(ONE_EACH)
+    pass_self_test(home.store, home.config, report=FAILING)
+    task_id = home.add_task()
+    home.run()
+    assert_refused(home, task_id, "SELFTEST_REQUIRED")
+
+
+def test_an_endpoint_whose_env_changed_since_its_pass_runs_nothing(make_home):
+    make_home(endpoints_config(("open", ["public"], "region-1")))
+    home = make_home(endpoints_config(("open", ["public"], "region-2")), passed=False)
+    task_id = home.add_task()
+    home.run()
+    assert_refused(home, task_id, "SELFTEST_REQUIRED")
+
+
+@pytest.mark.parametrize(
+    ("config", "passed", "state", "code", "endpoints"),
+    [
+        (ONE_EACH, 0, "failed", "LABEL_BLOCKED", []),
+        (BOTH_PUBLIC, 1, "running", None, [("two",)]),
+    ],
+    ids=["not-allowed", "allowed"],
+)
+def test_a_label_raised_during_the_fetch_is_checked_against_the_endpoint(
+    make_home, config, passed, state, code, endpoints
+):
+    home = make_home(config, passed=False)
+    pass_self_test(home.store, home.config, index=passed)
+    home.driver = RecordingDriver(lambda: home.write("UPDATE tasks SET label='work_confidential'"))
+    task_id = home.add_task()
+    home.run()
+    task = home.store.get_task(task_id)
+    assert (task.state, task.fail_code) == (state, code)
+    assert home.driver.fetched == [FIXTURE_URL]
+    assert home.rows("SELECT endpoint FROM attempts") == endpoints
+    assert len(home.spawner.spawns) == len(endpoints)
+
+
+def test_the_endpoint_that_allows_a_task_is_the_named_one(make_home):
+    home = make_home(ONE_EACH)
+    chooser = EndpointChooser(home.config, home.store, home.harness)
+    task = home.store.get_task(home.add_task())
+    assert chooser.endpoint_allows("open", task) is True
+    assert chooser.endpoint_allows("work", task) is False
+    assert chooser.endpoint_allows("gone", task) is False
+    assert home.harness.calls == []
 
 
 def test_a_task_that_a_failed_tick_left_in_preflight_is_dispatched_later(make_home, capfd):
@@ -539,6 +677,49 @@ def test_the_daemon_answers_while_a_fetch_blocks(short_tmp):
 def _add(daemon, **changes):
     params = {"class": "mr_review", "template": "mr", "source": FIXTURE_URL} | changes
     return daemon.call("task.add", **params)
+
+
+class WatchedDriver:
+    """A driver that records the name of each method that is looked up on it."""
+
+    def __init__(self, driver):
+        self.calls = []
+        self._driver = driver
+
+    def __getattr__(self, name):
+        self.calls.append(name)
+        return getattr(self._driver, name)
+
+
+@pytest.mark.usefixtures("no_hang")
+def test_a_confidential_task_asks_nothing_of_its_host_without_an_endpoint_for_it(short_tmp):
+    rule = {"id": "ours", "match": {"host": "example.com"}, "label": "work_confidential"}
+    config = endpoints_config(("open", ["public"], "region-1"), labels={"rules": [rule]})
+    (short_tmp / "config.yaml").write_text(config)
+    source = FakeSource("t", "b", "main", "x", (), "", {}, "private")
+    driver = WatchedDriver(FakeDriver({URLS[0]: source}))
+    with serve(short_tmp, drivers=(driver,)) as daemon:
+        pass_self_test(daemon.store, daemon.config)
+        added = _add(daemon, source=URLS[0])["result"]
+        assert added["label"] == "work_confidential"
+        assert driver.calls != []
+        driver.calls.clear()
+
+        spawner = FakeSpawner(daemon.clock)
+        parts = (daemon.config, daemon.clock, ReviewHarness(), spawner)
+        run_steps(partial(open_scheduler, *parts, drivers=(driver,)), nothing)
+
+        task = daemon.store.get_task(added["task_id"])
+        assert (task.state, task.fail_code) == ("failed", "LABEL_BLOCKED")
+        assert daemon.audit()[-1][2:] == (
+            "core",
+            "preflight_failed",
+            {"check": "endpoint_label", "code": "LABEL_BLOCKED"},
+        )
+        assert driver.calls == []
+        for table in ("attempts", "identities", "leases"):
+            assert daemon.conn.execute(f"SELECT * FROM {table}").fetchall() == []
+        assert spawner.spawns == []
 
 
 def test_after_call_is_called_only_for_a_result(short_tmp, monkeypatch, capfd):
