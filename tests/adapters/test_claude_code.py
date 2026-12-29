@@ -17,6 +17,7 @@ from importlib import resources
 from pathlib import Path
 
 import pytest
+from claude_version import FORMS
 
 from evalwright.adapters import claude_code, claude_config, claude_settings
 from evalwright.adapters.base import RunHandle, RunSpec, RunStatus, Usage
@@ -229,7 +230,7 @@ def printed(monkeypatch):
 
     The answer is its exit code and what it prints, or the error that running it raises.
     """
-    answer, calls = [(0, b"2.1.358 (Claude Code)\n")], []
+    answer, calls = [(0, FORMS["public"].printed.encode())], []
     real_run = subprocess.run
 
     def fake_run(argv, **kwargs):
@@ -831,9 +832,10 @@ def test_the_version_is_the_bare_one_and_collect_reports_it(run, launched, print
     assert adapter.collect(adapter.start(run)).usage == NO_USAGE
 
 
-def test_the_version_is_read_after_the_name_of_the_program(printed):
-    printed[0][0] = (0, b"claude 9.9.9.1234 (Example Build, channel stable)\n")
-    assert ClaudeCode(HOME, PARENT_ENV, FakeClock(1000)).version() == "9.9.9.1234"
+@pytest.mark.parametrize("form", FORMS.values(), ids=FORMS)
+def test_the_version_is_read_from_what_a_real_build_prints(printed, form):
+    printed[0][0] = (0, form.printed.encode())
+    assert ClaudeCode(HOME, PARENT_ENV, FakeClock(1000)).version() == form.version
 
 
 VERSION_FAILURES = [

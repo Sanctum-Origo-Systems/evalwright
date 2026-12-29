@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from claude_version import FORMS
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from evalwright import SCHEMA_VERSION
@@ -251,13 +252,7 @@ def test_a_config_of_the_users_own_keeps_its_version(short_tmp):
     assert claude.calls == 0
 
 
-@pytest.mark.parametrize(
-    ("printed", "version"),
-    [
-        (f"{VERSION} (Claude Code)\n", VERSION),
-        ("claude 9.9.9.1234 (Example Build, channel stable)\n", "9.9.9.1234"),
-    ],
-)
+@pytest.mark.parametrize(("printed", "version"), FORMS.values(), ids=FORMS)
 def test_by_default_the_version_is_that_of_claude_on_path(
     short_tmp, monkeypatch, capsys, printed, version
 ):

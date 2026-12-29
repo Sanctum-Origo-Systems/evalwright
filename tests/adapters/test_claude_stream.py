@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+from claude_version import FORMS
 from fake_tokens import FAKE_TOKENS
 from growth import LINEAR, TIMES, growth
 
@@ -604,16 +605,15 @@ def test_the_model_of_several_is_the_one_the_run_was_started_with(usage, used, m
 
 # What `claude --version` prints
 
-NAMED_VERSION = "claude 9.9.9.1234 (Example Build, channel stable)\n"
+NAMED_VERSION = FORMS["name-first"].printed
 
 
 @pytest.mark.parametrize(
     ("output", "version"),
     [
-        (NAMED_VERSION, "9.9.9.1234"),
+        *FORMS.values(),
         ("claude   9.9.9.1234\n", "9.9.9.1234"),
         ("9.9.9.1234 (Example Build, channel stable)", "9.9.9.1234"),
-        ("2.1.358 (Claude Code)", "2.1.358"),
         ("2.1.358", "2.1.358"),
         ("claude 2.1.358-beta.1+x", "2.1.358-beta.1+x"),
     ],
