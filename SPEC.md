@@ -329,9 +329,10 @@ until then `drivers.gitlab.cli` isn't used.
   of both SHAs without files (`--filter=tree:0`), for the merge base and the messages. `files` gets
   only the two commits compared (`--depth 1`). In one repository git would take the files for
   present and then fetch them one by one, so `GIT_NO_LAZY_FETCH=1` is set.
-- **Limits.** 30 s for login and for probe, which then fail; 300 s for a fetch (`fetch_timeout`) and
-  1 GiB on disk for `source.git/` (`fetch_too_large`). At a limit the whole process group is killed.
-  Nothing is retried.
+- **Limits.** 30 s for login and for probe, which then fail; 300 s for a fetch (`fetch_timeout`),
+  1 GiB on disk for `source.git/` and 3 GiB of memory for each command together with its child
+  processes (both `fetch_too_large`). At a limit the whole process group is killed. Nothing is
+  retried.
 - **Login.** `source_login` runs `ssh -T git@<host>`. Exit 255 or a timeout fails it, with one line:
   sign in to the host again, then check with that command. An expired certificate ends there.
 - **Credentials.** The environment is `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`,
@@ -1319,8 +1320,8 @@ A day is 24 hours.
 
 - **Never touched:** pinned tasks and active ones ([Home folder](#home-folder)). So a task that
   waits at its gate or for a retry, or that was reopened as `TAMPERED`, keeps everything.
-- **Workspace:** `work/`, `run/` with the harness's raw stream, which quotes the source, and a
-  `source.git/` that a fetch left behind. For a `done` task they go at the next sweep, for a
+- **Workspace:** `work/`, `run/` with the harness's raw stream, which quotes the source, and every
+  `source*.git` that a fetch left behind. For a `done` task they go at the next sweep, for a
   `failed`, `cancelled` or `graded` one `work_on_failure_days` after `finished_at`. `spec.md` and
   `artifacts/`, whose files a stored decision covers, stay until the purge.
 - **Purge:** `tasks/<id>/` as a whole and the evidence folder of each of its attempts, once
@@ -1402,7 +1403,9 @@ may set either to another path.
 An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud_profile` (a
 cloud model provider, through the variables in its `env`); the self-test's auth path uses the
 same names. An endpoint may add `env` (the provider variables it passes to the harness) and
-`classes`. A changed `harness` or `env` of an endpoint needs a new self-test.
+`classes`. The `env` of a `cloud_profile` endpoint must turn its provider on
+([Provider switches](#provider-switches)). A changed `harness` or `env` of an endpoint needs a new
+self-test.
 `evalwright doctor --live` tests one endpoint, the first or the one `--endpoint` names, with its
 `env` and a harness config folder of its own, `<home>/selftest/config`. For `subscription_login` the
 user signs in to that folder once; evalwright never copies a login.
@@ -1418,6 +1421,26 @@ checked before anything binds or connects: `evalwright init`, `daemon`, `doctor`
 command that needs the daemon fail with exit 1 and one line naming the path, its length and the
 limit, with the hint to set `socket:` in `config.yaml` to a shorter path. Doctor reports it as
 the `socket_path` check. Never a raw `OSError`.
+
+## Provider switches
+
+One variable makes Claude Code use a cloud model provider. If it is missing or misspelled, the
+harness silently uses whatever login it finds, and a confidential source could go to another
+account. So the config is refused when it's loaded, unless the `env` of every endpoint with
+`auth: cloud_profile` turns on at least one of the switches that the Claude Code documentation
+names:
+
+- `CLAUDE_CODE_USE_ANTHROPIC_AWS`
+- `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`
+- `CLAUDE_CODE_USE_BEDROCK`
+- `CLAUDE_CODE_USE_FOUNDRY`
+- `CLAUDE_CODE_USE_MANTLE`
+- `CLAUDE_CODE_USE_VERTEX`
+
+In the code the list is `PROVIDER_SWITCHES` in `config/schema.py`, one name per line. A switch is on
+when `env` has exactly this name with the value `1`, `true`, `yes` or `on`, in any letter case. A
+base URL, such as a gateway's, isn't a switch. The error is one line with the endpoint's `id` and
+the names of the switches, never a value from `env`.
 
 ## Store schema
 
