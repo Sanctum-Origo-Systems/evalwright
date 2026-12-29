@@ -17,7 +17,7 @@ from pathlib import Path
 
 import loop_processes
 import pytest
-from drivers.git_host import HOST, GitHost
+from drivers.git_host import GIT_HOST, HOST, GitHost
 from loop_processes import OFF_THE_DIFF, ON_THE_DIFF, TICKED, WORKED, pass_self_test
 
 from evalwright import __version__
@@ -239,6 +239,29 @@ def test_a_failure_of_ssh_fails_the_task_before_the_harness(short_tmp, host, sta
     assert len(host.calls) == 1
     _assert_never_started(home, task_id)
     daemon.end()
+
+
+def test_a_website_that_does_not_serve_git_fails_the_task(short_tmp, host, start, capsys):
+    home = Home(short_tmp)
+    url, _ = _merge_request(host)
+    host.serve_as(GIT_HOST)
+    daemon = start(home)
+    assert daemon.run("add", "mr", url) == 0
+    daemon.expect(TICKED)
+
+    capsys.readouterr()
+    assert daemon.run("show", "1", "--json") == 0
+    task = json.loads(capsys.readouterr().out)
+    assert (task["state"], task["fail_code"]) == ("failed", "PREFLIGHT_FAILED")
+    hint = f"check your login with: ssh -T git@{HOST}"
+    assert hint in task["fail_reason"]
+    assert task["attempts"] == []
+    assert [call.host for call in host.calls] == [HOST]
+    _assert_never_started(home, 1)
+    daemon.end()  # it has printed nothing but its usual lines
+
+    assert home.files_with(hint) != []  # so the search does find what is kept
+    assert home.files_with("Connection timed out") == []  # only ssh prints that
 
 
 @pytest.mark.parametrize(

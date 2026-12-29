@@ -3,7 +3,7 @@
 import subprocess
 
 import pytest
-from drivers.git_host import HOST, GitHost
+from drivers.git_host import GIT_HOST, HOST, GitHost
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import Check
@@ -90,6 +90,24 @@ def _merge_request(host: GitHost) -> tuple[str, str]:
 
 def _set_default(host: GitHost, name: bytes) -> None:
     (host.repository(PROJECT) / "HEAD").write_bytes(b"ref: " + name + b"\n")
+
+
+# The stand-in itself
+
+
+@pytest.mark.parametrize(("served", "other"), [(HOST, GIT_HOST), (GIT_HOST, HOST)])
+def test_the_stand_in_answers_for_one_host_only(host, served, other):
+    if served != HOST:
+        host.serve_as(served)
+    done = [
+        subprocess.run(
+            [host.bin / "ssh", "-T", f"git@{name}"], env=host.environ, stderr=subprocess.PIPE
+        )
+        for name in (served, other)
+    ]
+    timed_out = f"ssh: connect to host {other} port 22: Connection timed out\n"
+    assert [(ssh.returncode, ssh.stderr) for ssh in done] == [(0, b""), (255, timed_out.encode())]
+    assert [call.host for call in host.calls] == [served, other]
 
 
 # Without a command
@@ -243,6 +261,23 @@ def test_no_check_holds_what_comes_from_the_source(host, clock, driver, no_hang)
         assert "\n" not in check.hint
         for secret in ("fox-team", "brown-fox", "lazy-dog", "main", MARKER):
             assert secret not in repr(check)
+
+
+# A website that doesn't serve git
+
+
+def test_only_the_host_of_the_url_is_asked(host, commands, clock, driver):
+    _merge_request(host)
+    host.serve_as(GIT_HOST)
+    assert driver.check_login(HOST) == SIGN_IN
+    assert [call.host for call in host.calls] == [HOST]
+    assert driver.probe(URL) == UNREADABLE
+    assert [call.host for call in host.calls] == [HOST, HOST]
+
+    # Under the name that is served, all of it is there.
+    driver = GitLabDriver([GIT_HOST], commands, clock)
+    assert driver.check_login(GIT_HOST) == LOGIN_OK
+    assert driver.probe(URL.replace(HOST, GIT_HOST)) == PROBE_OK
 
 
 # The two revisions
