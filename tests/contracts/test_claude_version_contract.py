@@ -43,7 +43,8 @@ def read(short_tmp):
 
 @pytest.mark.parametrize("form", FORMS.values(), ids=FORMS)
 def test_all_three_read_the_version_that_a_real_build_prints(read, form):
-    assert read(form.printed) == {"run": form.version, "init": form.version, "doctor": "pass"}
+    doctor = "pass" if form == FORMS["public"] else "launcher"
+    assert read(form.printed) == {"run": form.version, "init": form.version, "doctor": doctor}
 
 
 def test_none_of_them_takes_a_number_from_a_line_before_the_version(read):

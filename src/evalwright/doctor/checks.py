@@ -39,6 +39,7 @@ MIN_PYTHON = (3, 13)
 _NO_CONFIG = "the config can't be loaded: fix what the config check reports, then try again"
 _START = "start it with evalwright daemon --foreground and the same --home"
 _NO_CLAUDE = "claude isn't on PATH: install Claude Code, or add its folder to PATH"
+_LAUNCHER = 'claude is a launcher or another build, see "Launchers" in SECURITY.md'
 
 # What Claude Code's sandbox needs on Linux, and how a hint names it.
 _SANDBOX_TOOLS = {"bwrap": "bwrap (package bubblewrap)", "socat": "socat"}
@@ -276,12 +277,24 @@ def sweep_job(ctx: DoctorContext) -> _Outcome:
 
 @as_check
 def harness_installed(ctx: DoctorContext) -> _Outcome:
-    return _PASS if ctx.which("claude") else (Status.FAIL, _NO_CLAUDE)
+    """``claude`` is on PATH. A script is only a warning: it may add settings of its own."""
+    claude = ctx.which("claude")
+    if not claude:
+        return Status.FAIL, _NO_CLAUDE
+    try:
+        with open(claude, "rb") as file:  # follows links: the usual install is one
+            is_script = file.read(2) == b"#!"
+    except OSError:  # a program can run without being readable
+        is_script = False
+    return (Status.WARN, _LAUNCHER) if is_script else _PASS
 
 
 @as_check
 def harness_version(ctx: DoctorContext) -> _Outcome:
-    """The installed version is the tested one. Another version is only a warning."""
+    """The installed version is the tested one, printed as Claude Code prints it.
+
+    Another version, or another form of the output, is only a warning.
+    """
     claude = ctx.which("claude")
     if not claude:
         return Status.FAIL, _NO_CLAUDE
@@ -296,14 +309,16 @@ def harness_version(ctx: DoctorContext) -> _Outcome:
     if done.returncode != 0:
         return Status.FAIL, f"claude --version ended with {done.returncode}: {fix}"
     try:
-        installed = version_in(done.stdout.decode("utf-8"))
+        printed = done.stdout.decode("utf-8")
     except UnicodeDecodeError:
-        installed = None
+        printed = ""
+    installed = version_in(printed)
     if installed is None:
         return Status.FAIL, f"claude --version printed no version: {fix}"
     tested = ctx.config.data["harness"]["claude_code"]["tested_version"]
     if installed == tested:
-        return _PASS
+        usual = printed.strip() in (installed, f"{installed} (Claude Code)")
+        return _PASS if usual else (Status.WARN, _LAUNCHER)
     return Status.WARN, (
         f"claude is {installed}, but the tested version is {tested}: run evalwright doctor --live, "
         "and if it passes, set harness.claude_code.tested_version to the installed version"
