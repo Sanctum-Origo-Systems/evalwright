@@ -8,11 +8,14 @@ import json
 import os
 import sqlite3
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
-from evalwright.adapters.base import SelfTestReport
+from evalwright.adapters.base import Harness, SelfTestReport
+from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.classes.loader import class_names, class_spec
+from evalwright.config.load import Config
 from evalwright.security.signing import canonical
 from evalwright.store.repo import SqliteStore, transaction
 
@@ -47,6 +50,37 @@ def endpoint_sha256(harness: str, env: Mapping[str, str]) -> str:
     if data is None:  # raised out here: the original error holds every value
         raise ValueError("the endpoint's harness or env has text that isn't valid Unicode")
     return hashlib.sha256(data).hexdigest()
+
+
+def policy_hashes(harness: Harness, classes: Iterable[str]) -> dict[str, str]:
+    """The policy hash that a task of each of the classes runs with, by the class's name."""
+    tools = {name: class_spec(name).allowed_tools for name in classes}
+    return {name: harness.policy_hash(own, needs_sandbox(own)) for name, own in tools.items()}
+
+
+def expected_settings(
+    config: Config, harness: Harness, endpoint_id: object
+) -> dict[str, object] | None:
+    """What a self-test of the endpoint must have run with to count under ``config``.
+
+    That is the rest of its ``SelfTestKey``, with the policy hash of every class. The harness
+    version isn't in it: that is looked up for each task. No value of ``env`` is in it either.
+    None if no self-test can count: the endpoint isn't in ``config``, or its settings have no hash.
+    """
+    for endpoint in config.data["endpoints"]:
+        if endpoint["id"] == endpoint_id:
+            break
+    else:
+        return None
+    try:
+        settings = endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
+    except ValueError:
+        return None
+    return {
+        "auth_path": endpoint["auth"],
+        "endpoint_sha256": settings,
+        "policy_hashes": policy_hashes(harness, class_names()),
+    }
 
 
 def record(

@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import hashlib
 import os
 import select
 import selectors
@@ -21,8 +22,9 @@ import pytest
 from loop_processes import FETCHING, ReviewHarness, pass_self_test
 
 import evalwright
+from evalwright.adapters.claude_code import policy_hash
 from evalwright.classes import loader
-from evalwright.classes.loader import ClassSpec
+from evalwright.classes.loader import ClassSpec, class_spec
 from evalwright.cli import main as main_module
 from evalwright.cli.client import call
 from evalwright.cli.main import build_parser, main
@@ -361,6 +363,24 @@ def test_the_command_puts_the_handlers_and_the_wakeup_fd_back(run_steps):
             after = signal.set_wakeup_fd(original)
         assert after == sender.fileno()
     assert [signal.getsignal(signum) for signum in SIGNUMS] == handlers
+
+
+def test_a_ping_that_names_an_endpoint_is_told_which_self_test_counts(short_tmp, spawn_ready):
+    spawn_ready(short_tmp)
+    settings = hashlib.sha256(b'{"env":{},"harness":"claude_code"}').hexdigest()
+    names = ("mr_review", "research")
+    expected = {
+        "auth_path": "subscription_login",
+        "endpoint_sha256": settings,
+        "policy_hashes": {
+            name: policy_hash(class_spec(name).allowed_tools, False) for name in names
+        },
+    }
+    answer = call("daemon.ping", {"endpoint": "claude-max"}, home=short_tmp)
+    assert answer == {**PING_RESULT, "selftest": expected}
+    for name in ("other", None, ["claude-max"]):
+        answer = call("daemon.ping", {"endpoint": name}, home=short_tmp)
+        assert answer == {**PING_RESULT, "selftest": None}
 
 
 # The command on PATH

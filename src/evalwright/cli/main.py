@@ -110,7 +110,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             if method in _WAKING_METHODS:
                 loop.wake()
 
-        daemon = Daemon(config, SqliteStore(conn, clock), clock, after_call=after_call)
+        store = SqliteStore(conn, clock)
+        daemon = Daemon(config, store, clock, after_call=after_call, harness=harness)
         spawner = ProcessSpawner(
             partial(build_context, config=config, harness=harness), config.socket_path()
         )
@@ -208,7 +209,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     _check_env(endpoint, path)
     settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
     _check_command_on_path()
-    _check_daemon(config)
+    hashes = selftests.policy_hashes(harness, endpoint.get("classes", class_names()))
+    _check_daemon(config, endpoint, settings, hashes)
     if endpoint["auth"] == "subscription_login":  # else the provider's own credentials decide
         _check_login(args.home, endpoint)
     runs = sum(harness_runs(plan(tools, needs_sandbox(tools))) for tools in classes)
@@ -220,7 +222,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         for number, (tools, names) in enumerate(classes.items()):
             sandbox = needs_sandbox(tools)
             version = _version(harness)  # before: the harness may update itself during the test
-            policy_hash = harness.policy_hash(tools, sandbox)
+            policy_hash = hashes[names[0]]
             if number == 0:
                 # A stdout that is broken doesn't stop the results from being stored.
                 with suppress(Exception):
@@ -256,14 +258,45 @@ def _endpoint_to_test(config: Config, endpoint_id: str | None) -> tuple[Mapping[
     raise _UsageError(f"the config has no endpoint {endpoint_id}: use an id from its endpoints")
 
 
-def _check_daemon(config: Config) -> None:
-    """Raise ``DaemonNotRunningError`` if no daemon answers: some probes need it."""
+def _check_daemon(
+    config: Config, endpoint: Mapping[str, object], settings: str, hashes: Mapping[str, str]
+) -> None:
+    """Check that a daemon answers, which some probes need, and that the result counts for it.
+
+    ``settings`` is the endpoint's ``endpoint_sha256``, and ``hashes`` has the policy hash of each
+    class to test. Raises ``DaemonNotRunningError`` if no daemon answers, and ``SelfTestError`` if
+    it has other code or another config than this command.
+    """
+    params = {"endpoint": endpoint["id"]}
     try:
-        call("daemon.ping", {}, config=config, timeout=_PING_WAIT_S)
+        answer = call("daemon.ping", params, config=config, timeout=_PING_WAIT_S)
     except ClientError as error:
         if error.code is not None:  # it did answer, with an error
             raise
         raise DaemonNotRunningError(str(error)) from error
+    difference = _difference(answer, endpoint["auth"], settings, hashes)
+    if difference is not None:
+        raise SelfTestError(
+            f"the running daemon has {difference}, so the result would not count: stop it, "
+            "then start evalwright daemon --foreground with the same --home"
+        )
+
+
+def _difference(
+    answer: Mapping[str, object], auth_path: str, settings: str, hashes: Mapping[str, str]
+) -> str | None:
+    """What the daemon that gave this answer has other than this command, or None."""
+    # Older code may have the same version number, but it doesn't say what it expects.
+    if answer.get("version") != __version__ or "selftest" not in answer:
+        return "another version of evalwright"
+    expected = answer["selftest"]
+    if expected is None:
+        return "no usable settings for this endpoint"
+    if expected["auth_path"] != auth_path or expected["endpoint_sha256"] != settings:
+        return "other settings for this endpoint"
+    if any(expected["policy_hashes"].get(name) != own for name, own in hashes.items()):
+        return "another policy"
+    return None
 
 
 def _check_login(home: Path, endpoint: Mapping[str, object]) -> None:

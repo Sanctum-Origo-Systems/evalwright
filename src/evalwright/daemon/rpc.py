@@ -247,7 +247,8 @@ def _failure(request_id: object, error: EvalwrightError) -> dict[str, object]:
     return _error(request_id, error.code, error.message or error.code.name, error.data)
 
 
-def _ping(params: dict[str, object], identity: Identity) -> dict[str, object]:
+def ping(params: dict[str, object], identity: Identity) -> dict[str, object]:
+    """What every daemon answers to ``daemon.ping``. ``server.py`` may add to it."""
     return {
         "ok": True,
         "version": __version__,
@@ -256,4 +257,4 @@ def _ping(params: dict[str, object], identity: Identity) -> dict[str, object]:
     }
 
 
-register("daemon.ping", _ping, METHOD_SCOPES["daemon.ping"])
+register("daemon.ping", ping, METHOD_SCOPES["daemon.ping"])
