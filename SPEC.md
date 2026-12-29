@@ -1356,11 +1356,12 @@ A day is 24 hours.
 - **Clock.** A clock that was set far ahead would make everything due at once. So when something is
   due, no sweep deletes anything for 20 hours after a step of over 14 days between one audit row and
   the next, or between the newest one and now. In the second case the sweep first writes a `refused`
-  row with the reason `clock_step`, which records the step. A row dated later than now holds nothing:
-  the clock was set back since. If the newest row is over a day ahead, the sweep adds the same row at
-  the time of now, also with nothing due, or a second step ahead wouldn't show. The log and
-  `evalwright clean` say until when nothing is deleted, and to check the clock. A computer that was
-  off that long, or had nothing to do, waits too.
+  row with the reason `clock_step`, which records the step. A row dated later than now is left out:
+  the clock was set back since. The newest one that isn't later is compared with now instead, or a
+  clock that was put only partly right would delete at once. If the newest row is over a day ahead,
+  the sweep adds the same row at the time of now, also with nothing due, or a second step ahead
+  wouldn't show. The log and `evalwright clean` say until when nothing is deleted, and to check the
+  clock. A computer that was off that long, or had nothing to do, waits too.
 
 ## Config
 
