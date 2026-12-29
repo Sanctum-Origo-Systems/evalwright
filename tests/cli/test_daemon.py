@@ -933,8 +933,11 @@ class OldTasks:
 
 
 @pytest.fixture
-def old_tasks(short_tmp):
-    """Make the ``OldTasks`` of ``short_tmp``. The daemon ticks once, unless something wakes it."""
+def old_tasks(short_tmp, no_hang):
+    """Make the ``OldTasks`` of ``short_tmp``. The daemon ticks once, unless something wakes it.
+
+    With ``no_hang``, because a daemon that doesn't sweep would leave a test waiting for ever.
+    """
     (short_tmp / "logs").mkdir()  # as ``evalwright init`` does
     with closing(db.connect(short_tmp / "evalwright.db")) as conn:
         db.migrate(conn)
