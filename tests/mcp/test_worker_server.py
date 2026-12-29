@@ -503,7 +503,7 @@ def test_a_full_queue_sees_the_end_of_stdin_when_the_call_has_ended(monkeypatch,
 
     def call(*args, **kwargs):  # to a daemon that never answers
         made.append(args)
-        closed.wait(WAIT_SECONDS)  # however long a busy machine takes to fill the pipe
+        closed.wait(WAIT_SECONDS)  # the first call is still waiting when stdin ends
         threading.Event().wait(0.2)
         raise ClientError("out of time")
 
@@ -624,13 +624,13 @@ def test_the_process_answers_each_request_at_once_and_exits_0_when_stdin_closes(
 
 @pytest.mark.parametrize("process", [HURRIED_COMMAND], indirect=True, ids=["hurried"])
 def test_the_process_exits_0_soon_after_stdin_closes_during_a_call(short_tmp, process):
-    ids = list(range(240))  # one after the other, their calls would take a minute
+    ids = list(range(60))  # one after the other, their calls would take 15 seconds
     with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
         for id_ in ids:
             process.stdin.write(json.dumps(report(id_, "x")).encode() + b"\n")
         process.stdin.flush()
         assert daemon.asked.wait(WAIT_SECONDS), "the call was not made"
-        out, err = process.communicate(timeout=WAIT_SECONDS)  # it closes stdin
+        out, err = process.communicate(timeout=10)  # it closes stdin
     assert (process.returncode, err) == (0, b"")
     responses = [json.loads(line) for line in out.splitlines()]
     assert [response["id"] for response in responses] == ids
