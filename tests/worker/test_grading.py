@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from evalwright.worker.__main__ import _stop
-from evalwright.worker.grading import grade_attempt, load_graders
+from evalwright.worker.grading import grade_attempt, grading_hook, load_graders
 
 ROOT = Path(__file__).resolve().parents[2]
 GRADERS_PY = ROOT / "evals/graders.py"
@@ -153,6 +153,38 @@ def test_the_repos_graders_grade_a_recorded_case(case, failing):
         *RULES,
     ]
     assert {grade["grader"] for grade in grades if not grade["passed"]} == failing
+
+
+def context(**changes) -> SimpleNamespace:
+    """The fields of an ``AttemptContext`` that ``grading_hook`` reads."""
+    fields = {"fixture": True, "fixture_dir": FIXTURE, "graders_file": GRADERS_PY}
+    return SimpleNamespace(**fields | changes)
+
+
+def test_the_hook_grades_with_the_answer_key_and_the_graders_of_the_context():
+    hook = grading_hook(context())
+    graders = load_graders(GRADERS_PY)
+    for case in ("known-pass", "fail-planted-missed"):
+        assert hook(CASES / case, CLEAN) == grade_attempt(CASES / case, CLEAN, FIXTURE, graders)
+
+
+def test_a_real_task_has_no_hook_even_with_paths():
+    assert grading_hook(context(fixture=False)) is None
+
+
+def test_a_fixture_folder_that_cannot_be_looked_up_is_a_failed_grade(tmp_path):
+    name = "a" * 5000  # too long for any folder
+    [grade] = grading_hook(context(fixture_dir=tmp_path / name))(tmp_path, CLEAN)
+    assert (grade["grader"], grade["passed"]) == ("graders_loaded", False)
+    assert str(tmp_path) not in grade["detail"]
+
+
+def test_a_signal_while_the_hook_loads_the_graders_ends_the_worker(worker_signals, tmp_path):
+    path = tmp_path / "graders.py"
+    path.write_text("import signal\nsignal.raise_signal(signal.SIGTERM)\nGRADERS = {}\n")
+    with pytest.raises(SystemExit) as stopped:
+        grading_hook(context(graders_file=path))
+    assert stopped.value.code == 128 + signal.SIGTERM
 
 
 def test_results_come_in_name_order_before_the_process_rules():

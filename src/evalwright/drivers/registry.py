@@ -11,14 +11,23 @@ from evalwright.drivers.fixture import FixtureDriver
 from evalwright.drivers.gitlab import GitLabDriver
 
 
+def _evals_dir() -> Path:
+    package = Path(__file__).resolve().parents[1]
+    # Only a checkout has the package in src/. Elsewhere, an evals/ above it is another project's.
+    return (package.parents[1] if package.parent.name == "src" else package) / "evals"
+
+
+EVALS_DIR = _evals_dir()
+"""``evals/`` of the source checkout that the package runs from. An installed package has none: then
+this is a path inside the package, where nothing is."""
+
+
 def _fixture_driver() -> FixtureDriver:
     """Serves the whole suite in a source checkout, and else the package's one demo fixture."""
-    here = Path(__file__).resolve()
-    suite = here.parents[3] / "evals" / "fixtures"
-    # Only a checkout has the package in src/. Elsewhere, evals/fixtures/ is another project's.
-    if here.parents[2].name == "src" and suite.is_dir():
+    suite = EVALS_DIR / "fixtures"
+    if suite.is_dir():
         return FixtureDriver(suite)
-    return FixtureDriver(here.parent / "fixtures", installed=True)
+    return FixtureDriver(Path(__file__).resolve().parent / "fixtures", installed=True)
 
 
 DRIVERS: tuple[SourceDriver, ...] = (_fixture_driver(),)

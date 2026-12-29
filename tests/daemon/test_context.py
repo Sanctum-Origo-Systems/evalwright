@@ -56,6 +56,8 @@ TASK = Task(
     finished_at=None,
     purged_at=None,
 )
+EVAL_TASK = dataclasses.replace(TASK, eval_run_id=3)
+REPO = Path(__file__).resolve().parents[2]
 ATTEMPT = Attempt(
     **{
         **dict.fromkeys(field.name for field in dataclasses.fields(Attempt)),
@@ -98,9 +100,11 @@ def home(tmp_path: Path) -> Path:
     return tmp_path / "home"
 
 
-def build(config: Config, task: Task = TASK, attempt: Attempt = ATTEMPT) -> AttemptContext:
+def build(
+    config: Config, task: Task = TASK, attempt: Attempt = ATTEMPT, **options: Path
+) -> AttemptContext:
     """Called the way the spawner calls it."""
-    builder = partial(build_context, config=config, harness=HARNESS)
+    builder = partial(build_context, config=config, harness=HARNESS, **options)
     return builder(task, attempt, RUNNER_TOKEN, BRIDGE_TOKEN)
 
 
@@ -147,11 +151,14 @@ def test_every_field_of_a_review(home, monkeypatch):
         wall_clock_s=45 * 60,
         lease_ttl_s=20 * 60,
         heartbeat_s=2 * 60,
+        fixture_dir=None,
+        graders_file=None,
     )
 
 
-def test_every_field_has_its_type(home):
-    ctx = build(configure(home))
+@pytest.mark.parametrize("task", [TASK, EVAL_TASK], ids=["real", "eval"])
+def test_every_field_has_its_type(home, task):
+    ctx = build(configure(home), task)
     run = ctx.run_spec
     for path in (ctx.home, run.task_dir, run.mcp_config, run.evidence_dir):
         assert isinstance(path, Path)
@@ -187,12 +194,48 @@ def test_the_bounds_only_lower_the_caps(home, bounds, turn_cap, wall_clock_s):
     assert (ctx.run_spec.turn_cap, ctx.wall_clock_s) == (turn_cap, wall_clock_s)
 
 
-@pytest.mark.parametrize("source", ["fixture://mr-none-check", None])
-def test_only_a_task_of_an_eval_run_is_a_fixture(home, source):
+def test_a_task_of_an_eval_run_is_a_fixture_with_the_paths_to_grade_it(home, tmp_path):
     config = configure(home)
+    ctx = build(config, EVAL_TASK, evals_dir=tmp_path / "missing")
+    assert ctx.fixture is True
+    assert ctx.fixture_dir == tmp_path / "missing/fixtures/mr-none-check"
+    assert ctx.graders_file == tmp_path / "missing/graders.py"
+
+    ctx = build(config, EVAL_TASK)
+    assert ctx.fixture_dir == REPO / "evals/fixtures/mr-none-check"
+    assert ctx.graders_file == REPO / "evals/graders.py"
+
+
+@pytest.mark.parametrize(
+    "source", ["fixture://mr-none-check", "https://example.com/pull/1", "fixture://", None]
+)
+def test_a_task_that_a_user_added_is_no_fixture_and_has_no_grading_paths(home, tmp_path, source):
     task = dataclasses.replace(TASK, source=source)
-    assert build(config, task).fixture is False
-    assert build(config, dataclasses.replace(task, eval_run_id=3)).fixture is True
+    ctx = build(configure(home), task, evals_dir=tmp_path)
+    assert (ctx.fixture, ctx.fixture_dir, ctx.graders_file) == (False, None, None)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "https://example.com/pull/1",
+        "fixture://../x",
+        "fixture://",
+        "fixture://mr-none-check/..",
+        "x-fixture://mr-none-check",
+        None,
+    ],
+)
+def test_a_task_of_an_eval_run_without_a_fixture_source_raises(home, source):
+    with pytest.raises(ValueError, match="fixture://<name>"):
+        build(configure(home), dataclasses.replace(EVAL_TASK, source=source))
+
+
+def test_the_run_spec_has_neither_grading_path(home, tmp_path):
+    ctx = build(configure(home), EVAL_TASK, evals_dir=tmp_path / "distinctive")
+    assert "distinctive" in str(ctx.fixture_dir)
+    text = repr([getattr(ctx.run_spec, field.name) for field in dataclasses.fields(RunSpec)])
+    assert "distinctive" not in text
 
 
 def test_the_attempts_endpoint_is_used_and_its_env_may_be_missing(home):

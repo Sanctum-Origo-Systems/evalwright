@@ -13,6 +13,8 @@ from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.types import Attempt, Task
 from evalwright.daemon.selftests import endpoint_sha256
+from evalwright.drivers.fixture import _URL as _FIXTURE_URL
+from evalwright.drivers.registry import EVALS_DIR
 from evalwright.security.endpoints import Endpoint, endpoints
 from evalwright.worker.runner import AttemptContext
 
@@ -36,13 +38,19 @@ def build_context(
     *,
     config: Config,
     harness: Harness,
+    evals_dir: Path = EVALS_DIR,
 ) -> AttemptContext:
     """The context of ``attempt``, from its row, its task's class and the config.
 
+    For a task of an eval run, it has the paths of the fixture and the graders in ``evals_dir``.
+    The worker checks whether they exist.
+
     It reads and writes no file of the task. Raises ``ValueError`` for a class without an entry in
-    the output table and for an endpoint that isn't in the config, and ``ValueError`` or
-    ``KeyError`` for a broken prompt template.
+    the output table, for an endpoint that isn't in the config and for a task of an eval run whose
+    source is no fixture, and ``ValueError`` or ``KeyError`` for a broken prompt template.
     """
+    # Not by the source: a fixture:// task that a user added is a real task and gets a gate.
+    fixture = task.eval_run_id is not None
     class_outputs = _class_outputs(task.class_)
     endpoint = _endpoint(config, attempt.endpoint)
     bounds, scheduler = config.data["bounds"], config.data["scheduler"]
@@ -68,8 +76,7 @@ def build_context(
             sandbox=sandbox,
             evidence_dir=Path(attempt.evidence_dir),
         ),
-        # Not by the source: a fixture:// task that a user added is a real task and gets a gate.
-        fixture=task.eval_run_id is not None,
+        fixture=fixture,
         class_outputs=class_outputs,
         endpoint=attempt.endpoint,
         auth_path=endpoint.auth,
@@ -81,7 +88,17 @@ def build_context(
         wall_clock_s=spec.wall_clock_minutes * 60,
         lease_ttl_s=scheduler["lease_ttl_minutes"] * 60,
         heartbeat_s=scheduler["lease_heartbeat_minutes"] * 60,
+        fixture_dir=evals_dir / "fixtures" / _fixture_name(task.source) if fixture else None,
+        graders_file=evals_dir / "graders.py" if fixture else None,
     )
+
+
+def _fixture_name(source: str | None) -> str:
+    # From the task's row, never from work/meta.json, which the harness can write.
+    match = _FIXTURE_URL.fullmatch(source or "")
+    if match is None:
+        raise ValueError("the source of an eval run's task isn't of the form fixture://<name>")
+    return match[1]
 
 
 def _class_outputs(class_: str) -> tuple[str, ...]:

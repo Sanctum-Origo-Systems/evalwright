@@ -117,6 +117,7 @@ class World:
             owner="user",
             class_=class_,
             template=class_,
+            source="fixture://mr-none-check" if fixture else None,
             spec_path="spec.md",
             spec_sha256="a" * 64,
             label=TaskLabel.PUBLIC,

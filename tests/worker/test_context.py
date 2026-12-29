@@ -44,7 +44,10 @@ CTX = AttemptContext(
     wall_clock_s=900,
     lease_ttl_s=1500,
     heartbeat_s=60,
+    fixture_dir=Path("/example/evals/fixtures/mr-none-check"),
+    graders_file=Path("/example/evals/graders.py"),
 )
+OPTIONAL = [("attempt", "fixture_dir"), ("attempt", "graders_file")]
 ATTEMPT_FIELDS = [("attempt", field.name) for field in dataclasses.fields(AttemptContext)]
 RUN_SPEC_FIELDS = [("attempt", "run_spec", field.name) for field in dataclasses.fields(RunSpec)]
 FIELDS = [("attempt",), ("socket_path",), *ATTEMPT_FIELDS, *RUN_SPEC_FIELDS]
@@ -84,6 +87,7 @@ def test_the_context_the_home_and_the_socket_path_come_back_with_their_types():
     assert type(ctx.run_spec) is RunSpec
     paths = [ctx.home, socket_path]
     paths += [ctx.run_spec.task_dir, ctx.run_spec.mcp_config, ctx.run_spec.evidence_dir]
+    paths += [ctx.fixture_dir, ctx.graders_file]
     assert all(isinstance(path, Path) for path in paths)
     assert type(ctx.run_spec.allowed_tools) is tuple
     assert type(ctx.class_outputs) is tuple
@@ -106,6 +110,14 @@ def test_empty_and_unusual_values_come_back_equal():
     assert ctx == original
     assert ctx.fixture is False
     assert ctx.class_outputs == ctx.run_spec.allowed_tools == ()
+
+
+def test_a_context_without_the_grading_paths_comes_back_without_them():
+    original = dataclasses.replace(CTX, fixture_dir=None, graders_file=None)
+    ctx, _ = read_context(write_context(original, SOCKET))
+    assert ctx == original
+    assert ctx.fixture_dir is None
+    assert ctx.graders_file is None
 
 
 def test_no_repr_of_what_is_read_has_the_token():
@@ -142,6 +154,8 @@ def test_json_that_is_not_an_object_is_refused(value):
 def test_a_wrongly_typed_field_is_refused_by_name(field):
     # The type of no field: a number isn't text, a float no integer, and a list item no string.
     for wrong in [None, 1.5, [TOKEN, 1], {TOKEN: [TOKEN]}]:
+        if wrong is None and field in OPTIONAL:
+            continue
         message = sent()
         parent_of(message, field)[field[-1]] = wrong
         assert ".".join(field) in refusal(json.dumps(message).encode())

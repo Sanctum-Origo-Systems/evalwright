@@ -8,6 +8,7 @@ import sys
 from importlib.resources import files
 from importlib.util import module_from_spec, resolve_name, spec_from_file_location
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -49,12 +50,17 @@ def _copy_package(parent: Path) -> Path:
     )
 
 
-def _registered_driver(package: Path) -> FixtureDriver:
-    """The one driver in ``DRIVERS`` of the ``registry.py`` in ``package``."""
+def _load_registry(package: Path) -> ModuleType:
+    """The ``registry.py`` in ``package``, as a module of its own."""
     spec = spec_from_file_location("copied_registry", package / "registry.py")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
-    [driver] = module.DRIVERS
+    return module
+
+
+def _registered_driver(package: Path) -> FixtureDriver:
+    """The one driver in ``DRIVERS`` of the ``registry.py`` in ``package``."""
+    [driver] = _load_registry(package).DRIVERS
     return driver
 
 
@@ -172,6 +178,16 @@ def test_the_fixtures_of_a_project_that_holds_the_package_are_not_served(tmp_pat
     (foreign / "manifest.json").write_text("{}")
     driver = _registered_driver(_copy_package(tmp_path / "vendor"))
     _assert_fetches_the_fixture(driver, tmp_path / "work")
+
+
+def test_only_a_checkout_has_an_evals_folder(tmp_path):
+    """The graders in it are code that the worker runs, so it must never be another project's."""
+    evals = tmp_path / "evals"
+    evals.mkdir()
+    assert _load_registry(_copy_package(tmp_path / "src")).EVALS_DIR == evals
+    foreign = _load_registry(_copy_package(tmp_path / "vendor")).EVALS_DIR
+    assert foreign != evals
+    assert not foreign.exists()
 
 
 def test_bytecode_in_the_suite_of_a_checkout_is_refused(tmp_path, monkeypatch):
