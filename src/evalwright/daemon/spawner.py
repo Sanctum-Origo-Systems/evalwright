@@ -162,7 +162,7 @@ def _is_in_group(pid: int, pgid: int) -> bool:
 def _has_tmpdir(pid: int, tmpdir: Path) -> bool:
     """Whether the process has ``tmpdir`` as its ``TMPDIR``, by this or another path to its home.
 
-    Only the folder that holds it is resolved: the harness can put a link in place of ``tmpdir``.
+    Only the home is resolved: the harness can put links in place of the folders of its task.
     """
     entry = _tmpdir_entry(pid)
     if entry is None:
@@ -171,7 +171,11 @@ def _has_tmpdir(pid: int, tmpdir: Path) -> bool:
     if found == tmpdir:
         return True
     try:
-        return found.name == tmpdir.name and os.path.samefile(found.parent, tmpdir.parent)
+        return (
+            found.is_absolute()
+            and found.parts[-4:] == tmpdir.parts[-4:]  # tasks/<id>/work/tmp
+            and os.path.samefile(found.parents[3], tmpdir.parents[3])
+        )
     except OSError:  # one of them isn't there
         return False
 

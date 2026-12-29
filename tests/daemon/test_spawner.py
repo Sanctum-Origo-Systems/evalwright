@@ -684,15 +684,30 @@ def test_a_tmpdir_is_known_by_another_path_to_the_same_home(looker, leaderless_g
         assert looker.group_has_tmpdir(pgid, asked_for / "tasks/8/work/tmp") is False
 
 
-def test_a_link_that_the_harness_made_is_not_followed(looker, leaderless_group, tmp_path):
-    """The harness can replace ``work/tmp``, and another group may use the folder it points at."""
+@pytest.mark.parametrize("name", ["tmp", "work"])
+def test_a_link_that_the_harness_made_is_not_followed(looker, leaderless_group, tmp_path, name):
+    """The harness can replace its folders, and another group may use what the link points at."""
     shared = tmp_path / "shared"
-    shared.mkdir()
+    (shared / "tmp").mkdir(parents=True)
+    task = tmp_path / "own/tasks/7"
+    link, target = {
+        "tmp": (task / "work/tmp", shared / "tmp"),
+        "work": (task / "work", shared),
+    }[name]
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    pgid = leaderless_group(leaving(READY_SLEEPER), TMPDIR=str(shared / "tmp"))
+    assert looker.group_has_tmpdir(pgid, task / "work/tmp") is False
+
+
+def test_a_relative_tmpdir_does_not_count(looker, leaderless_group, tmp_path, monkeypatch):
     own = tmp_path / "own/tasks/7/work/tmp"
-    own.parent.mkdir(parents=True)
-    own.symlink_to(shared)
-    pgid = leaderless_group(leaving(READY_SLEEPER), TMPDIR=str(shared))
-    assert looker.group_has_tmpdir(pgid, own) is False
+    own.mkdir(parents=True)
+    for folder, value in ((own.parent, "tmp"), (tmp_path / "own", "tasks/7/work/tmp")):
+        pgid = leaderless_group(leaving(READY_SLEEPER), TMPDIR=value)
+        with monkeypatch.context() as patch:
+            patch.chdir(folder)
+            assert looker.group_has_tmpdir(pgid, own) is False
 
 
 def test_one_process_with_the_tmpdir_is_enough(looker, leaderless_group):
