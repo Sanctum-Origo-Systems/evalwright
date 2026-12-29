@@ -21,6 +21,7 @@ from pathlib import Path
 import loop_processes
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daemon.test_log import fill_pipe
 from daemon.test_spawner import eventually
 from loop_processes import FETCHING, REMOVING, TICKED, ReviewHarness, pass_self_test
 
@@ -29,12 +30,13 @@ from evalwright.adapters.claude_code import policy_hash
 from evalwright.classes import loader
 from evalwright.classes.loader import ClassSpec, class_spec
 from evalwright.cli import main as main_module
-from evalwright.cli.client import call
+from evalwright.cli.client import ClientError, NoUsableAnswerError, call
 from evalwright.cli.main import build_parser, main
 from evalwright.config.load import load
 from evalwright.config.schema import PROVIDER_SWITCHES
 from evalwright.core.clock import FakeClock, SystemClock
 from evalwright.core.types import TaskLabel
+from evalwright.daemon import log as log_module
 from evalwright.daemon import rpc
 from evalwright.daemon.gates import decide
 from evalwright.daemon.listener import DaemonStartError
@@ -80,16 +82,16 @@ def spawn():
     """Start ``evalwright <args>`` as a process. Those still running are killed at the end.
 
     ``command`` is what to start it with, and ``path`` its PATH if not that of the tests.
+    ``streams`` are its stdout and stderr, if not new pipes.
     """
     processes = []
 
-    def run(*args, command=(sys.executable, "-m", "evalwright.cli.main"), path=None):
+    def run(*args, command=(sys.executable, "-m", "evalwright.cli.main"), path=None, **streams):
         process = subprocess.Popen(
             [*map(str, command), *map(str, args)],
             env=os.environ if path is None else {**os.environ, "PATH": str(path)},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             text=True,
+            **{"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **streams},
         )
         processes.append(process)
         return process
@@ -523,6 +525,140 @@ def test_a_full_disk_leaves_a_daemon_that_answers(short_tmp, run_steps, monkeypa
     report = f"evalwright: cannot write logs/daemon.log: {reason}: check it and its folder\n"
     assert capsys.readouterr().err == STARTED + report + STOPPED
     assert path.read_bytes() == b""
+
+
+# A blocked terminal
+
+
+@pytest.fixture
+def full_pipe():
+    """A pipe that nobody reads: its read end, its write end and how many bytes are in it."""
+    reader, writer = os.pipe()
+    size = fill_pipe(writer)
+    with open(reader, "rb", buffering=0) as read_end, open(writer, "wb") as write_end:
+        yield read_end, write_end, size
+
+
+@pytest.fixture
+def spawn_blocked(short_tmp, spawn, full_pipe):
+    """Start a daemon on ``short_tmp`` whose ``names`` are the full pipe, once it answers."""
+
+    def answers():
+        try:
+            return call("daemon.ping", {}, home=short_tmp, timeout=1) == PING_RESULT
+        except ClientError:
+            return False
+
+    def run(*names, **options):
+        (short_tmp / "logs").mkdir(exist_ok=True)
+        streams = dict.fromkeys(names, full_pipe[1])
+        process = spawn(*FOREGROUND, "--home", short_tmp, **streams, **options)
+        assert eventually(answers), "the daemon did not answer"
+        return process
+
+    return run
+
+
+@pytest.mark.parametrize("name", ["stderr", "stdout"])
+def test_sigterm_ends_a_daemon_whose_output_is_blocked(short_tmp, spawn_blocked, name):
+    process = spawn_blocked(name)
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(5) == 0
+    logged = _without_times((short_tmp / "logs/daemon.log").read_text())
+    assert logged == STARTED + STOPPED
+    assert not os.path.lexists(short_tmp / "evalwright.sock")
+
+
+def test_a_pipe_that_is_read_again_gets_the_lines_of_both_streams_in_order(
+    spawn_blocked, full_pipe
+):
+    process = spawn_blocked("stdout", "stderr")
+    read_end, _, size = full_pipe
+    while size:
+        size -= len(read_end.read(size))
+    lines = [f"{_next_line(read_end)}\n" for _ in range(2)]
+    assert lines == [STARTED, "evalwright daemon ready\n"]
+    process.send_signal(signal.SIGTERM)
+    assert f"{_next_line(read_end)}\n" == STOPPED
+    assert process.wait(WAIT_SECONDS) == 0
+
+
+def _fail_20_calls(home: Path) -> None:
+    """Make 20 calls, one after another, whose handler hits a bug."""
+    with closing(db.connect(home / "evalwright.db")) as conn:
+        conn.execute("ALTER TABLE gates RENAME TO gone")
+    for _ in range(20):  # more than there are slots for connections
+        with pytest.raises(NoUsableAnswerError, match="closed the connection"):
+            call("gate.list", {}, home=home, timeout=WAIT_SECONDS)
+
+
+FAILED = "evalwright: gate.list failed: OperationalError: closed the connection\n"
+
+
+def test_a_blocked_daemon_answers_after_20_handlers_that_raise(short_tmp, spawn_blocked):
+    process = spawn_blocked("stderr")
+    _fail_20_calls(short_tmp)
+    assert call("daemon.ping", {}, home=short_tmp, timeout=WAIT_SECONDS) == PING_RESULT
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(5) == 0
+    logged = _without_times((short_tmp / "logs/daemon.log").read_text())
+    assert logged.count(FAILED) == 20
+
+
+def test_what_was_logged_before_the_end_is_on_a_stderr_that_works(short_tmp, spawn_ready):
+    process = spawn_ready(short_tmp)
+    _fail_20_calls(short_tmp)
+    process.send_signal(signal.SIGTERM)
+    _, err = process.communicate(timeout=WAIT_SECONDS)
+    assert process.returncode == 0
+    assert err.startswith(STARTED)
+    assert err.count(FAILED) == 20
+    assert err.endswith(STOPPED)
+
+
+def test_after_a_blocked_daemon_the_next_one_runs_a_task(short_tmp, spawn, spawn_blocked):
+    (short_tmp / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
+    (short_tmp / "tasks").mkdir()  # as ``evalwright init`` does
+    with closing(db.connect(short_tmp / "evalwright.db")) as conn:
+        db.migrate(conn)
+        pass_self_test(SqliteStore(conn, SystemClock()), load(short_tmp))
+    command = (*LOOP_PROCESS, "daemon")
+    first = spawn_blocked("stderr", command=command)
+    first.send_signal(signal.SIGTERM)
+    assert first.wait(5) == 0
+
+    second = spawn(*FOREGROUND, "--home", short_tmp, command=command)
+    _expect(second, "evalwright daemon ready")
+    params = {"class": "mr_review", "template": "mr", "source": "fixture://mr-none-check"}
+    call("task.add", params, home=short_tmp)
+    _expect(second, FETCHING)
+
+
+@pytest.mark.parametrize("flags", [[], ["--debug"]])
+def test_a_daemon_that_fails_ends_although_its_stderr_is_blocked(
+    short_tmp, spawn, full_pipe, flags
+):
+    (short_tmp / "logs").mkdir()
+    script = (
+        "import sys; from evalwright.cli import main as cli; "
+        "cli.revoke_finished_attempts = None; "  # calling it fails, after the log is open
+        "sys.exit(cli.main(sys.argv[1:]))"
+    )
+    command = (sys.executable, "-c", script, *flags)
+    process = spawn(*FOREGROUND, "--home", short_tmp, command=command, stderr=full_pipe[1])
+    assert process.wait(WAIT_SECONDS) == 1
+    logged = _without_times((short_tmp / "logs/daemon.log").read_text())
+    assert logged == STARTED + STOPPED
+
+
+@pytest.mark.parametrize("argv", [["status"], ["version"]])
+def test_no_other_command_starts_the_thread_that_writes(short_tmp, monkeypatch, argv):
+    def fail(self):
+        raise AssertionError("a thread was started")
+
+    monkeypatch.setattr(threading.Thread, "start", fail)
+    main([*argv, "--home", str(short_tmp)])
+    assert log_module._writer is None
 
 
 # The command on PATH
