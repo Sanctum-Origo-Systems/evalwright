@@ -513,7 +513,7 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
     if first == signal.SIGINT:
         assert ended.type is KeyboardInterrupt
     else:
-        assert ended.type is SystemExit
+        assert issubclass(ended.type, SystemExit)
         assert ended.value.code == {signal.SIGTERM: 143, signal.SIGHUP: 129}[first]
     assert len(sent_later) == (second is not None)
     assert harness.cancelled == 1  # the second signal didn't interrupt it
