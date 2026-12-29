@@ -181,6 +181,22 @@ def test_a_parent_that_is_a_symlink_is_refused(tmp_path, function):
     assert (tmp_path / "real" / NAME).read_bytes() == b"data"
 
 
+def test_a_parent_can_be_an_open_folder_whatever_its_path_is_now(tmp_path):
+    (tmp_path / "before").mkdir()
+    make_tree(tmp_path / "before" / NAME, width=2, depth=3)
+    size = size_of(tmp_path / "before", NAME)
+    folder = os.open(tmp_path / "before", os.O_RDONLY)
+    try:
+        (tmp_path / "before").rename(tmp_path / "after")
+        before = open_files()
+        assert size_of(folder, NAME) == size > 0
+        remove_entry(folder, NAME)
+        assert os.listdir(folder) == []
+        assert open_files() == before
+    finally:
+        os.close(folder)
+
+
 @pytest.mark.parametrize("function", [remove_entry, size_of])
 @pytest.mark.parametrize("name", BAD_NAMES)
 def test_a_name_that_is_not_plain_is_refused_before_anything_is_opened(tmp_path, function, name):
