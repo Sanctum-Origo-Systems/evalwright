@@ -16,7 +16,9 @@ import subprocess
 import threading
 import uuid
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +45,7 @@ from evalwright.daemon.finish_params import parse_finish
 from evalwright.mcp.worker_server import server_from_env
 from evalwright.worker import folders, runner
 from evalwright.worker.folders import RUNNER_FILES
+from evalwright.worker.grading import grade_attempt, load_graders
 from evalwright.worker.runner import AttemptContext, run_attempt
 
 START = 1_000_000
@@ -2498,3 +2501,63 @@ def test_a_class_without_a_review_runs_without_reading_the_source(attempt, monke
     assert finish["gate"] == {"artifacts": ["review.md"]}
     assert "review.json" not in listed(finish)
     assert finish["scores"] == read_json(attempt.evidence_dir / "scores.json") == []
+
+
+def test_grade_attempt_as_the_hook_gives_the_same_grades_everywhere(attempt):
+    attempt.change(fixture=True)
+    summary = {**SUMMARY, "refusals": 0, "loops": 0}
+    attempt.harness.play(trajectory=Trajectory(EVENTS, summary=summary))
+    given, returned = [], []
+
+    def passes(evidence_dir, trajectory, fixture):
+        given.append((evidence_dir, trajectory, fixture))
+        return SimpleNamespace(name="passes", version=1, passed=True, value=1.0, detail="café")
+
+    def breaks(evidence_dir, trajectory, fixture):
+        raise RuntimeError("broken")
+
+    hook = partial(grade_attempt, fixture=FIXTURE, graders={"passes": passes, "breaks": breaks})
+
+    def graders(evidence_dir, trajectory):
+        returned.append(hook(evidence_dir, trajectory))
+        return returned[-1]
+
+    finish = attempt.run(graders)  # which checks that it's the only finish
+    assert finish["outcome"] == "ok"
+    assert given == [(attempt.evidence_dir, summary, FIXTURE)]  # and so never artifacts/
+    assert [(grade["grader"], grade["passed"]) for grade in finish["grades"]] == [
+        ("breaks", False),
+        ("passes", True),
+        ("no_refusals", True),
+        ("no_caps_hit", True),
+        ("no_loops", True),
+    ]
+    data = (attempt.evidence_dir / "grades.json").read_bytes()
+    assert returned == [finish["grades"]] == [json.loads(data)]
+    assert (attempt.task_dir / "artifacts/grades.json").read_bytes() == data
+    parse_finish(finish)  # the daemon takes it
+
+
+def test_a_link_that_the_harness_planted_at_grades_json_is_replaced(attempt, tmp_path):
+    attempt.change(fixture=True)
+    target = tmp_path / "target.json"
+    target.write_text("untouched")
+    copied = attempt.task_dir / "artifacts/grades.json"
+    attempt.harness.on_start = lambda task: copied.symlink_to(target)
+    attempt.run(partial(grade_attempt, fixture=FIXTURE, graders={}))
+    assert target.read_text() == "untouched"
+    assert not copied.is_symlink()
+    assert copied.read_bytes() == (attempt.evidence_dir / "grades.json").read_bytes()
+
+
+def test_a_grade_that_names_a_file_whose_name_is_not_utf8_can_be_sent(attempt, monkeypatch):
+    """macOS can't have such a file, so only the snapshot has it."""
+    attempt.change(fixture=True)
+    snapshots = [{}, {os.fsdecode(b"odd\xff"): "other"}]
+    monkeypatch.setattr(runner, "snapshot_scope", lambda task_dir: snapshots.pop(0))
+    graders = load_graders(ROOT / "evals/graders.py")
+    finish = attempt.run(partial(grade_attempt, fixture=FIXTURE, graders=graders))
+    [scope] = [grade for grade in finish["grades"] if grade["grader"] == "scope"]
+    assert scope["passed"] is False
+    assert r"odd\udcff" in scope["detail"]
+    parse_finish(finish)  # the daemon refuses a lone surrogate
