@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from claude_version import FORMS
+from selftest_agent import NO_CREDENTIALS, REFUSED_BY_THE_PROVIDER
 
 from evalwright.adapters import claude_code, claude_config, claude_settings
 from evalwright.adapters.base import RunHandle, RunSpec, RunStatus, Usage
@@ -947,10 +948,11 @@ def test_every_probe_gets_the_settings_and_variables_of_any_other_run(
     short_tmp, launched, monkeypatch
 ):
     class Probed(FakeLauncher):
-        """Ends at once. It keeps the settings, since the self-test removes its folders."""
+        """Answers and ends. It keeps the settings, since the self-test removes its folders."""
 
         def __init__(self, argv, **kwargs):
             super().__init__(argv, **kwargs)
+            os.write(kwargs["stdout"].fileno(), b'{"type": "assistant"}\n')
             self.settings = json.loads((kwargs["cwd"].parent / "run/settings.json").read_bytes())
             self.returncode = 0
 
@@ -972,6 +974,50 @@ def test_every_probe_gets_the_settings_and_variables_of_any_other_run(
         env, folder = process.kwargs["env"], str(process.kwargs["cwd"] / "tmp")
         assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
         assert (env["TMPDIR"], env["CLAUDE_CODE_TMPDIR"]) == (folder, folder)
+
+
+def _lines(events):
+    return "".join(f"{json.dumps(event)}\n" for event in events)
+
+
+@pytest.mark.parametrize(
+    ("output", "exit_code", "reason", "cause"),
+    [
+        (_lines(REFUSED_BY_THE_PROVIDER), 1, "crashed", "API error 400, invalid_request"),
+        (_lines(REFUSED_BY_THE_PROVIDER), None, "timed_out", "API error 400, invalid_request"),
+        ("", None, "timed_out", "no reason given"),
+        (_lines(NO_CREDENTIALS), None, "timed_out", "cloud_credential_error"),
+        ("Not JSON.\n", 1, "crashed", "no reason given"),
+    ],
+    ids=["refused", "refused-and-hangs", "silent", "retries", "plain-text"],
+)
+def test_a_harness_that_gets_no_answer_is_started_once(
+    short_tmp, launched, signals, monkeypatch, output, exit_code, reason, cause
+):
+    class StandIn(FakeLauncher):
+        """Prints only ``output``. Without an ``exit_code`` it runs until it's stopped."""
+
+        def __init__(self, argv, **kwargs):
+            super().__init__(argv, **kwargs)
+            stdout = kwargs["stdout"].fileno()
+            os.ftruncate(stdout, 0)
+            os.write(stdout, output.encode())
+            self.returncode = exit_code
+
+    launched.kind = StandIn
+    clock, _, fatal = signals
+    fatal.add(signal.SIGTERM)
+    for name in ("evidence", "keys", "selftest"):
+        (short_tmp / name).mkdir()
+    monkeypatch.setattr(claude_code, "call", lambda *args, **options: {"ok": True})
+    adapter = ClaudeCode(short_tmp, PARENT_ENV, clock, sleep=clock.advance)
+    report = adapter.self_test(short_tmp, PARSED_ONLY, False)
+
+    assert len(launched) == 1
+    assert (report.passed, report.cause) == (False, cause)
+    first, *others = [probe["reason"] for probe in json.loads(report.report)["probes"]]
+    assert (first, set(others)) == (reason, {"not_run"})
+    assert clock.monotonic_ms() == (180_000 if exit_code is None else 0)
 
 
 # name and policy_hash

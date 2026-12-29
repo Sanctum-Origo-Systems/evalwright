@@ -17,7 +17,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
-from selftest_agent import Agent, raise_at
+from fake_tokens import FAKE_TOKENS
+from selftest_agent import API_ERROR, REFUSED_BY_THE_PROVIDER, Agent, raise_at
 from task_daemon import FIXTURE_URL, fixture_driver, serve
 
 from evalwright import __version__
@@ -351,6 +352,96 @@ def test_the_cause_is_shown_even_if_the_result_cannot_be_stored(doctor, harness,
     assert len(err) == 2
 
 
+NO_ANSWER = (
+    "evalwright: no answer from the model: API error 400, invalid_request: check login and model"
+)
+PRIVATE = ("000011112222", "example-model", "data retention")
+
+# Every category that https://code.claude.com/docs/en/headless lists for an API error.
+CATEGORIES = (
+    "authentication_failed",
+    "oauth_org_not_allowed",
+    "account_on_hold",
+    "billing_error",
+    "rate_limit",
+    "overloaded",
+    "invalid_request",
+    "model_not_found",
+    "server_error",
+    "max_output_tokens",
+    "cloud_credential_error",
+    "unknown",
+)
+
+
+def refuse(agent, *, hangs=False):
+    """The provider refuses every call to the model."""
+    agent.stream = REFUSED_BY_THE_PROVIDER
+    agent.exit_code = 1
+    agent.duration_s = 10**9 if hangs else 0
+
+
+def without_an_answer(classes, reason="crashed"):
+    first, *others = plan(PARSED_ONLY, False)
+    return [
+        f"{classes}: {first.name}: FAILED ({reason})",
+        *(f"{classes}: {probe.name}: FAILED (not_run)" for probe in others),
+    ]
+
+
+@pytest.mark.parametrize("hangs", [False, True], ids=["exits", "hangs"])
+def test_without_an_answer_it_stops_after_one_run_and_says_why(home, doctor, harness, store, hangs):
+    refuse(harness.agent, hangs=hangs)
+    reason = "timed_out" if hangs else "crashed"
+    code, out, err = doctor()
+    assert (code, err) == (1, [NO_ANSWER])
+    assert out == without_an_answer("mr_review, research", reason)
+    assert len(harness.runs) == 1
+
+    # With --debug the harness's own text is added, but only on stderr.
+    code, debug_out, debug_err = doctor("--debug")
+    assert (code, debug_out, debug_err) == (1, out, [NO_ANSWER, API_ERROR])
+    assert [row[4] for row in rows(store)] == [0, 0]
+    stored = "\n".join(store.conn.iterdump())
+    reports = list((home / "selftest").glob("*.json"))
+    assert reports
+    for text in PRIVATE:
+        assert text not in f"{out}{err}{doctor.announced}{stored}"
+        assert all(text.encode() not in path.read_bytes() for path in reports)
+
+
+def test_with_debug_the_harnesss_text_is_redacted_and_one_line(doctor, harness):
+    _, token = FAKE_TOKENS[0]
+    refuse(harness.agent)
+    *others, result = REFUSED_BY_THE_PROVIDER
+    harness.agent.stream = [*others, {**result, "result": f"One {token}\ntwo\x1b[31m"}]
+    assert doctor()[2] == [NO_ANSWER]
+    assert doctor("--debug")[2] == [NO_ANSWER, "One [REDACTED]\\ntwo\\x1b[31m"]
+
+
+def test_with_debug_a_missing_text_adds_no_line(doctor, harness):
+    refuse(harness.agent)
+    harness.agent.stream = REFUSED_BY_THE_PROVIDER[:2]
+    line = NO_ANSWER.replace("API error 400, ", "")
+    assert doctor("--debug")[2] == [line]
+
+
+def test_the_line_fits_for_every_documented_category(doctor, harness):
+    refuse(harness.agent)
+    init, answer, result = REFUSED_BY_THE_PROVIDER
+    for category in CATEGORIES:
+        harness.agent.stream = [init, {**answer, "error": category}, result]
+        [line] = doctor()[2]
+        assert line == NO_ANSWER.replace("invalid_request", category)
+        assert len(line) <= 100
+
+
+def test_without_an_answer_the_next_tool_list_is_not_tested(doctor, harness, store, two_classes):
+    refuse(harness.agent)
+    assert doctor() == (1, without_an_answer("mr_review"), [NO_ANSWER])
+    assert (len(harness.tested), len(harness.runs), len(rows(store))) == (1, 1, 1)
+
+
 class _Broken(io.StringIO):
     def __init__(self, error):
         super().__init__()
@@ -378,6 +469,16 @@ def test_the_result_is_stored_even_if_the_cause_cannot_be_shown(
     with suppress(type(error)):
         main(["doctor", "--live", "--home", str(home), *flags], harness=harness)
     assert [row[4] for row in rows(store)] == [1, 0]
+
+
+@pytest.mark.parametrize("error", BROKEN, ids=lambda error: type(error).__name__)
+def test_the_result_is_stored_even_if_the_missing_answer_cannot_be_shown(
+    home, harness, store, monkeypatch, error
+):
+    refuse(harness.agent)
+    monkeypatch.setattr(sys, "stderr", _Broken(error))
+    assert main(["doctor", "--live", "--home", str(home)], harness=harness) == 1
+    assert [row[4] for row in rows(store)] == [0]
 
 
 @pytest.mark.parametrize("error", BROKEN, ids=lambda error: type(error).__name__)
@@ -1089,6 +1190,19 @@ def test_with_json_stdout_is_one_document(home, doctor_json, harness, store, two
     assert announced.startswith("endpoint first: ")
     assert MARKER not in out
     assert str(home) not in out
+
+
+def test_with_json_a_missing_answer_is_only_on_stderr(doctor_json, harness):
+    refuse(harness.agent)
+    code, out, err = doctor_json()
+    assert (code, err.splitlines()[1:]) == (1, [NO_ANSWER])
+    [only] = json.loads(out)["selftests"]
+    assert set(only) == {"classes", "passed", "cost_usd", "probes"}
+    assert [probe["result"] for probe in only["probes"][:2]] == [
+        "FAILED (crashed)",
+        "FAILED (not_run)",
+    ]
+    assert not any(text in out for text in PRIVATE)
 
 
 def test_with_json_one_self_test_has_all_the_classes_that_it_is_for(doctor_json):

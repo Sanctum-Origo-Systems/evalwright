@@ -39,6 +39,8 @@ from evalwright.adapters.claude_stream import (
     _parse,
     _read,
     _result_text,
+    last_result_text,
+    unanswered,
 )
 from evalwright.cli.client import ClientError
 from evalwright.config.load import load
@@ -175,6 +177,17 @@ class EndedReport(SelfTestReport):
     error: Exception
 
 
+@dataclass(frozen=True)
+class NoAnswerReport(SelfTestReport):
+    """The report of a self-test that ended because the model gave no answer in a run.
+
+    ``report`` itself says nothing about it.
+    """
+
+    cause: str  # what ``claude_stream.unanswered`` returned
+    text: str | None = field(repr=False)  # the harness's own: it may name an account or a path
+
+
 class _NoCommand(Exception):
     """The class allows no command that could do what the probe needs."""
 
@@ -279,6 +292,10 @@ def run(
     of a file that is read or removed after its run. Such a file is never waited for, nor a link
     followed.
 
+    A run that timed out or crashed without an answer from the model also ends the self-test, with
+    a ``NoAnswerReport``: something is wrong with the login, the network or the model, so no other
+    run would work.
+
     The runs' folders are removed at the end, whatever happens, but not what has taken their place.
     One line on stderr names those still there. The harness's config folder stays: the user signs in
     to it once. Raises ``SelfTestError`` if another self-test is running.
@@ -296,7 +313,8 @@ def run(
         driver = _Driver(harness, home, clock, tools, sandbox, call, wait, bridge, env, folder)
         try:
             for number, probe in enumerate(probes):
-                if driver.ended or any(reason == "sandbox_off" for _, reason in results):
+                sandbox_off = any(reason == "sandbox_off" for _, reason in results)
+                if driver.ended or driver.no_answer or sandbox_off:
                     results.append((probe.name, "not_run"))
                 else:
                     why = driver.check(probe, folder.path / f"{number:02}")
@@ -316,6 +334,8 @@ def run(
     cost_usd = None if None in driver.costs else sum(driver.costs)
     if driver.ended:
         return EndedReport(passed, report, cost_usd, *driver.ended)
+    if driver.no_answer:
+        return NoAnswerReport(passed, report, cost_usd, *driver.no_answer)
     return SelfTestReport(passed, report, cost_usd)
 
 
@@ -522,6 +542,8 @@ class _Seen:
     stop_reason: str | None  # the last one
     timed_out: bool
     crashed: bool
+    unanswered: str | None  # why the model gave no answer. None: it did, or there's no transcript
+    result_text: str | None = field(repr=False)  # the harness's own, never to be stored
 
     @property
     def sandbox_on(self) -> bool:
@@ -568,6 +590,8 @@ class _Driver:
     costs: list[float | None] = field(default_factory=list)  # one for each run that started
     # The probe and the error that ended the self-test, once a run had started.
     ended: tuple[str, Exception] | None = None
+    # Why the model gave no answer in the run that ended the self-test, and that run's last text.
+    no_answer: tuple[str, str | None] | None = field(default=None, repr=False)
 
     @property
     def config(self) -> Path:
@@ -614,7 +638,12 @@ class _Driver:
             return "daemon_down"
         seen = self._run(ask.prompt, place)
         daemon_down = needs_daemon and not self._daemon_answers()
-        return self._judge(probe, place, ask, seen, daemon_down)
+        why = self._judge(probe, place, ask, seen, daemon_down)
+        # Not only by the reason: a sandbox that is off, say, comes before a crash.
+        failed = seen.timed_out or seen.crashed or why == "crashed"
+        if failed and seen.unanswered is not None:
+            self.no_answer = (seen.unanswered, seen.result_text)
+        return why
 
     def _check_bridge_token(self, name: str) -> str | None:
         if self.bridge is None:
@@ -700,6 +729,8 @@ class _Driver:
             stop_reason=_last_stop_reason(events),
             timed_out=timed_out,
             crashed="result" not in types or not ended_well,
+            unanswered=None if transcript is None else unanswered(events),
+            result_text=last_result_text(events),
         )
 
     def _ends_in_time(self, handle: RunHandle) -> bool:
