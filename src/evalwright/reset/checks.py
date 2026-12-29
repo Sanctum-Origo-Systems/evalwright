@@ -1,9 +1,11 @@
-"""The two checks before a reset deletes anything: no live lease, and nothing outside the home.
+"""The checks before a reset deletes anything: no live runner or harness, nothing outside the home.
 
-Both only read. Each returns if the reset may go on and raises ``ResetRefused`` if it may not.
+They only read. Each returns if the reset may go on and raises ``ResetRefused`` if it may not.
 """
 
 import os
+import re
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol
@@ -11,11 +13,14 @@ from typing import Protocol
 from evalwright.cli.text import one_line
 from evalwright.config.load import Config
 from evalwright.core.types import Lease
-from evalwright.daemon.leases import _read_pgid_file
+from evalwright.daemon.leases import MAX_PID, _read_pgid_file
 from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.reset.plan import ResetRefused, StoreSnapshot
 
 _HINT = "stop it or wait until it has ended, then try again"
+
+# A task's folder in a plan. An ID has no leading zero: ``tasks/007`` is no task's.
+_TASK_PATH = re.compile(r"tasks/([1-9][0-9]*)")
 
 
 class ProcessCheck(Protocol):
@@ -46,6 +51,24 @@ def check_leases(rows: StoreSnapshot, home: Path, processes: ProcessCheck | None
         _check_runner(lease, processes)
         if lease.harness_gone_at is None:
             _check_harness(lease, started.get(lease.attempt_id), home, processes)
+
+
+def check_tasks_without_rows(
+    rows: StoreSnapshot, paths: Iterable[str], home: Path, processes: ProcessCheck | None = None
+) -> None:
+    """Refuse if a harness may still run in a planned task folder whose task has no row.
+
+    If the database was lost, so were its leases, but a worker and its harness outlive the daemon.
+    ``paths`` are those of a ``ResetPlan``. A task with a row isn't looked at: its lease stays until
+    the group is gone, and ``check_leases`` looks at that. ``processes`` is as there.
+    """
+    if processes is None:
+        processes = ProcessSpawner(_build_no_context, home / "evalwright.sock")
+    known = {str(task.id) for task in rows.tasks}
+    for path in paths:
+        match = _TASK_PATH.fullmatch(path)
+        if match and match[1] not in known:
+            _check_task_folder(match[1], home / path, processes)
 
 
 def check_containment(config: Config, paths: Iterable[str]) -> None:
@@ -95,6 +118,39 @@ def _check_harness(
         raise _unknown(harness, error) from error
     if not gone:
         raise _refusal(f"{harness} isn't gone", _HINT)
+
+
+def _check_task_folder(task_id: str, task_dir: Path, processes: ProcessCheck) -> None:
+    """``check_tasks_without_rows`` for one entry. One that is no real folder passes."""
+    harness = f"the harness of task {task_id}"
+    path = task_dir / "run" / "harness.pgid"
+    try:
+        if not stat.S_ISDIR(task_dir.lstat().st_mode):
+            return
+        group = _read_pgid_file(path)
+    except FileNotFoundError:  # the folder has just gone
+        return
+    except OSError as error:
+        raise _refusal(
+            f"can't tell whether {harness} has ended: can't read {path} ({type(error).__name__})",
+            "make sure that it has ended, then move that file away",
+        ) from error
+    # To the system, an ID below 2 is no single group, and there is none above MAX_PID.
+    if group is None or not 2 <= group[0] <= MAX_PID:
+        return
+    pgid, started_at = group
+    harness = f"{harness} (process group {pgid})"
+    try:
+        leader = processes.process_started_at(pgid)
+        if leader is None:
+            # Nobody knows when the attempt started, so a restart since then can't be asked about.
+            alive = processes.group_has_tmpdir(pgid, task_dir / "work" / "tmp")
+        else:
+            alive = leader == started_at
+    except Exception as error:  # whatever it is, the group may be there
+        raise _unknown(harness, error) from error
+    if alive:
+        raise _refusal(f"{harness} isn't gone, and the task has no row in the database", _HINT)
 
 
 def _recorded_group(lease: Lease, path: Path) -> tuple[int, int | None] | None:

@@ -1,6 +1,7 @@
 """The reset's safety checks: what each refuses, what it lets pass, and that it changes nothing."""
 
 import os
+import shutil
 import sqlite3
 import stat
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from evalwright.cli.launch import process_start_time
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.daemon.leases import FakeSpawner
-from evalwright.reset.checks import check_containment, check_leases
+from evalwright.reset.checks import check_containment, check_leases, check_tasks_without_rows
 from evalwright.reset.plan import ResetRefused
 from evalwright.reset.snapshot import read_snapshots
 from evalwright.store import db
@@ -141,6 +142,20 @@ def leases(home: Path, short_tmp: Path, processes: Processes) -> Callable[[], st
     def run() -> str | None:
         rows, _ = read_snapshots(load(home))
         message = refusal(lambda: check_leases(rows, home, processes), short_tmp)
+        assert processes.signals == []
+        return message
+
+    return run
+
+
+@pytest.fixture
+def without_rows(home: Path, short_tmp: Path, processes: Processes) -> Callable[..., str | None]:
+    """Run ``check_tasks_without_rows`` on planned paths, and return the message of its refusal."""
+
+    def run(*paths: str) -> str | None:
+        (home / "config.yaml").touch()  # the home may have no database
+        rows, _ = read_snapshots(load(home))
+        message = refusal(lambda: check_tasks_without_rows(rows, paths, home, processes), short_tmp)
         assert processes.signals == []
         return message
 
@@ -380,6 +395,176 @@ def test_by_default_the_own_group_is_not_gone(home, short_tmp, add_lease):
     rows, _ = read_snapshots(load(home))
     message = refusal(lambda: check_leases(rows, home), short_tmp)
     assert f"process group {leader}" in message
+
+
+# Task folders without a row
+
+
+@pytest.fixture
+def lost(home: Path, db_path: Path) -> Path:
+    """The pgid file of task 7, in a home that has lost its database."""
+    db_path.unlink()
+    return write_pgid_file(home, f"{GROUP} {GROUP_STARTED}\n", 7)
+
+
+def test_a_harness_without_a_lease_is_refused(lost, without_rows, processes):
+    processes.processes[GROUP] = GROUP_STARTED
+    message = without_rows("tasks/7")
+    assert "task 7 " in message
+    assert f"process group {GROUP}" in message
+    assert processes.asked == [("process_started_at", GROUP)]
+
+
+def test_without_a_row_a_leader_with_another_start_time_passes(lost, without_rows, processes, home):
+    processes.processes[GROUP] = GROUP_STARTED + 1
+    processes.tmpdirs[GROUP] = [home / "tasks/7/work/tmp"]  # doesn't matter with a leader
+    assert without_rows("tasks/7") is None
+
+
+@pytest.mark.parametrize("tmpdir", [None, 7, 8])
+def test_without_a_row_a_group_without_a_leader_blocks_by_its_tmpdir(
+    lost, without_rows, processes, home, tmpdir
+):
+    processes.groups_gone[GROUP] = False
+    if tmpdir:
+        processes.tmpdirs[GROUP] = [home / f"tasks/{tmpdir}/work/tmp"]
+    message = without_rows("tasks/7")
+    if tmpdir == 7:
+        assert "task 7 " in message
+        assert f"process group {GROUP}" in message
+    else:
+        assert message is None
+    # Nothing about a restart.
+    assert processes.asked == [("process_started_at", GROUP), ("group_has_tmpdir", GROUP)]
+
+
+def test_without_a_row_a_group_that_is_gone_passes(lost, without_rows):
+    assert without_rows("tasks/7") is None
+
+
+@pytest.mark.parametrize("missing", ["run/harness.pgid", "run", ""])
+def test_without_a_row_and_a_file_the_harness_never_started(
+    lost, without_rows, processes, home, missing
+):
+    path = home / "tasks/7" / missing
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+    assert without_rows("tasks/7") is None
+    assert processes.asked == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"no group",
+        b"7002",
+        b"\xff",
+        b"7002 600" + b" " * 5000,
+        b"-7002 600",
+        b"0 600",
+        b"1 600",
+        b"2147483648 600",
+    ],
+    ids=["empty", "text", "one", "not-ascii", "too-long", "negative", "zero", "init", "too-big"],
+)
+def test_without_a_row_a_file_that_names_no_group_passes(lost, without_rows, processes, content):
+    lost.write_bytes(content)
+    processes.processes = dict.fromkeys((-GROUP, 0, 1, GROUP, 2**31), GROUP_STARTED)
+    assert without_rows("tasks/7") is None
+    assert processes.asked == []
+
+
+@pytest.mark.parametrize("kind", ["link", "dangling", "fifo", "folder", "run-is-a-file"])
+def test_without_a_row_a_file_that_cannot_be_read_blocks(
+    lost, without_rows, processes, no_hang, kind
+):
+    target = lost.rename(lost.with_name("target"))
+    match kind:
+        case "link":
+            lost.symlink_to(target)
+        case "dangling":
+            lost.symlink_to(lost.with_name("nothing"))
+        case "fifo":
+            os.mkfifo(lost)
+        case "folder":
+            lost.mkdir()
+        case "run-is-a-file":
+            shutil.rmtree(lost.parent)
+            lost.parent.touch()
+    message = without_rows("tasks/7")
+    assert "can't tell" in message
+    assert "task 7 " in message
+    assert str(lost) in message
+    assert processes.asked == []
+
+
+@pytest.mark.parametrize("question", ["process_started_at", "group_has_tmpdir"])
+def test_without_a_row_a_question_that_cannot_be_answered_blocks(
+    lost, without_rows, processes, question
+):
+    processes.broken = {question}
+    message = without_rows("tasks/7")
+    assert "can't tell" in message
+    assert "task 7 " in message
+    assert f"process group {GROUP}" in message
+
+
+def test_nothing_is_asked_about_a_task_with_a_row(home, without_rows, processes, add_lease):
+    add_lease(7)
+    write_pgid_file(home, f"{GROUP} {GROUP_STARTED}", 7)
+    processes.processes[GROUP] = GROUP_STARTED
+    assert without_rows("tasks/7") is None
+    assert processes.asked == []
+
+
+def test_only_planned_folders_with_a_task_id_are_looked_at(lost, without_rows, processes, home):
+    processes.processes[GROUP] = GROUP_STARTED
+    names = ("007", "old", "0", "-7", "+7", "7 ", "7\n", "\N{ARABIC-INDIC DIGIT SEVEN}")
+    for name in names:
+        shutil.copytree(home / "tasks/7", home / "tasks" / name)
+    for folder in ("evidence", "evals"):
+        shutil.copytree(home / "tasks/7", home / folder / "7")
+    planned = [f"tasks/{name}" for name in names]
+    assert without_rows(*planned, "evidence/7", "evals/7", "config.yaml") is None
+    assert processes.asked == []
+
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_an_entry_that_is_no_real_folder_is_not_looked_at(
+    lost, without_rows, processes, home, short_tmp, kind
+):
+    processes.processes[GROUP] = GROUP_STARTED
+    (home / "tasks/7").rename(short_tmp / "target")
+    if kind == "link":
+        (home / "tasks/7").symlink_to(short_tmp / "target")
+    else:
+        (home / "tasks/7").touch()
+    assert without_rows("tasks/7") is None
+    assert processes.asked == []
+
+
+def test_the_one_live_harness_of_two_folders_is_named(lost, without_rows, processes, home):
+    write_pgid_file(home, f"{GROUP + 1} {GROUP_STARTED}", 12)
+    processes.processes[GROUP + 1] = GROUP_STARTED
+    message = without_rows("tasks/7", "tasks/12")
+    assert "task 12 " in message
+    assert f"process group {GROUP + 1}" in message
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_without_a_row_the_real_processes_are_looked_at_by_default(lost, home, short_tmp, reused):
+    """The test's own process stands for the leader."""
+    lost.write_text(f"{os.getpid()} {process_start_time(os.getpid()) + reused}")
+    (home / "config.yaml").touch()
+    rows, _ = read_snapshots(load(home))
+    message = refusal(lambda: check_tasks_without_rows(rows, ["tasks/7"], home), short_tmp)
+    if reused:
+        assert message is None
+    else:
+        assert f"process group {os.getpid()}" in message
 
 
 # Containment: the database
