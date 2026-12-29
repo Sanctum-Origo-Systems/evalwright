@@ -583,6 +583,145 @@ def test_a_folder_that_is_none_or_cannot_be_read_is_refused(home, no_hang, folde
     assert state(home) == before
 
 
+# A database in a folder that the reset empties
+
+
+@pytest.mark.parametrize("folder", ["tasks", "tasks/2", "evidence", "evals", "evals/1/below"])
+@pytest.mark.parametrize("kind", ["direct", "link", "missing"])
+def test_a_database_in_a_folder_that_is_emptied_is_refused(home, folder, kind):
+    path = home / folder / "my.db"
+    if kind != "missing":
+        path.parent.mkdir(parents=True)
+        (home / "evalwright.db").rename(path)
+    if kind == "link":
+        (home / "link.db").symlink_to(path)
+        path = home / "link.db"
+    (home / "config.yaml").write_text(f"db: {path}\n")
+    before = state(home)
+    message = refusal(load(home))
+    assert f"the database {path} " in message
+    assert "move it" in message
+    assert "change db:" in message
+    assert state(home) == before
+
+
+def test_the_default_database_is_refused_if_it_is_a_link_to_such_a_folder(home):
+    path = home / "evalwright.db"
+    (home / "tasks").mkdir()
+    path.rename(home / "tasks/my.db")
+    path.symlink_to(home / "tasks/my.db")
+    assert f"the database {path} " in refusal(load(home))
+
+
+def test_a_database_in_such_a_folder_is_refused_behind_a_link_to_the_home(home, tmp_path):
+    (home / "tasks").mkdir()
+    (home / "evalwright.db").rename(home / "tasks/my.db")
+    link = tmp_path / "link"
+    link.symlink_to(home)
+    # Each of the two spelled in the other way.
+    (home / "config.yaml").write_text(f"db: {link}/tasks/my.db\n")
+    assert f"the database {link}/tasks/my.db " in refusal(load(home))
+    (home / "config.yaml").write_text(f"db: {home}/tasks/my.db\n")
+    assert f"the database {home}/tasks/my.db " in refusal(load(link))
+
+
+def test_a_folder_name_in_another_case_counts_if_the_system_ignores_case(home):
+    (home / "tasks").mkdir()
+    ignores_case = (home / "TASKS").exists()  # as on macOS
+    (home / "TASKS").mkdir(exist_ok=True)
+    (home / "evalwright.db").rename(home / "TASKS/my.db")
+    (home / "config.yaml").write_text(f"db: {home}/TASKS/my.db\n")
+    if ignores_case:
+        assert f"the database {home}/TASKS/my.db " in refusal(load(home))
+    else:
+        assert read_snapshots(load(home))[0].eval_runs == (1, 2)
+
+
+@pytest.mark.parametrize("folder", ["store", "tasks-old", "store/tasks"])
+def test_a_database_in_another_folder_of_the_home_is_read(home, folder):
+    (home / "tasks/1").mkdir(parents=True)
+    (home / folder).mkdir(parents=True)
+    (home / "evalwright.db").rename(home / folder / "my.db")
+    (home / "config.yaml").write_text(f"db: {home / folder}/my.db\n")
+    before = state(home)
+    assert read_snapshots(load(home))[0].eval_runs == (1, 2)
+    assert state(home) == before
+
+
+# A folder that is no home
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """An ordinary folder, which has never been a home."""
+    project = tmp_path / "project"
+    project.mkdir()
+    return project
+
+
+@pytest.mark.parametrize("path", ["tasks/a", "evals/b", "evidence/c", "config.local.yaml"])
+def test_something_to_delete_in_a_folder_that_is_no_home_is_refused(project, path):
+    if path == "config.local.yaml":
+        (project / path).write_text(f"db: {project}/nothing.db\n")
+    else:
+        (project / path).mkdir(parents=True)
+    before = state(project)
+    message = refusal(load(project))
+    assert f"the folder {project} " in message
+    assert "check --home" in message
+    assert state(project) == before
+
+
+@pytest.mark.parametrize("text", ["", "version: 1\n"])
+def test_a_folder_with_a_config_is_a_home(project, text):
+    (project / "tasks/a").mkdir(parents=True)
+    (project / "config.yaml").write_text(text)
+    before = state(project)
+    store, folders = read_snapshots(load(project))
+    assert store.tasks == ()
+    assert set(folders.paths) == {"tasks/a", "config.yaml"}
+    assert state(project) == before
+
+
+def test_a_config_that_is_a_link_to_nothing_makes_no_home(project):
+    (project / "tasks/a").mkdir(parents=True)
+    (project / "config.yaml").symlink_to(project / "nothing.yaml")
+    before = state(project)
+    assert f"the folder {project} " in refusal(load(project))
+    assert state(project) == before
+    (project / "nothing.yaml").write_text("")
+    assert "tasks/a" in read_snapshots(load(project))[1].paths
+
+
+def test_a_folder_with_the_configured_database_is_a_home(project):
+    (project / "evals/b").mkdir(parents=True)
+    (project / "store").mkdir()
+    make_database(project / "store/my.db")
+    (project / "config.local.yaml").write_text(f"db: {project}/store/my.db\n")
+    before = state(project)
+    store, folders = read_snapshots(load(project))
+    assert store.eval_runs == (1, 2)
+    assert set(folders.paths) == {"evals/b", "config.local.yaml"}
+    assert state(project) == before
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_nothing_to_delete_is_fine_in_a_folder_that_is_no_home(project, exists):
+    if exists:
+        for folder in ("tasks", "evidence", "evals"):
+            (project / folder).mkdir()
+    else:
+        project.rmdir()
+    before = state(project.parent)
+    store, folders = read_snapshots(load(project))
+    assert folders.paths == ()
+    assert {getattr(store, table) for table in TABLE_ORDER} == {()}
+    assert state(project.parent) == before
+
+
+# The order of the reads
+
+
 def test_the_folders_are_read_before_the_store(home, connects):
     (home / "tasks/1").mkdir(parents=True)
 
