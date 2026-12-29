@@ -34,11 +34,12 @@ _STEP_S = 14 * 86_400  # more than this from one audit row to the next is a step
 _HOLD_S = 20 * 3_600  # nothing is deleted for this long after a step
 _AHEAD_S = 86_400  # a newest row further ahead than this shows that the clock was set back
 
-# The newest step that isn't in the future: when it was, and its size. ``seq`` has no gaps.
+# The newest step: when it was, and its size. Rows later than now are left out before the others are
+# compared, or the row that a sweep writes once the clock was put partly right would show no step.
 _NEWEST_STEP = (
-    "SELECT this.at, this.at - before.at FROM audit AS this "
-    "JOIN audit AS before ON before.seq = this.seq - 1 "
-    "WHERE this.at - before.at > ? AND this.at <= ? ORDER BY this.seq DESC LIMIT 1"
+    "SELECT at, at - before FROM "
+    "(SELECT seq, at, lag(at) OVER (ORDER BY seq) AS before FROM audit WHERE at <= ?) "
+    "WHERE at - before > ? ORDER BY seq DESC LIMIT 1"
 )
 
 
@@ -210,11 +211,15 @@ class Sweep:
         was_set_back = newest_at - now > _AHEAD_S
         if not deletions:
             return _Due(now, deletions, hold=None, unrecorded=was_set_back)
-        if now - newest_at > _STEP_S:
-            hold = _Hold(until=now + _HOLD_S, step=now - newest_at)
+        # If the clock was put only partly right, the newest row of all may still lie in the future.
+        last = conn.execute(
+            "SELECT at FROM audit WHERE at <= ? ORDER BY seq DESC LIMIT 1", (now,)
+        ).fetchone()
+        if last is not None and now - last[0] > _STEP_S:
+            hold = _Hold(until=now + _HOLD_S, step=now - last[0])
             return _Due(now, deletions, hold, unrecorded=True)
         hold = None
-        step = conn.execute(_NEWEST_STEP, (_STEP_S, now)).fetchone()
+        step = conn.execute(_NEWEST_STEP, (now, _STEP_S)).fetchone()
         if step is not None:
             at, size = step
             if now < at + _HOLD_S:

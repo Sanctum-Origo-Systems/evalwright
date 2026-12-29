@@ -60,8 +60,10 @@ def plan(snapshot: Snapshot, retention: Mapping[str, object], now: int) -> tuple
 def _deletion(task: TaskFolders, retention: Mapping[str, object], now: int) -> Deletion | None:
     if task.state not in TERMINAL_STATES or task.has_lease or task.pinned:
         return None
-    if task.purged_at is not None:  # a purge that has begun needs no intact decision
-        return _purge(task, task.purged_at) if now >= task.purged_at else None
+    # A purge that has begun needs no intact decision. It is due at once, also if ``purged_at`` lies
+    # in the future: then the clock was ahead when it began.
+    if task.purged_at is not None:
+        return _purge(task, task.purged_at)
     if task.finished_at is None:  # its age isn't known
         return None
 

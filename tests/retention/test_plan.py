@@ -141,15 +141,16 @@ def test_a_purge_that_is_due_before_the_workspace_covers_it(state):
 @pytest.mark.parametrize("state", TERMINAL)
 @pytest.mark.parametrize("finished_at", [FINISHED, None])
 @pytest.mark.parametrize("review_kept", [False, True])
-def test_a_purge_that_has_begun_is_due_since_then(
-    retention, days, failure_days, state, finished_at, review_kept
+@pytest.mark.parametrize("now", [PURGED - 365 * DAY, PURGED - 1, PURGED, LONG_AFTER])
+def test_a_purge_that_has_begun_is_due_at_once(
+    retention, days, failure_days, state, finished_at, review_kept, now
 ):
+    """Also if ``purged_at`` lies in the future, because the clock was set back since."""
     task = replace(
         TASK, state=state, finished_at=finished_at, purged_at=PURGED, review_kept=review_kept
     )
 
-    assert plan_for(task, PURGED - 1, retention) == ()
-    assert plan_for(task, PURGED, retention) == (Deletion("purge", 7, PURGE_PATHS, PURGED),)
+    assert plan_for(task, now, retention) == (Deletion("purge", 7, PURGE_PATHS, PURGED),)
 
 
 @pytest.mark.parametrize(

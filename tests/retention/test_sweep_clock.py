@@ -281,6 +281,66 @@ def test_a_second_step_ahead_holds_again(home):
     assert home.steps() == [LATER, NOW + HOUR, again]
 
 
+@pytest.mark.parametrize("back", [1, HOUR, 30 * DAY])
+def test_a_clock_that_is_put_only_partly_right_holds_again(home, back):
+    task_id = home.add(NOW)
+    home.write_row(NOW)
+    assert home.run(LATER).held_until == LATER + HOLD
+
+    now = LATER - back
+    before = home.state()
+    planned = home.planned(now)
+    assert (task_ids(planned), planned.held_until) == ([task_id], now + HOLD)
+    assert home.state() == before
+
+    # From the second run on, the step is between two rows that have one of the future in between.
+    for later in (0, 0, min(back, HOLD) - 1):
+        assert home.run(now + later) == SweepResult(swept=(), held_until=now + HOLD)
+    assert home.run(now + HOLD - 1).swept == ()
+    assert home.tasks() == [task_id]
+    assert home.steps() == [LATER, now]
+
+
+def test_the_hold_of_a_clock_put_partly_right_ends_after_20_hours(home):
+    task_id = home.add(NOW)
+    home.write_row(NOW)
+    home.run(LATER)
+    now = LATER - 30 * DAY
+    assert home.run(now).held_until == now + HOLD
+
+    result = home.run(now + HOLD)
+
+    assert (task_ids(result), result.held_until) == ([task_id], None)
+
+
+@pytest.mark.parametrize(("since", "held"), [(STEP, False), (STEP + 1, True)])
+def test_a_row_of_the_future_does_not_change_the_limit_of_a_step(home, since, held):
+    task_id = home.add(NOW - 40 * DAY)
+    home.write_row(NOW)
+    home.write_row(LATER)
+    now = NOW + since
+
+    result = home.run(now)
+
+    assert result.held_until == (now + HOLD if held else None)
+    assert task_ids(result) == ([] if held else [task_id])
+    assert home.steps() == [now]  # one row, for the way back and for the step
+
+
+def test_a_purge_that_began_while_the_clock_was_ahead_goes_on_at_once(home):
+    task_id = home.add(NOW - 40 * DAY, purged_at=LATER)
+    home.write_row(NOW)
+    home.write_row(LATER)
+    before = home.audit()
+
+    result = home.run(NOW + HOUR)
+
+    assert (task_ids(result), result.held_until) == ([task_id], None)
+    assert home.tasks() == []
+    assert home.audit() == [*before, (NOW + HOUR, *CLOCK_STEP)]  # no second ``deleted`` row
+    assert home.conn.execute("SELECT purged_at FROM tasks").fetchall() == [(LATER,)]
+
+
 @pytest.mark.parametrize("due", [False, True])
 @pytest.mark.parametrize(("ahead", "rows"), [(DAY, 0), (DAY + 1, 1)])
 def test_a_newest_row_over_a_day_ahead_is_the_way_back(home, capsys, due, ahead, rows):
