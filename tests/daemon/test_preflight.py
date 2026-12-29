@@ -11,12 +11,14 @@ from pathlib import Path
 
 import pytest
 
+from evalwright.adapters.fake import FakeHarness
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Check, FetchResult, Task, TaskLabel, TaskState
 from evalwright.daemon import preflight
 from evalwright.daemon.leases import FakeSpawner
+from evalwright.daemon.loop import EndpointChooser
 from evalwright.daemon.preflight import Preflight, fetch_source, no_git_in_work
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.drivers.fixture import FixtureDriver
@@ -120,6 +122,35 @@ def test_a_check_that_raises_is_not_a_pass(calls):
     with pytest.raises(OSError, match="could not run"):
         Preflight([broken, calls.check("later")]).run(TASK, PATH)
     assert calls.names == []
+
+
+# The harness, whose version is needed before the checks
+
+
+class UnstartableHarness(FakeHarness):
+    def __init__(self):
+        pass  # it needs no script: it never runs
+
+    def version(self):
+        raise RuntimeError("fictitious text")
+
+    def policy_hash(self, tools, sandbox):
+        return "ab" * 32
+
+
+def test_a_harness_that_cannot_be_started_is_named_like_a_failed_check(tmp_path):
+    with closing(db.connect(tmp_path / "evalwright.db")) as conn:
+        store = SqliteStore(conn, FakeClock(1_800_000_000))
+        chooser = EndpointChooser(load(tmp_path), store, UnstartableHarness())
+        with pytest.raises(EvalwrightError) as caught:
+            chooser.choose_endpoint(replace(TASK, label=TaskLabel.PUBLIC))
+    assert caught.value.code is ErrorCode.PREFLIGHT_FAILED
+    assert caught.value.data == {
+        "check": "harness_installed",
+        "hint": "the daemon can't start claude: install it, or put it on the PATH that the daemon "
+        "is started with",
+    }
+    assert "fictitious text" not in str(caught.value)
 
 
 # The checks of the fetched source
