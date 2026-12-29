@@ -137,6 +137,9 @@ evalwright clean
 want to keep before it is due: what became due while the daemon wasn't running goes right after its
 start, without a question. The rules are in [Retention](SPEC.md#retention).
 
+While no task is running, `cache/` loses its oldest entries if it is over `cache_cap_gb`. If all
+these files together are over `total_cap_gb`, nothing more is deleted, but the daemon's log says so.
+
 ### If a task fails
 
 `evalwright show <id>` has these words in `fail_code`, `fail_reason`, `error_code` or

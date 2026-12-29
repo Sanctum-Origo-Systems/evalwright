@@ -18,6 +18,8 @@ DAY = 86_400
 FINISHED = 1_000 * DAY + 17
 PURGED = FINISHED + 50 * DAY
 LONG_AFTER = FINISHED + 10_000 * DAY
+GB = 2**30
+QUARTER = GB // 4
 
 DEFAULTS = yaml.safe_load(
     (files("evalwright.config") / "defaults.yaml").read_text(encoding="utf-8")
@@ -72,11 +74,14 @@ def plan_for(
 def carry_out(snapshot: Snapshot, deletions: tuple[Deletion, ...], now: int) -> Snapshot:
     """The snapshot after a sweep at ``now`` has deleted every path of the plan."""
     by_task = {deletion.task_id: deletion for deletion in deletions}
-    return Snapshot(
+    paths = {path for deletion in deletions for path in deletion.paths}
+    return replace(
+        snapshot,
         tasks=tuple(
             _without(task, by_task[task.id], now) if task.id in by_task else task
             for task in snapshot.tasks
-        )
+        ),
+        cache=tuple(entry for entry in snapshot.cache if f"cache/{entry[0]}" not in paths),
     )
 
 
@@ -289,14 +294,58 @@ def test_the_input_is_unchanged():
 
 @pytest.mark.parametrize("now", [FINISHED, FINISHED + 5 * DAY, PURGED, LONG_AFTER])
 def test_after_a_sweep_nothing_is_left_to_plan(now):
-    snapshot = Snapshot(tasks=(*MIXED, replace(TASK, id=11, review_kept=True)))
+    tasks = (*MIXED, replace(TASK, id=11, review_kept=True))
+    snapshot = Snapshot(tasks, cache=(("a", 1, 8 * GB), ("b", 2, 8 * GB)))
     deletions = plan(snapshot, DEFAULTS, now)
-    assert deletions
+    assert {deletion.kind for deletion in deletions} >= {"workspace", "cache"}
 
     after = carry_out(snapshot, deletions, now)
 
     assert after != snapshot
     assert plan(after, DEFAULTS, now) == ()
+
+
+# The cache
+
+
+@pytest.mark.parametrize(
+    ("over", "gone"),
+    [
+        (-1, []),
+        (0, []),
+        (1, [("c", 10)]),
+        (QUARTER, [("c", 10)]),  # then the rest is exactly at the limit
+        (QUARTER + 1, [("c", 10), ("a", 20)]),
+        (2 * QUARTER + 1, [("c", 10), ("a", 20), ("b", 20)]),
+        (3 * QUARTER + 1, [("c", 10), ("a", 20), ("b", 20), ("d", 30)]),
+    ],
+)
+def test_a_cache_over_its_limit_loses_its_oldest_entries_and_no_more(over, gone):
+    cache = (("b", 20, QUARTER), ("d", 30, QUARTER + over), ("c", 10, QUARTER), ("a", 20, QUARTER))
+    retention = DEFAULTS | {"cache_cap_gb": 1}
+    expected = tuple(Deletion("cache", None, (f"cache/{name}",), mtime) for name, mtime in gone)
+
+    for entries in permutations(cache):
+        snapshot = Snapshot(tasks=(), cache=entries)
+        assert plan(snapshot, retention, PURGED) == expected
+        assert plan(replace(snapshot, leases=True), retention, PURGED) == ()
+        assert plan(carry_out(snapshot, expected, PURGED), retention, PURGED) == ()
+
+
+def test_the_cache_comes_after_the_tasks():
+    of_tasks = plan(Snapshot(tasks=MIXED), DEFAULTS, PURGED)
+    snapshot = Snapshot(tasks=MIXED, cache=(("a", 5, 11 * GB),))
+
+    planned = plan(snapshot, DEFAULTS, PURGED)
+
+    assert planned == (*of_tasks, Deletion("cache", None, ("cache/a",), 5))
+    # A lease keeps the cache, and no other task.
+    assert plan(replace(snapshot, leases=True), DEFAULTS, PURGED) == of_tasks
+
+
+def test_by_default_a_small_cache_changes_nothing():
+    small = Snapshot(tasks=MIXED, cache=(("a", 5, 1_000), ("b", 6, 10 * GB - 1_000)))
+    assert plan(small, DEFAULTS, PURGED) == plan(Snapshot(tasks=MIXED), DEFAULTS, PURGED)
 
 
 def test_the_planner_imports_nothing_of_the_package_but_core():

@@ -6,15 +6,19 @@ task again. If the process dies in between, the next sweep deletes the rest.
 A ``done`` task is purged only while its decision is intact: afterwards nobody could notice that a
 file had been changed. That is checked before the transaction, without the write lock. The
 transaction only compares what the check depended on.
+
+The cache has a size limit. All folders together have one too, but over it there is only a line in
+the log: no task goes before its time because of its size.
 """
 
 import errno
 import os
+import secrets
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -29,7 +33,7 @@ from evalwright.daemon.gates import (
     would_reopen,
 )
 from evalwright.daemon.log import log
-from evalwright.retention.plan import Deletion, Snapshot, TaskFolders, plan
+from evalwright.retention.plan import GB, HALF_DELETED, Deletion, Snapshot, TaskFolders, plan
 from evalwright.retention.remove import remove_entry, size_of
 from evalwright.store.repo import SqliteStore, append_audit, transaction
 
@@ -39,6 +43,7 @@ _STATUS = (
     "EXISTS (SELECT 1 FROM leases WHERE leases.task_id = tasks.id), finished_at, purged_at "
     "FROM tasks"
 )
+_ANY_LEASE = "SELECT EXISTS (SELECT 1 FROM leases)"
 
 # The rule "Clock" of SPEC.md#retention, in seconds.
 _STEP_S = 14 * 86_400  # more than this from one audit row to the next is a step of the clock
@@ -93,20 +98,23 @@ class _Due:
 
 @dataclass(frozen=True)
 class _Checked:
-    """What may go of a task, now that its decision was checked if that was needed."""
+    """What may go of a task, now that its decision was checked if that was needed.
 
-    task: TaskFolders
+    An entry of the cache has no task and needs no check.
+    """
+
+    task: TaskFolders | None
     deletion: Deletion | None
     mark: object = None  # the ``decision_mark`` of an intact decision, from before its check
     kept: str | None = None  # the gate status that forbids the purge
 
 
 def read_snapshot(conn: sqlite3.Connection, home: Path) -> Snapshot:
-    """Every task, and what is left of its folders under ``home``.
+    """Every task, what is left of its folders under ``home``, and the entries of ``cache/``.
 
-    A missing ``tasks/`` or ``evidence/`` is empty. Raises ``OSError`` if one isn't a real folder or
-    can't be read. A task folder that can't be read has no entries. Fails if a transaction is
-    already open on ``conn``.
+    A missing ``tasks/``, ``evidence/`` or ``cache/`` is empty. Raises ``OSError`` if one isn't a
+    real folder or can't be read. A task folder that can't be read has no entries. Fails if a
+    transaction is already open on ``conn``.
     """
     with _open_home(home) as folder:
         return _snapshot(conn, folder)
@@ -117,6 +125,7 @@ def _snapshot(conn: sqlite3.Connection, home: int | None) -> Snapshot:
     with _reading(conn):
         statuses = [_status(row) for row in conn.execute(_STATUS)]
         attempts = conn.execute("SELECT task_id, uid FROM attempts").fetchall()
+        (leases,) = conn.execute(_ANY_LEASE).fetchone()
 
     uids = _names(home, "evidence")
     evidence: dict[int, list[str]] = {}
@@ -135,14 +144,16 @@ def _snapshot(conn: sqlite3.Connection, home: int | None) -> Snapshot:
             )
             for status in statuses
             for name in [str(status["id"])]
-        )
+        ),
+        cache=_cache_entries(home),
+        leases=bool(leases),
     )
 
 
 class Sweep:
     """Deletes what is due in the home of ``config``.
 
-    ``stopping`` is asked before each task whether to end the sweep early.
+    ``stopping`` is asked before each deletion whether to end the sweep early.
 
     Each call opens the home once and reads, measures and deletes from there. If the home is moved
     meanwhile, that one is still swept, and not what has taken its place. But decisions are checked
@@ -172,7 +183,7 @@ class Sweep:
             swept, kept = [], []
             for deletion in due.deletions:
                 if due.hold is None:
-                    task = tasks[deletion.task_id]
+                    task = tasks.get(deletion.task_id)
                     check = self._checked(conn, home, task, deletion, due.now, reopen=False)
                     if check.kept is not None:
                         kept.append((task.id, check.kept))
@@ -190,8 +201,13 @@ class Sweep:
     def run(self, conn: sqlite3.Connection) -> SweepResult:
         """Delete what is due now. A task that is no longer due when its turn comes is left out.
 
+        So is an entry of the cache if there is a lease by then.
+
         For 20 hours after a step of the clock it deletes nothing, gives their end as
         ``held_until`` and logs it.
+
+        If ``tasks/``, ``evidence/`` and ``cache/`` together are over ``total_cap_gb`` at the end,
+        it logs that. A sweep that was ended early doesn't measure them.
 
         A ``done`` task whose decision isn't intact isn't purged, but logged and in ``kept``. If the
         decision fails, the task is reopened. If it is still ``done``, its workspace goes.
@@ -220,6 +236,7 @@ class Sweep:
                     f"nothing is deleted before {until}: "
                     f"the clock went ahead by {days} days, check it"
                 )
+                self._warn_if_too_large(home)
                 return SweepResult(swept=(), held_until=due.hold.until)
 
             tasks = {task.id: task for task in snapshot.tasks}
@@ -227,7 +244,7 @@ class Sweep:
             for deletion in due.deletions:
                 if self._stopping():
                     break
-                task = tasks[deletion.task_id]
+                task = tasks.get(deletion.task_id)
                 check = self._checked(conn, home, task, deletion, due.now, reopen=True)
                 if check.kept is not None:
                     kept.append((task.id, check.kept))
@@ -241,6 +258,8 @@ class Sweep:
                         not self._remove(home, deletion, path) for path in deletion.paths
                     )
                     swept.append(Swept(deletion, sizes, failed))
+            else:  # not ended early
+                self._warn_if_too_large(home)
             return SweepResult(swept=tuple(swept), kept=tuple(kept))
 
     def _due(self, conn: sqlite3.Connection, snapshot: Snapshot) -> _Due:
@@ -277,7 +296,7 @@ class Sweep:
         self,
         conn: sqlite3.Connection,
         home: int | None,
-        task: TaskFolders,
+        task: TaskFolders | None,
         deletion: Deletion,
         now: int,
         *,
@@ -330,6 +349,8 @@ class Sweep:
         A purge that has begun already has its audit row and its ``purged_at``.
         """
         task = check.task
+        if task is None:
+            return self._record_cache(conn, size, now)
         with transaction(conn):
             row = conn.execute(f"{_STATUS} WHERE id = ?", (task.id,)).fetchone()
             if row is None:
@@ -354,6 +375,22 @@ class Sweep:
             )
         return True
 
+    def _record_cache(self, conn: sqlite3.Connection, size: int, now: int) -> bool:
+        """``_record`` for an entry of the cache. Only the leases are looked at again."""
+        with transaction(conn):
+            (leases,) = conn.execute(_ANY_LEASE).fetchone()
+            if leases:
+                return False
+            append_audit(
+                conn,
+                at=now,
+                task_id=None,
+                actor="sweep",
+                action="deleted",
+                meta={"kind": "cache", "bytes": size},
+            )
+        return True
+
     def _is_unchanged(self, conn: sqlite3.Connection, check: _Checked) -> bool:
         """Whether the decision was found intact and nothing of it has changed since."""
         try:
@@ -361,6 +398,11 @@ class Sweep:
         except OSError as error:
             _log_unchecked(check.task.id, error)
             return False
+
+    def _warn_if_too_large(self, home: int | None) -> None:
+        total = sum(self._size(home, name) for name in ("tasks", "evidence", "cache"))
+        if total > self._retention["total_cap_gb"] * GB:
+            log("over total_cap_gb: nothing is deleted for that: unpin, decide or cancel tasks")
 
     def _sizes(self, home: int | None, deletion: Deletion) -> tuple[int, ...]:
         return tuple(self._size(home, path) for path in deletion.paths)
@@ -378,12 +420,18 @@ class Sweep:
         folder, name = os.path.split(path)
         try:
             with _open_inside(home, folder) as parent:
+                if deletion.kind == "cache" and not name.startswith(HALF_DELETED):
+                    # What is half deleted has a new mtime. By this name, the next sweep ends it.
+                    aside = HALF_DELETED + secrets.token_hex(8)
+                    os.rename(name, aside, src_dir_fd=parent, dst_dir_fd=parent)
+                    name = aside
                 remove_entry(parent, name)
         except FileNotFoundError:  # its folder has gone, and the path with it
             return True
         except OSError as error:
             reason = _reason(error)
-            log(f"{deletion.kind} of task {deletion.task_id} failed: {reason}: will try again")
+            of_task = "" if deletion.task_id is None else f" of task {deletion.task_id}"
+            log(f"{deletion.kind}{of_task} failed: {reason}: will try again")
             return False
         return True
 
@@ -462,7 +510,7 @@ def _is_at(home: int | None, path: Path) -> bool:
 
 @contextmanager
 def _open_inside(home: int | None, path: str) -> Iterator[int]:
-    """The open folder at ``path``, such as "tasks/7", under the open ``home``.
+    """The open folder at ``path``, such as "tasks/7", under the open ``home``. "" is the home.
 
     Opens one folder after the other, so a symlink anywhere below the home is an ``OSError``. In a
     missing home, every path is missing.
@@ -471,7 +519,7 @@ def _open_inside(home: int | None, path: str) -> Iterator[int]:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
     folder = os.dup(home)
     try:
-        for name in path.split("/"):
+        for name in path.split("/") if path else ():
             inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
             os.close(folder)
             folder = inner
@@ -487,6 +535,18 @@ def _names(home: int | None, path: str) -> frozenset[str]:
             return frozenset(os.listdir(folder))
     except FileNotFoundError:
         return frozenset()
+
+
+def _cache_entries(home: int | None) -> tuple[tuple[str, int, int], ...]:
+    """The name, mtime and bytes of each entry of ``cache/``, which is opened as in ``_names``."""
+    entries = []
+    with suppress(FileNotFoundError), _open_inside(home, "cache") as folder:
+        for name in os.listdir(folder):
+            with suppress(FileNotFoundError):  # it has vanished meanwhile
+                size = size_of(folder, name)
+                status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                entries.append((name, status.st_mtime_ns // 10**9, size))
+    return tuple(entries)
 
 
 def _task_entries(home: int | None, name: str) -> frozenset[str]:
