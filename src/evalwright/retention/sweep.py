@@ -13,6 +13,7 @@ the log: no task goes before its time because of its size.
 
 import errno
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -32,7 +33,7 @@ from evalwright.daemon.gates import (
     would_reopen,
 )
 from evalwright.daemon.log import log
-from evalwright.retention.plan import GB, Deletion, Snapshot, TaskFolders, plan
+from evalwright.retention.plan import GB, HALF_DELETED, Deletion, Snapshot, TaskFolders, plan
 from evalwright.retention.remove import remove_entry, size_of
 from evalwright.store.repo import SqliteStore, append_audit, transaction
 
@@ -419,6 +420,11 @@ class Sweep:
         folder, name = os.path.split(path)
         try:
             with _open_inside(home, folder) as parent:
+                if deletion.kind == "cache" and not name.startswith(HALF_DELETED):
+                    # What is half deleted has a new mtime. By this name, the next sweep ends it.
+                    aside = HALF_DELETED + secrets.token_hex(8)
+                    os.rename(name, aside, src_dir_fd=parent, dst_dir_fd=parent)
+                    name = aside
                 remove_entry(parent, name)
         except FileNotFoundError:  # its folder has gone, and the path with it
             return True

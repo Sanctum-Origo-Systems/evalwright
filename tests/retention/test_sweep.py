@@ -11,7 +11,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 import pytest
@@ -701,13 +701,45 @@ def test_a_cache_entry_that_fails_stops_nothing_else(home, monkeypatch, capsys):
     for name in (MARKER, "x"):
         home.add_to_cache(name, 0)
     set_sizes(monkeypatch, **{MARKER: 11, "x": 11})
-    refuse(monkeypatch, MARKER, errno.EIO)
+    calls = []
+
+    def remove(parent: int, name: str) -> None:
+        calls.append(name)
+        if len(calls) == 1:
+            raise OSError(errno.EIO, MARKER, MARKER)
+        remove_entry(parent, name)
+
+    monkeypatch.setattr(sweep_module, "remove_entry", remove)
 
     result = home.run()
 
     assert [swept.failed for swept in result.swept] == [(True,), (False,)]
-    assert home.left("cache") == [MARKER]
+    assert home.left("cache") == calls[:1]
     assert capsys.readouterr().err == "evalwright: cache failed: EIO: will try again\n"
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError(errno.EIO, "", MARKER)])
+def test_the_next_sweep_ends_the_removal_of_a_cache_entry(home, monkeypatch, error):
+    """The removal ends halfway, once like a daemon that dies and once at a file that can't go."""
+    for name, mtime in (("old", 1), ("new", 2)):
+        home.add_to_cache(name, mtime)
+    cache = home.path / "cache"
+
+    def remove(parent: int, name: str) -> None:
+        write(cache / name / "y")  # what is half deleted has a new mtime
+        raise error
+
+    with monkeypatch.context() as patch:
+        set_sizes(patch, old=6, new=6)
+        patch.setattr(sweep_module, "remove_entry", remove)
+        with suppress(KeyboardInterrupt):
+            home.run()
+    assert not (cache / "old").exists()  # nobody finds half of it
+    assert len(home.left("cache")) == 2
+
+    home.run()  # by now the cache is far below its limit
+
+    assert home.left("cache") == ["new"]
 
 
 @pytest.mark.parametrize(("tasks", "lines"), [(8, 0), (9, 1)])

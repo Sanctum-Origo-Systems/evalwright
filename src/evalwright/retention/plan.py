@@ -11,6 +11,7 @@ from typing import Literal
 from evalwright.core.types import TERMINAL_STATES, TaskLabel, TaskState
 
 GB = 2**30  # the unit of ``cache_cap_gb`` and ``total_cap_gb``, in bytes
+HALF_DELETED = ".evalwright-deleted-"  # an entry of the cache has this name while it is removed
 
 _DAY_S = 86_400
 
@@ -55,6 +56,7 @@ def plan(snapshot: Snapshot, retention: Mapping[str, object], now: int) -> tuple
     """What is due at ``now``, by task ID, with at most one ``Deletion`` for a task.
 
     After the tasks comes one for each entry that the cache has to lose, the oldest first.
+    Before them comes what an earlier sweep has left half deleted, also in a cache under its limit.
 
     ``retention`` is that section of the config.
     """
@@ -100,8 +102,11 @@ def _cache(snapshot: Snapshot, cap: int) -> Iterator[Deletion]:
     if snapshot.leases:  # the harness may be using it
         return
     over = sum(size for _, _, size in snapshot.cache) - cap
-    for name, mtime, size in sorted(snapshot.cache, key=lambda entry: (entry[1], entry[0])):
-        if over <= 0:
+    for is_whole, mtime, name, size in sorted(
+        (not name.startswith(HALF_DELETED), mtime, name, size)
+        for name, mtime, size in snapshot.cache
+    ):
+        if is_whole and over <= 0:
             return
         yield Deletion("cache", None, (f"cache/{name}",), mtime)
         over -= size
