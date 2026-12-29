@@ -130,6 +130,8 @@ class _Removal:
         """Empty a folder. Its subfolders move to the top level: gives their names there."""
         moved = []
         for name in os.listdir(folder):
+            if self._give_up():
+                break
             with self._noting_errors():
                 if not _is_folder(folder, name):
                     self._unlink(folder, name)

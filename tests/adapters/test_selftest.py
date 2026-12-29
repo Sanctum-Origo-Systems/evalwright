@@ -2104,6 +2104,15 @@ def test_folders_without_write_permission_are_removed(self_test, home, capsys, m
     assert capsys.readouterr().err == ""
 
 
+def test_all_leftovers_are_removed(self_test, home, capsys):
+    for number in range(3):
+        folder = home / f"selftest/run-{number:016x}"
+        folder.mkdir()
+        (folder / "file.txt").write_text("Fictitious.\n")
+    assert self_test(named(WRITE)) == {WRITE: None}  # and it looks for what is left
+    assert capsys.readouterr().err == ""
+
+
 def test_what_links_in_the_run_folder_lead_to_stays_as_it_is(self_test, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
