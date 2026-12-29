@@ -154,8 +154,9 @@ def verify_stored(
     """Whether the gate's stored decision still holds. If it fails, its task is reopened.
 
     It holds, and nothing is written, if the stored signature is this key's over the stored
-    payload, the payload matches the gate and the approval's other columns, and the files are as
-    signed. Its age doesn't matter. ``public_key`` and ``home`` are as for ``decide``.
+    payload, the payload matches the gate and the approval's other columns, no other decision on
+    the gate came later, and the files are as signed. Its age doesn't matter. ``public_key`` and
+    ``home`` are as for ``decide``.
 
     An unverified decision is False too, but nothing is written, whatever else is wrong with it:
     with the right key back it is checked again.
@@ -332,15 +333,16 @@ def gate_status(conn: sqlite3.Connection, public_key: str, task_id: int) -> str 
 
 
 def _done_without_decision(conn: sqlite3.Connection) -> dict[int, int | None]:
-    """The real tasks that are ``done`` without a ``decided`` or ``tampered`` gate, by ID.
+    """The tasks that are ``done`` without a ``decided`` or ``tampered`` gate, by ID.
 
-    Each has the ID of its newest gate, or None if it has no gate. A real task reaches ``done``
-    only through a decided gate (SPEC.md#task-lifecycle), so its rows were changed by hand.
+    Each has the ID of its newest gate, or None if it has no gate. A task reaches ``done`` only
+    through a decided gate (SPEC.md#task-lifecycle), so its rows were changed by hand. That is so
+    for one marked as a fixture task too: those end in ``graded``.
     """
     return dict(
         conn.execute(
             "SELECT tasks.id, max(gates.id) FROM tasks LEFT JOIN gates ON gates.task_id = tasks.id "
-            "WHERE tasks.state = ? AND tasks.eval_run_id IS NULL AND tasks.id NOT IN "
+            "WHERE tasks.state = ? AND tasks.id NOT IN "
             "(SELECT task_id FROM gates WHERE status IN (?, ?)) GROUP BY tasks.id",
             (TaskState.DONE, GateStatus.DECIDED, GateStatus.TAMPERED),
         )
@@ -456,6 +458,7 @@ def _check_stored(conn: sqlite3.Connection, public_key: str, gate_id: int, home:
         and _is_id(signed["gate_id"])  # True and 1.0 equal 1 too
         and _is_id(signed["task_id"])
         and (signed["gate_id"], signed["task_id"]) == (gate_id, task_id)
+        and not _has_later_decision(conn, gate_id, approval_id)
         and files_match(home / "tasks" / str(task_id), signed["artifacts"], purged=purged)
     )
     return _Stored(task_id, approval_id, holds=holds, is_reopenable=bool(is_done) and not purged)
@@ -492,6 +495,44 @@ def _stored_fields(
         return None
     signed = [fields[name] for name in ("kind", "key_id", "nonce", "decision", "note_sha256")]
     return fields if columns == [value.encode("utf-8") for value in signed] else None
+
+
+def _has_later_decision(conn: sqlite3.Connection, gate_id: int, approval_id: int) -> bool:
+    """Whether another decision on the gate came after this approval.
+
+    A later ``approvals`` row shows one if it is a decision whose payload names the gate. So does
+    the gate's newest ``gate_decided`` audit row if it names another approval, also when the later
+    decision was deleted or changed. Without such an audit row, nothing is compared with it.
+    """
+    # As bytes, because a changed column may not be UTF-8, which sqlite3 can't return as text.
+    later = conn.execute(
+        "SELECT CAST(payload AS BLOB) FROM approvals WHERE kind = ? AND id > ?",
+        (_KIND, approval_id),
+    )
+    if any(_names_gate(_json_fields(payload), gate_id) for (payload,) in later):
+        return True
+    audited = conn.execute(
+        "SELECT CAST(meta AS BLOB) FROM audit WHERE action = 'gate_decided' ORDER BY seq DESC"
+    )
+    for (meta,) in audited:
+        fields = _json_fields(meta)
+        if _names_gate(fields, gate_id):
+            return fields.get("approval_id") != approval_id
+    return False
+
+
+def _json_fields(data: bytes) -> dict[str, object]:
+    """The fields of a stored JSON object. Empty if it can't be read or isn't an object."""
+    try:
+        fields = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply
+        return {}
+    return fields if isinstance(fields, dict) else {}
+
+
+def _names_gate(fields: Mapping[str, object], gate_id: int) -> bool:
+    named = fields.get("gate_id")
+    return _is_id(named) and named == gate_id  # True and 1.0 equal 1 too
 
 
 def _verified_fields(public_key: str, payload: bytes, signature: bytes) -> dict[str, object]:

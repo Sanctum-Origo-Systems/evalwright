@@ -1319,6 +1319,141 @@ def test_a_tampered_decision_on_a_purged_task_only_marks_the_gate(conn, store, c
     assert refused(store, clock, signer, payload) is ErrorCode.INVALID_STATE
 
 
+def put_back_the_first(
+    store: HomeStore, clock: FakeClock, signer: Signer, first: Signer | None = None
+) -> tuple[tuple[int, int], int]:
+    """Accept a gate, change its file and reject that. Then put back the first file and approval.
+
+    ``first`` is the key that accepted it, if that isn't ``signer``. Returns the gate and the ID of
+    the rejection.
+    """
+    gate = decided_gate(store, clock, first or signer)
+    draft = store.artifacts(gate) / "review.md"
+    draft.write_bytes(CHANGED)
+    assert verify(store, clock, signer, gate) is False
+    signed = hashes(FILES | {"review.md": CHANGED})
+    values = {"nonce": OTHER_NONCE, "decision": "rejected", "artifacts": signed}
+    submit(store, clock, signer, signer.payload(gate, **values))
+    assert_holds(store, clock, signer, gate)
+
+    accepted, rejected = (approval["id"] for approval in rows(store.conn, "approvals"))
+    draft.write_bytes(FILES["review.md"])
+    tamper(store.conn, "gates", gate[0], approval_id=accepted)
+    return gate, rejected
+
+
+def delete_approval(conn: sqlite3.Connection, approval_id: int) -> None:
+    with transaction(conn):
+        deleted = conn.execute("DELETE FROM approvals WHERE id = ?", (approval_id,)).rowcount
+    assert deleted == 1
+
+
+def delete_audit(conn: sqlite3.Connection) -> None:
+    with transaction(conn):
+        conn.execute("DROP TRIGGER audit_no_delete")
+        conn.execute("DELETE FROM audit")
+
+
+def add_approval(conn: sqlite3.Connection, payload: bytes, kind: str = "gate_decision") -> None:
+    """Add a row that nobody signed, after all others."""
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO approvals (kind, key_id, payload, signature, nonce, at) "
+            "VALUES (?, 'k', CAST(? AS TEXT), 's', 'n', ?)",
+            (kind, payload, NOW),
+        )
+
+
+# What can be done to the row of a later decision.
+HIDE = {
+    "kept": lambda conn, row_id: None,
+    "deleted": delete_approval,
+    "garbled": lambda conn, row_id: tamper(conn, "approvals", row_id, payload="garbled"),
+    "another gate": lambda conn, row_id: tamper(
+        conn, "approvals", row_id, payload=json.dumps({"gate_id": UNKNOWN_ID})
+    ),
+    "another kind": lambda conn, row_id: tamper(conn, "approvals", row_id, kind="label_change"),
+}
+
+
+@pytest.mark.parametrize("hide", HIDE.values(), ids=HIDE)
+def test_an_older_decision_that_is_put_back_reopens_the_task(conn, store, clock, signer, hide):
+    gate, rejected = put_back_the_first(store, clock, signer)
+    hide(conn, rejected)
+    assert_tampered(store, clock, signer, gate)
+
+    submit(store, clock, signer, signer.payload(gate, nonce="ab" * 16, ts=clock.now()))
+    assert_holds(store, clock, signer, gate)
+
+
+def test_a_later_decision_is_found_without_the_audit_log(conn, store, clock, signer):
+    gate, _ = put_back_the_first(store, clock, signer)
+    delete_audit(conn)
+    assert_tampered(store, clock, signer, gate)
+
+
+def test_an_older_decision_by_another_key_stays_unverified(store, clock, signer):
+    gate, _ = put_back_the_first(store, clock, signer, first=Signer())
+    assert_unverified(store, clock, signer.public_key, gate)
+
+
+def test_a_decision_without_an_audit_row_holds(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    delete_audit(conn)
+    assert_holds(store, clock, signer, gate)
+
+
+def test_a_later_decision_on_another_gate_changes_nothing(store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    other = decided_gate(store, clock, signer, nonce=OTHER_NONCE)
+    assert_holds(store, clock, signer, gate)
+    assert_holds(store, clock, signer, other)
+
+
+def test_a_later_approval_of_another_kind_changes_nothing(conn, store, clock, signer):
+    gate = decided_gate(store, clock, signer)
+    payload = signer.payload(gate, kind="label_change", nonce=OTHER_NONCE)
+    add_approval(conn, payload, kind="label_change")
+    assert_holds(store, clock, signer, gate)
+
+
+# Texts that name no gate, made from the ID of the gate that is verified.
+NO_GATE = {
+    "empty": lambda gate_id: b"",
+    "not JSON": lambda gate_id: b'{"gate_id":%d' % gate_id,
+    "not UTF-8": lambda gate_id: b'{"gate_id":%d,"note":"\xff"}' % gate_id,
+    "nested too deeply": lambda gate_id: b"[" * 200_000,
+    "a list": lambda gate_id: b'["gate_id",%d]' % gate_id,
+    "no gate_id": lambda gate_id: b'{"task_id":%d}' % gate_id,
+    "a float": lambda gate_id: b'{"gate_id":%d.0}' % gate_id,
+}
+every_text_without_a_gate = pytest.mark.parametrize("text", NO_GATE.values(), ids=NO_GATE)
+
+
+@every_text_without_a_gate
+def test_a_later_row_that_names_no_gate_changes_nothing(conn, store, clock, signer, text):
+    gate = decided_gate(store, clock, signer)
+    before = snapshot(conn, "gates", "tasks", "audit")  # not every payload can be read
+    add_approval(conn, text(gate[0]))
+    assert verify(store, clock, signer, gate) is True
+    assert snapshot(conn, "gates", "tasks", "audit") == before
+
+
+@every_text_without_a_gate
+def test_an_audit_row_that_names_no_gate_is_passed_over(conn, store, clock, signer, text):
+    """The row of the rejection, which is before it, still counts as the gate's newest."""
+    gate, rejected = put_back_the_first(store, clock, signer)
+    delete_approval(conn, rejected)
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO audit (seq, at, actor, action, meta, prev_hash, hash) "
+            "VALUES (99, ?, 'user', 'gate_decided', CAST(? AS TEXT), 'p', 'h')",
+            (NOW, text(gate[0])),
+        )
+    assert verify(store, clock, signer, gate) is False
+    assert gate_row(conn, gate)["status"] == "tampered"
+
+
 def replace_with_a_link(artifacts: Path) -> None:
     (artifacts / "review.md").unlink()
     link_to_a_copy(artifacts / "review.md")
