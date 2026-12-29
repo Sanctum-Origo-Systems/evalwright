@@ -3,6 +3,10 @@
 ``decide`` applies a new one and ``verify_stored`` checks a stored one again. ``decide_gate`` and
 ``list_gates`` are what ``gate.decide`` and ``gate.list`` do. ``task.show`` uses
 ``verify_decided`` and ``gate_status`` too.
+
+A stored decision is unverified, not tampered, if its ``approvals.key_id`` isn't that of the public
+key in the config, or if that has no valid key (SPEC.md#task-lifecycle). It can't be checked then,
+so nothing is written for it and it never counts as intact.
 """
 
 import base64
@@ -27,12 +31,17 @@ from evalwright.worker.folders import RUNNER_FILES, hash_artifacts
 MAX_AGE_SECONDS = 300
 """How far a payload's ``ts`` may be from now, in either direction."""
 
+UNVERIFIED = "unverified"
+"""What is reported for a ``decided`` gate whose decision can't be checked. No row ever has it."""
+
 _KIND = "gate_decision"
 _COMMON_FIELDS = {"v", "kind", "key_id", "nonce", "ts"}  # every kind has these
 _FIELDS = _COMMON_FIELDS | {"gate_id", "task_id", "decision", "note_sha256", "artifacts"}
 _DECISIONS = ("accepted", "edited", "rejected")
 _DECIDABLE = ("open", "tampered")
 _UNDECIDED = ("open", "closed")
+_KEY_PREFIX = "ed25519:"
+_KEY_BYTES = 32
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
 _DECIDE_PARAMS = frozenset({"payload", "sig", "auth"})
 _LIST_PARAMS = frozenset({"auth"})
@@ -92,6 +101,9 @@ def decide(
 ) -> None:
     """Apply a signed ``gate_decision``: the gate becomes ``decided`` and its task ``done``.
 
+    On a gate whose decision is unverified, it replaces that one. The task was ``done`` and stays
+    so, with the same ``finished_at``.
+
     ``public_key`` is in the config form, ``ed25519:<base64>``. ``payload`` is the canonical JSON
     exactly as signed and ``signature`` its raw Ed25519 signature. ``home`` is the evalwright home,
     which has the task folders.
@@ -105,9 +117,10 @@ def decide(
     3. ``REPLAY``: the nonce belongs to a stored approval.
     4. ``INVALID_STATE``: not a gate decision, or a malformed one.
     5. ``NOT_FOUND`` for an unknown gate or task. ``INVALID_STATE`` if the gate isn't the task's
-       or can't be decided, or if the task is purged or not in ``waiting_gate``. Also if
-       ``artifacts`` doesn't name exactly the gate's artifacts, or doesn't match their files or,
-       for ``accepted``, the evidence. Also if the evidence or the task's state isn't UTF-8.
+       or can't be decided, or if the task is purged or not in ``waiting_gate``, or not ``done``
+       if the gate's decision is unverified. Also if ``artifacts`` doesn't name exactly the gate's
+       artifacts, or doesn't match their files or, for ``accepted``, the evidence. Also if the
+       evidence or the task's state isn't UTF-8.
 
     An ``OSError`` from ``files_match`` isn't a refusal: it is raised and nothing is written.
     """
@@ -118,9 +131,9 @@ def decide(
         with transaction(store.conn):
             fields = _verified_fields(public_key, payload, signature)
             _check_fields(store.conn, fields, now)
-            attempt_id = _check_gate(store, fields["gate_id"], fields["task_id"])
-            _check_artifacts(store.conn, fields, home, attempt_id)
-            _write(store.conn, fields, payload, signature, attempt_id=attempt_id, at=now)
+            gate = _check_gate(store, public_key, fields["gate_id"], fields["task_id"])
+            _check_artifacts(store.conn, fields, home, gate.attempt_id)
+            _write(store.conn, fields, payload, signature, gate=gate, at=now)
     except EvalwrightError as refusal:
         with transaction(store.conn):
             append_audit(
@@ -138,11 +151,14 @@ def decide(
 def verify_stored(
     store: SqliteStore, clock: Clock, public_key: str, gate_id: int, *, home: Path
 ) -> bool:
-    """Whether the gate's stored decision still holds. If not, its task is reopened.
+    """Whether the gate's stored decision still holds. If it fails, its task is reopened.
 
     It holds, and nothing is written, if the stored signature is this key's over the stored
     payload, the payload matches the gate and the approval's other columns, and the files are as
     signed. Its age doesn't matter. ``public_key`` and ``home`` are as for ``decide``.
+
+    An unverified decision is False too, but nothing is written, whatever else is wrong with it:
+    with the right key back it is checked again.
 
     Otherwise the gate becomes ``tampered`` and its task goes from ``done`` back to
     ``waiting_gate``, with one ``gate_tampered`` audit row. A purged task, or one that isn't
@@ -160,13 +176,13 @@ def verify_stored(
     now = clock.now()
     with _snapshot(store.conn):
         stored = _check_stored(store.conn, public_key, gate_id, home)
-    if stored.holds or stored.is_tampered:
+    if not stored.fails:
         return stored.holds
     # Checked again in the transaction that writes. Since the first time, a purge may have set
     # purged_at and deleted files, or another call may have written this already.
     with transaction(store.conn):
         stored = _check_stored(store.conn, public_key, gate_id, home)
-        if stored.holds or stored.is_tampered:
+        if not stored.fails:
             return stored.holds
         store.conn.execute("UPDATE gates SET status = 'tampered' WHERE id = ?", (gate_id,))
         event = {
@@ -218,14 +234,15 @@ def decide_gate(
 def list_gates(
     store: SqliteStore, clock: Clock, public_key: str, params: Mapping[str, object], *, home: Path
 ) -> dict[str, object]:
-    """``{"gates": [...]}``: every ``open`` or ``tampered`` gate, in the order of their tasks.
+    """``{"gates": [...]}``: every ``open``, ``tampered`` or ``unverified`` gate, by task ID.
 
-    Every stored decision is verified first, so one that fails now is in the list. A task that
+    Every stored decision is verified first, so one that fails now is in the list. A ``decided``
+    gate whose decision can't be checked is ``unverified`` here. A task that
     ``_done_without_decision`` finds is one ``tampered`` entry without artifacts, whatever its gate
     rows say. ``artifacts`` has the hashes in the evidence, never content.
 
-    A gate whose evidence or whose task's state isn't UTF-8 is listed without artifacts, with the
-    status in its row, also if that is ``decided``. The log gets a line for it, and ``decide``
+    A gate whose evidence or whose task's state isn't UTF-8 is listed without artifacts, also if
+    its decision holds: then its status is ``decided``. The log gets a line for it, and ``decide``
     refuses it.
 
     Raises ``InvalidParamsError`` for params it can't use, and ``OSError`` as ``verify_stored``
@@ -243,13 +260,15 @@ def list_gates(
             for task_id, gate_id in undecided.items()
         ]
         rows = conn.execute(
-            "SELECT id, task_id, status, attempt_id FROM gates WHERE status IN (?, ?, ?) "
-            "ORDER BY id",
+            "SELECT id, task_id, status, attempt_id, approval_id FROM gates "
+            "WHERE status IN (?, ?, ?) ORDER BY id",
             (*_DECIDABLE, GateStatus.DECIDED),
         )
-        for gate_id, task_id, status, attempt_id in rows:
+        for gate_id, task_id, status, attempt_id, approval_id in rows:
             if task_id in undecided:
                 continue
+            if status == GateStatus.DECIDED and _is_unverified(conn, public_key, approval_id):
+                status = UNVERIFIED
             is_readable = _has_readable_state(conn, task_id)
             if is_readable and status == GateStatus.DECIDED:
                 continue
@@ -291,16 +310,24 @@ def verify_decided(
             verify_stored(store, clock, public_key, gate_id, home=home)
 
 
-def gate_status(conn: sqlite3.Connection, task_id: int) -> str | None:
+def gate_status(conn: sqlite3.Connection, public_key: str, task_id: int) -> str | None:
     """The status of the task's newest gate, None without one, or ``tampered`` if any gate is.
 
-    It is ``tampered`` for a task that ``_done_without_decision`` finds too. Nothing is verified
-    here: call ``verify_decided`` first.
+    It is ``tampered`` for a task that ``_done_without_decision`` finds too. Else it is
+    ``unverified`` if any gate has a decision that can't be checked with ``public_key``. No
+    signature is verified here: call ``verify_decided`` first.
     """
-    rows = conn.execute("SELECT status FROM gates WHERE task_id = ? ORDER BY id DESC", (task_id,))
-    statuses = [status for (status,) in rows]
+    rows = conn.execute(
+        "SELECT status, approval_id FROM gates WHERE task_id = ? ORDER BY id DESC", (task_id,)
+    ).fetchall()
+    statuses = [status for status, _ in rows]
     if GateStatus.TAMPERED in statuses or task_id in _done_without_decision(conn):
         return GateStatus.TAMPERED
+    if any(
+        status == GateStatus.DECIDED and _is_unverified(conn, public_key, approval_id)
+        for status, approval_id in rows
+    ):
+        return UNVERIFIED
     return statuses[0] if statuses else None
 
 
@@ -318,6 +345,36 @@ def _done_without_decision(conn: sqlite3.Connection) -> dict[int, int | None]:
             (TaskState.DONE, GateStatus.DECIDED, GateStatus.TAMPERED),
         )
     )
+
+
+def _is_unverified(conn: sqlite3.Connection, public_key: str, approval_id: int | None) -> bool:
+    """Whether a ``decided`` gate's decision, stored as this approval, can't be checked.
+
+    With a valid key, a gate without an approval has nothing that names another key. So that isn't
+    unverified: it fails.
+    """
+    configured = _key_id(public_key)
+    if configured is None:
+        return True
+    # As bytes, because a changed column may not be UTF-8, which sqlite3 can't return as text.
+    row = conn.execute(
+        "SELECT CAST(key_id AS BLOB) FROM approvals WHERE id = ?", (approval_id,)
+    ).fetchone()
+    return row is not None and row[0] != configured.encode("ascii")
+
+
+def _key_id(public_key: str) -> str | None:
+    """The ID of a key in the config form, or None if ``signing.verify`` can't use it.
+
+    It is made from the key itself. The config's own ``signing.key_id`` may not belong to it.
+    """
+    if not public_key.startswith(_KEY_PREFIX):
+        return None
+    try:
+        raw = base64.b64decode(public_key.removeprefix(_KEY_PREFIX), validate=True)
+    except ValueError:
+        return None
+    return signing.key_id(raw) if len(raw) == _KEY_BYTES else None
 
 
 @contextmanager
@@ -348,8 +405,22 @@ class _Stored:
     task_id: int  # the one the gate names, which may not exist
     approval_id: int | None
     is_tampered: bool = False  # the gate already was, so nothing else was checked
+    is_unverified: bool = False  # it can't be checked, so nothing else was
     holds: bool = False
     is_reopenable: bool = False  # the task is done and not purged
+
+    @property
+    def fails(self) -> bool:
+        """Whether it was checked and is wrong, which has to be written."""
+        return not (self.holds or self.is_tampered or self.is_unverified)
+
+
+@dataclass(frozen=True)
+class _Decidable:
+    """A gate that ``_check_gate`` found to take a new decision."""
+
+    attempt_id: int
+    is_done: bool  # its task already is, because the decision it has is unverified
 
 
 def _check_stored(conn: sqlite3.Connection, public_key: str, gate_id: int, home: Path) -> _Stored:
@@ -369,6 +440,8 @@ def _check_stored(conn: sqlite3.Connection, public_key: str, gate_id: int, home:
         raise EvalwrightError(ErrorCode.INVALID_STATE, message)
     if status == GateStatus.TAMPERED:
         return _Stored(task_id, approval_id, is_tampered=True)
+    if _is_unverified(conn, public_key, approval_id):
+        return _Stored(task_id, approval_id, is_unverified=True)
     # Only these columns, and the state is only compared: any text may have been changed to one
     # that isn't UTF-8, which sqlite3 can't return.
     task = conn.execute(
@@ -437,8 +510,7 @@ def _verified_fields(public_key: str, payload: bytes, signature: bytes) -> dict[
         is_canonical = False
     if not is_canonical:
         raise EvalwrightError(ErrorCode.BAD_SIGNATURE, "the payload is not canonical JSON")
-    raw_key = base64.b64decode(public_key.removeprefix("ed25519:"))
-    if fields.get("key_id") != signing.key_id(raw_key):
+    if fields.get("key_id") != _key_id(public_key):
         raise EvalwrightError(ErrorCode.BAD_SIGNATURE, "the payload does not name this key")
     version = fields.get("v")
     if type(version) is not int or version != 1:  # True and 1.0 equal 1 too
@@ -476,30 +548,39 @@ def _check_decision(fields: dict[str, object]) -> None:
         raise EvalwrightError(ErrorCode.INVALID_STATE, "a hash in artifacts is malformed")
 
 
-def _check_gate(store: SqliteStore, gate_id: object, task_id: object) -> int:
-    """Check 5 for the gate and its task. Returns the ID of the gate's attempt.
+def _check_gate(
+    store: SqliteStore, public_key: str, gate_id: object, task_id: object
+) -> _Decidable:
+    """Check 5 for the gate and its task.
 
-    ``_check_artifacts`` checks the files, and ``apply_transition`` the task's state.
+    ``_check_artifacts`` checks the files, and ``apply_transition`` the state of a task that has
+    to move.
     """
     if not _is_id(gate_id) or not _is_id(task_id):
         raise EvalwrightError(ErrorCode.NOT_FOUND, "there is no such gate or task")
     gate = store.conn.execute(
-        "SELECT task_id, attempt_id, status FROM gates WHERE id = ?", (gate_id,)
+        "SELECT task_id, attempt_id, status, approval_id FROM gates WHERE id = ?", (gate_id,)
     ).fetchone()
     if gate is None:
         raise EvalwrightError(ErrorCode.NOT_FOUND, f"there is no gate {gate_id}")
     if not _has_readable_state(store.conn, task_id):  # get_task() can't return such a task
         raise EvalwrightError(ErrorCode.INVALID_STATE, f"the state of task {task_id} is damaged")
     task = store.get_task(task_id)
-    gate_task_id, attempt_id, status = gate
+    gate_task_id, attempt_id, status, approval_id = gate
     if gate_task_id != task_id:
         message = f"gate {gate_id} is not a gate of task {task_id}"
         raise EvalwrightError(ErrorCode.INVALID_STATE, message)
-    if status not in _DECIDABLE:
+    is_unverified = status == GateStatus.DECIDED and _is_unverified(
+        store.conn, public_key, approval_id
+    )
+    if status not in _DECIDABLE and not is_unverified:
         raise EvalwrightError(ErrorCode.INVALID_STATE, f"gate {gate_id} is {status}")
     if task.purged_at is not None:
         raise EvalwrightError(ErrorCode.INVALID_STATE, f"task {task_id} was purged")
-    return attempt_id
+    if is_unverified and task.state is not TaskState.DONE:  # its row was changed by hand
+        message = f"gate {gate_id} is decided, but task {task_id} is not done"
+        raise EvalwrightError(ErrorCode.INVALID_STATE, message)
+    return _Decidable(attempt_id, is_done=is_unverified)
 
 
 def _check_artifacts(
@@ -535,10 +616,13 @@ def _write(
     payload: bytes,
     signature: bytes,
     *,
-    attempt_id: int,
+    gate: _Decidable,
     at: int,
 ) -> None:
-    """Store the decision and move the task. ``INVALID_STATE`` if it isn't in ``waiting_gate``."""
+    """Store the decision and move the task, unless that is already ``done``.
+
+    ``INVALID_STATE`` if a task that has to move isn't in ``waiting_gate``.
+    """
     gate_id, task_id, decision = fields["gate_id"], fields["task_id"], fields["decision"]
     approval_id = conn.execute(
         "INSERT INTO approvals (kind, key_id, payload, signature, nonce, decision, note_sha256, "
@@ -558,20 +642,21 @@ def _write(
         "UPDATE gates SET status = 'decided', decided_at = ?, approval_id = ? WHERE id = ?",
         (at, approval_id, gate_id),
     )
-    apply_transition(
-        conn,
-        at=at,
-        task_id=task_id,
-        expected=TaskState.WAITING_GATE,
-        new=TaskState.DONE,
-        actor="user",
-        action="gate_decided",
-        meta={"gate_id": gate_id, "approval_id": approval_id, "decision": decision},
-    )
+    event = {
+        "at": at,
+        "task_id": task_id,
+        "actor": "user",
+        "action": "gate_decided",
+        "meta": {"gate_id": gate_id, "approval_id": approval_id, "decision": decision},
+    }
+    if gate.is_done:
+        append_audit(conn, **event)
+    else:
+        apply_transition(conn, expected=TaskState.WAITING_GATE, new=TaskState.DONE, **event)
     conn.execute(
         "INSERT INTO scores (task_id, attempt_id, name, value_text, source, at) "
         "VALUES (?, ?, 'gate_decision', ?, 'user', ?)",
-        (task_id, attempt_id, decision, at),
+        (task_id, gate.attempt_id, decision, at),
     )
 
 

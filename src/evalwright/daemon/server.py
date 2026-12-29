@@ -341,9 +341,9 @@ class Daemon:
         task_id = shown_task_id(params)
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
             store = SqliteStore(conn, self._clock)
-            home = self._config.home
-            verify_decided(store, self._clock, self._public_key(), home=home, task_id=task_id)
-            return show_task(conn, params, self.statuses)
+            home, public_key = self._config.home, self._public_key()
+            verify_decided(store, self._clock, public_key, home=home, task_id=task_id)
+            return show_task(conn, params, self.statuses, public_key=public_key)
 
     def _finish(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:

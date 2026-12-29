@@ -37,8 +37,11 @@ NOTE_FILE = "gate_note.txt"  # in the task's artifacts/
 
 _NONCE_BYTES = 16
 
-# A daemon that starts with another public key finds every stored decision tampered.
-_OTHER_KEY = "with another key in the config, all earlier decisions have to be made again"
+# A daemon that starts with another public key can't check the stored decisions.
+_OTHER_KEY = (
+    "with another key in the config, all earlier decisions are UNVERIFIED until the right key is "
+    "back"
+)
 
 _REFUSAL_HINTS = {
     ErrorCode.BAD_SIGNATURE: (
@@ -93,8 +96,7 @@ def _cmd_gates(args: argparse.Namespace) -> int:
 
 
 def _gate_line(gate: dict[str, object]) -> str:
-    status = "TAMPERED" if gate["status"] == "tampered" else gate["status"]
-    return f"task {gate['task_id']} {status}"
+    return f"task {gate['task_id']} {tasks.shown_gate_status(gate['status'])}"
 
 
 def _cmd_decide(args: argparse.Namespace) -> int:
@@ -180,9 +182,14 @@ def _find_gate(args: argparse.Namespace) -> tuple[int, dict[str, str]]:
     with tasks.expected_shape():
         gate = next((gate for gate in listed["gates"] if gate["task_id"] == args.task_id), None)
         if gate is None:
-            raise _invalid_state(args, "it has no open or tampered gate", look)
-        if task["state"] != "waiting_gate":  # it was purged, or made done by hand
+            raise _invalid_state(args, "it has no open, tampered or unverified gate", look)
+        is_unverified = gate["status"] == "unverified"  # then its task is still done
+        if task["state"] != ("done" if is_unverified else "waiting_gate"):
+            # It was purged, or its state was changed by hand.
             problem = f"it is {task['state']}, so its {gate['status']} gate takes no decision"
+            raise _invalid_state(args, problem, look)
+        if is_unverified and task["purged_at"] is not None:
+            problem = "it was purged, so its unverified gate takes no decision"
             raise _invalid_state(args, problem, look)
         gate_id, evidence = gate["gate_id"], dict(gate["artifacts"].items())
     if not evidence:

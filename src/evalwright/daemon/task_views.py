@@ -105,20 +105,24 @@ def shown_task_id(params: Mapping[str, object]) -> int:
 
 
 def show_task(
-    conn: sqlite3.Connection, params: Mapping[str, object], statuses: Mapping[int, str]
+    conn: sqlite3.Connection,
+    params: Mapping[str, object],
+    statuses: Mapping[int, str],
+    *,
+    public_key: str,
 ) -> dict[str, object]:
     """One task with its attempts, latest status line, gate status and files.
 
     ``statuses`` holds the latest status of each attempt by ID, as the harness sent it. The gate
-    status is the one from ``gates.gate_status``: no signature is checked here. A value the task
-    doesn't have is None.
+    status is the one from ``gates.gate_status`` with ``public_key``, the owner's in the config: no
+    signature is checked here. A value the task doesn't have is None.
 
     Raises ``InvalidParamsError`` for params it can't use and ``NOT_FOUND`` for an unknown task.
     """
     task_id = shown_task_id(params)
     conn.execute("BEGIN")  # so that every query sees the same moment, without the write lock
     try:
-        return _show(conn, task_id, statuses)
+        return _show(conn, task_id, statuses, public_key)
     finally:
         conn.execute("ROLLBACK")
 
@@ -133,7 +137,9 @@ def clean_status(text: str) -> str:
     return "".join(char for char in text if not unicodedata.category(char).startswith("C"))
 
 
-def _show(conn: sqlite3.Connection, task_id: int, statuses: Mapping[int, str]) -> dict[str, object]:
+def _show(
+    conn: sqlite3.Connection, task_id: int, statuses: Mapping[int, str], public_key: str
+) -> dict[str, object]:
     row = None
     if 0 < task_id <= _MAX_INTEGER:  # Python can't pass SQLite a larger one
         row = conn.execute(
@@ -154,7 +160,7 @@ def _show(conn: sqlite3.Connection, task_id: int, statuses: Mapping[int, str]) -
     return _task(_SHOW_COLUMNS, row) | {
         "attempts": attempts,
         "status_line": _status_line(conn, task_id, attempts, statuses),
-        "gate_status": gate_status(conn, task_id),
+        "gate_status": gate_status(conn, public_key, task_id),
         "files": _files(artifacts),
     }
 

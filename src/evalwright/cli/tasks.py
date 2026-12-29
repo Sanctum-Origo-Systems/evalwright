@@ -1,6 +1,7 @@
 """The task commands: thin clients of the daemon's ``task.*`` methods (FR-13).
 
-``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape`` and ``report`` too.
+``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape``, ``report`` and
+``shown_gate_status`` too.
 
 What a command raises, ``main`` prints as one line and turns into the exit code.
 """
@@ -223,6 +224,11 @@ def report(
         ) from error
 
 
+def shown_gate_status(status: str | None) -> str | None:
+    """A gate's status as it is printed: in capitals if its decision can't be trusted."""
+    return status.upper() if status in ("tampered", "unverified") else status
+
+
 def _discard_stdout() -> None:
     """Send what is left in the buffer of stdout nowhere, or Python fails on it again at exit."""
     devnull = os.open(os.devnull, os.O_WRONLY)
@@ -258,7 +264,8 @@ def _show_lines(task: dict[str, object], clock: Clock, home: Path) -> list[str]:
     """
     now = clock.now()
     attempts = task["attempts"]
-    lines = [f"task {task['task_id']}", *_value_lines(task, _TASK_FIELDS, now)]
+    shown = task | {"gate_status": shown_gate_status(task["gate_status"])}
+    lines = [f"task {task['task_id']}", *_value_lines(shown, _TASK_FIELDS, now)]
     if task["state"] == "queued" and task["not_before"] > now:
         lines.append(f"  not_before: in {_age(task['not_before'] - now)}")
     lines.append(f"  attempts: {len(attempts)}")

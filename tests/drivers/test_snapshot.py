@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import gc
 import io
 import os
 import stat
@@ -126,6 +127,7 @@ def write(repo, commands, clock, dest):
 @pytest.fixture(autouse=True)
 def _nothing_stays_open():
     """No test leaves a file or folder open, whichever way it ends."""
+    gc.collect()  # so that nothing an earlier test left in memory is closed while this one runs
     before = os.listdir("/dev/fd")
     yield
     assert len(os.listdir("/dev/fd")) == len(before)
