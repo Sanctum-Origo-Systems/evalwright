@@ -9,6 +9,9 @@ in its workers too, and with its own drivers. It says ``TICKED`` after each tick
 not after one that a stop has cut short. Each of its workers says ``WORKED`` when it's done: until
 then, its last call may still wait for an answer, and it would try again if the daemon ended.
 
+``python loop_processes.py stuck-daemon <args>`` is ``evalwright <args>`` with a sweep that says
+``REMOVING`` at its first path and then never returns.
+
 It is run by path, so it imports nothing else from ``tests``.
 """
 
@@ -28,6 +31,7 @@ from evalwright.daemon import selftests
 from evalwright.daemon.loop import SchedulerLoop
 from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.retention import sweep
 from evalwright.store.repo import SqliteStore
 from evalwright.worker import __main__ as worker
 
@@ -35,6 +39,7 @@ PASSING = SelfTestReport(True, '{"probes": []}', None)
 FETCHING = "fetching"
 TICKED = "ticked"
 WORKED = "worked"
+REMOVING = "removing"
 ON_THE_DIFF = "This line is in the diff."
 OFF_THE_DIFF = "This line is not in the diff."
 
@@ -124,6 +129,11 @@ def _say(line):
     os.write(1, f"{line}\n".encode())
 
 
+def _remove_for_ever(parent, name):
+    _say(REMOVING)
+    threading.Event().wait()
+
+
 class _TickingLoop(SchedulerLoop):
     def __init__(self, *args, after_tick, **options):
         def say():
@@ -148,6 +158,9 @@ if __name__ == "__main__":
         cli.SchedulerLoop = _TickingLoop
         cli.ProcessSpawner = partial(ProcessSpawner, popen=_start_diff_worker)
         sys.exit(cli.main(sys.argv[2:], harness=DiffHarness()))
+    elif sys.argv[1] == "stuck-daemon":
+        sweep.remove_entry = _remove_for_ever
+        sys.exit(cli.main(sys.argv[2:], harness=ReviewHarness()))
     else:
         FixtureDriver.fetch = _block
         sys.exit(cli.main(sys.argv[2:], harness=ReviewHarness()))

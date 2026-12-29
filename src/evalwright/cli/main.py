@@ -61,6 +61,8 @@ from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.drivers import registry
 from evalwright.drivers.commands import Commands
 from evalwright.mcp.worker_server import BridgeError, server_from_env
+from evalwright.retention.schedule import SweepSchedule
+from evalwright.retention.sweep import Sweep
 from evalwright.security.keystore import KeyStoreError
 from evalwright.security.keystore_macos import Runner
 from evalwright.security.tty import NoTerminalError, RealTty, Tty
@@ -127,12 +129,30 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             if method in _WAKING_METHODS:
                 loop.wake()
 
+        def after_tick() -> None:
+            daemon.drop_ended_statuses()
+            sweep_if_due()
+
         # Made after the check of PATH, which also makes its entries absolute.
         commands = Commands(os.environ)
         drivers = registry.drivers(config, commands)
         store = SqliteStore(conn, clock)
+        # One for both, so that the daily sweep and an ``evalwright clean`` wait for each other.
+        sweep = Sweep(config, clock, stopping=lambda: loop.stopping())
+        sweep_if_due = SweepSchedule(
+            sweep,
+            partial(db.connect, config.db_path()),
+            clock,
+            config.data["retention"]["sweep_time"],
+        )
         daemon = Daemon(
-            config, store, clock, drivers=drivers, after_call=after_call, harness=harness
+            config,
+            store,
+            clock,
+            drivers=drivers,
+            after_call=after_call,
+            harness=harness,
+            sweep=sweep,
         )
         spawner = ProcessSpawner(
             partial(build_context, config=config, harness=harness),
@@ -151,7 +171,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             ),
             config.data["scheduler"]["tick_seconds"],
             db_path=config.db_path(),
-            after_tick=daemon.drop_ended_statuses,
+            after_tick=after_tick,
         )
         # A daemon thread, so that a check in progress can't keep the process alive.
         thread = threading.Thread(target=loop.run, name="evalwright-scheduler", daemon=True)

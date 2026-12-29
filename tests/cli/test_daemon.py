@@ -1,5 +1,6 @@
 """``evalwright daemon --foreground`` (FR-6a), mostly as a real process on a ``short_tmp`` home."""
 
+import base64
 import errno
 import fcntl
 import hashlib
@@ -19,7 +20,8 @@ from pathlib import Path
 
 import loop_processes
 import pytest
-from loop_processes import FETCHING, TICKED, ReviewHarness, pass_self_test
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from loop_processes import FETCHING, REMOVING, TICKED, ReviewHarness, pass_self_test
 
 import evalwright
 from evalwright.adapters.claude_code import policy_hash
@@ -30,14 +32,22 @@ from evalwright.cli.client import call
 from evalwright.cli.main import build_parser, main
 from evalwright.config.load import load
 from evalwright.config.schema import PROVIDER_SWITCHES
-from evalwright.core.clock import SystemClock
+from evalwright.core.clock import FakeClock, SystemClock
+from evalwright.core.types import TaskLabel
 from evalwright.daemon import rpc
+from evalwright.daemon.gates import decide
 from evalwright.daemon.listener import DaemonStartError
+from evalwright.daemon.loop import SchedulerLoop
 from evalwright.daemon.server import Daemon
+from evalwright.retention import sweep as sweep_module
+from evalwright.retention.remove import remove_entry
+from evalwright.security import signing
 from evalwright.store import db
-from evalwright.store.repo import SqliteStore
+from evalwright.store.repo import SqliteStore, append_audit, transaction
 
 WAIT_SECONDS = 30
+DAY = 86_400
+LOOP_PROCESS = (sys.executable, loop_processes.__file__)
 MARKER = "marker-88c1"
 LIMIT = {"darwin": 103, "linux": 107}[sys.platform]
 PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 3}
@@ -645,25 +655,40 @@ def test_what_would_fail_every_attempt_stops_the_start(
 
 
 def test_the_loop_runs_while_the_daemon_serves(short_tmp, run_steps, monkeypatch):
-    config = f"scheduler: {{ tick_seconds: 7 }}\ndb: {short_tmp}/x.db"
-    (short_tmp / "config.yaml").write_text(config)
-    events, daemons = [], []
+    scheduler = "scheduler: { tick_seconds: 7 }\nretention: { sweep_time: '07:30' }"
+    (short_tmp / "config.yaml").write_text(f"{scheduler}\ndb: {short_tmp}/x.db")
+    events, daemons, sweeps = [], [], []
     has_run = threading.Event()
 
     class Recorded(Daemon):
-        def __init__(self, *args, after_call, **options):
-            super().__init__(*args, after_call=after_call, **options)
+        def __init__(self, *args, after_call, sweep, **options):
+            super().__init__(*args, after_call=after_call, sweep=sweep, **options)
             self.after_call = after_call
             daemons.append(self)
+            sweeps.append(sweep)
+
+        def drop_ended_statuses(self):
+            events.append("drop")
+
+    class Schedule:
+        def __init__(self, sweep, open_database, clock, sweep_time):
+            assert sweep_time == "07:30"
+            with closing(open_database()) as conn:
+                assert conn.execute("PRAGMA database_list").fetchone()[2].endswith("/x.db")
+            sweeps.append(sweep)
+
+        def __call__(self):
+            events.append("sweep")
 
     class Loop:
         def __init__(self, opener, tick_seconds, *, db_path, after_tick):
             assert (tick_seconds, db_path) == (7, short_tmp / "x.db")
-            assert after_tick == daemons[0].drop_ended_statuses
+            self.after_tick = after_tick
 
         def run(self):
             assert threading.current_thread().daemon
             events.append("run" if (short_tmp / "evalwright.sock").exists() else "too early")
+            self.after_tick()
             has_run.set()
 
         def wake(self):
@@ -674,6 +699,7 @@ def test_the_loop_runs_while_the_daemon_serves(short_tmp, run_steps, monkeypatch
 
     monkeypatch.setattr(main_module, "Daemon", Recorded)
     monkeypatch.setattr(main_module, "SchedulerLoop", Loop)
+    monkeypatch.setattr(main_module, "SweepSchedule", Schedule)
     monkeypatch.setattr(
         main_module, "revoke_finished_attempts", lambda conn, clock: events.append("revoke")
     )
@@ -687,7 +713,8 @@ def test_the_loop_runs_while_the_daemon_serves(short_tmp, run_steps, monkeypatch
 
     assert run_steps(end) == 0
     expected = ["task.add", "wake", "daemon.ping", "worker.heartbeat", "worker.finish", "wake"]
-    assert events == ["revoke", "run", *expected, "stop"]
+    assert events == ["revoke", "run", "drop", "sweep", *expected, "stop"]
+    assert len(sweeps) == 2 and sweeps[0] is sweeps[1]  # else a clean wouldn't wait for a sweep
 
 
 def test_a_daemon_with_an_empty_queue_leaves_the_harness_alone(run_steps, monkeypatch, capsys):
@@ -798,15 +825,288 @@ def test_a_daemon_whose_installation_was_updated_starts_no_task_until_a_restart(
             process.communicate()
 
 
+# The sweep
+
+
+class OldTasks:
+    """Tasks that are over, in a home whose daemon isn't running yet.
+
+    ``clock`` starts ``days`` ago. Each task ends at its time, with an audit row.
+    """
+
+    def __init__(self, home, conn, days):
+        self.home = home
+        self.conn = conn
+        self.key = Ed25519PrivateKey.generate()
+        raw = self.key.public_key().public_bytes_raw()
+        self.key_id = signing.key_id(raw)
+        self.public_key = "ed25519:" + base64.b64encode(raw).decode("ascii")
+        self.clock = FakeClock(SystemClock().now() - days * DAY)
+        self.store = SqliteStore(conn, self.clock)
+
+    def write(self, sql, *values):
+        with transaction(self.conn):
+            return self.conn.execute(sql, values).lastrowid
+
+    def write_row(self):
+        """An audit row of something else."""
+        with transaction(self.conn):
+            now = self.clock.now()
+            append_audit(self.conn, at=now, task_id=None, actor="user", action="pinned", meta={})
+
+    def wait(self, days):
+        """Let days go by with an audit row for each, so that they are no step of the clock."""
+        for _ in range(days):
+            self.clock.advance(DAY)
+            self.write_row()
+
+    def add(self, state="failed"):
+        """A public task with a review and the evidence of an attempt. Returns its ID."""
+        task_id = self.store.insert_task(
+            owner="user",
+            class_="mr_review",
+            template="mr",
+            spec_path="spec.md",
+            spec_sha256="ab" * 32,
+            label=TaskLabel.PUBLIC,
+        )
+        finished_at = self.clock.now() if state == "failed" else None
+        self.write(
+            "UPDATE tasks SET state = ?, finished_at = ? WHERE id = ?", state, finished_at, task_id
+        )
+        self.write(
+            "INSERT INTO attempts (id, uid, task_id, n, endpoint, harness, harness_version, "
+            "state, started_at, evidence_dir) VALUES (?, ?, ?, 1, 'fake', 'fake', '1', 'ok', 7, "
+            "'e')",
+            *(task_id, f"uid-{task_id}", task_id),
+        )
+        for path in (self.review(task_id), self.evidence(task_id) / "review.md"):
+            path.parent.mkdir(parents=True)
+            path.write_text("content")
+        self.write_row()
+        return task_id
+
+    def add_approved(self):
+        """A task whose review is approved now, with a signed decision."""
+        task_id = self.add("waiting_gate")
+        sha256 = hashlib.sha256(self.review(task_id).read_bytes()).hexdigest()
+        self.write(
+            "INSERT INTO evidence_files (attempt_id, path, sha256, bytes) "
+            "VALUES (?, 'review.md', ?, 1)",
+            *(task_id, sha256),
+        )
+        gate_id = self.write(
+            "INSERT INTO gates (task_id, attempt_id, status, opened_at) VALUES (?, ?, 'open', 7)",
+            *(task_id, task_id),
+        )
+        payload = signing.canonical(
+            {
+                "v": 1,
+                "kind": "gate_decision",
+                "key_id": self.key_id,
+                "nonce": f"{task_id:032x}",
+                "ts": self.clock.now(),
+                "gate_id": gate_id,
+                "task_id": task_id,
+                "decision": "accepted",
+                "note_sha256": "e" * 64,
+                "artifacts": {"review.md": sha256},
+            }
+        )
+        signature = self.key.sign(payload)
+        decide(self.store, self.clock, self.public_key, payload, signature, home=self.home)
+        return task_id
+
+    def folder(self, task_id):
+        return self.home / "tasks" / str(task_id)
+
+    def review(self, task_id):
+        return self.folder(task_id) / "artifacts/review.md"
+
+    def evidence(self, task_id):
+        return self.home / "evidence" / f"uid-{task_id}"
+
+    def purges(self):
+        """The task of each ``deleted`` audit row."""
+        rows = self.conn.execute("SELECT task_id FROM audit WHERE action = 'deleted' ORDER BY seq")
+        return [task_id for (task_id,) in rows]
+
+
+@pytest.fixture
+def old_tasks(short_tmp):
+    """Make the ``OldTasks`` of ``short_tmp``. The daemon ticks once, unless something wakes it."""
+    (short_tmp / "logs").mkdir()  # as ``evalwright init`` does
+    with closing(db.connect(short_tmp / "evalwright.db")) as conn:
+        db.migrate(conn)
+
+        def make(days=31):
+            tasks = OldTasks(short_tmp, conn, days)
+            signing_ = f"signing: {{ public_key: '{tasks.public_key}' }}"
+            config = f"scheduler: {{ tick_seconds: 100000 }}\n{signing_}\n"
+            (short_tmp / "config.yaml").write_text(config)
+            return tasks
+
+        yield make
+
+
+def test_a_daemon_that_starts_deletes_what_is_due_and_leaves_an_active_task(
+    short_tmp, old_tasks, spawn_ready
+):
+    old = old_tasks()
+    due, active = old.add(), old.add("waiting_gate")
+    old.wait(31)
+    recent = old.add()
+
+    process = spawn_ready(short_tmp)
+    _expect_log(process, STARTED, "evalwright: sweep: 2 deleted, 0 failed\n")
+
+    assert not old.folder(due).exists()
+    assert not old.evidence(due).exists()
+    for task_id in (active, recent):
+        assert old.review(task_id).exists()
+        assert old.evidence(task_id).exists()
+    assert old.purges() == [due]
+
+
+def test_sigterm_during_a_deletion_ends_the_daemon_and_the_next_one_finishes_it(
+    short_tmp, old_tasks, spawn, spawn_ready
+):
+    old = old_tasks()
+    task_id = old.add()
+    old.wait(31)
+
+    first = spawn("stuck-daemon", *FOREGROUND, "--home", short_tmp, command=LOOP_PROCESS)
+    _expect(first, "evalwright daemon ready", REMOVING)
+    first.send_signal(signal.SIGTERM)
+    assert first.communicate(timeout=WAIT_SECONDS) == ("", STARTED + STOPPED)
+    assert first.returncode == 0
+    assert old.folder(task_id).exists()
+
+    second = spawn_ready(short_tmp)
+    _expect_log(second, STARTED, "evalwright: sweep: 2 deleted, 0 failed\n")
+    assert not old.folder(task_id).exists()
+    assert not old.evidence(task_id).exists()
+    assert old.purges() == [task_id]  # with no second row
+
+
+def test_a_due_task_whose_review_was_changed_is_kept_and_listed_as_tampered(
+    short_tmp, old_tasks, spawn_ready, capsys
+):
+    old = old_tasks()
+    task_id = old.add_approved()
+    old.review(task_id).write_text("changed")
+    old.wait(31)
+
+    process = spawn_ready(short_tmp)
+    kept = f"task {task_id} is kept: its decision is TAMPERED: look with evalwright show {task_id}"
+    _expect_log(process, STARTED, f"evalwright: {kept}\n")
+
+    assert old.review(task_id).read_text() == "changed"
+    assert old.evidence(task_id).exists()
+    assert old.purges() == []
+    assert main(["gates", "--home", str(short_tmp)]) == 0
+    assert capsys.readouterr() == (f"task {task_id} TAMPERED\n", "")
+
+
+def test_a_clock_a_year_ahead_of_the_newest_audit_row_deletes_nothing(
+    short_tmp, old_tasks, spawn_ready
+):
+    old = old_tasks(days=365)
+    task_id = old.add()  # with the newest row, so it's only due by the daemon's clock
+
+    process = spawn_ready(short_tmp)
+    _expect_log(process, STARTED)
+    line = _next_line(process.stderr)
+    assert line.startswith("evalwright: nothing is deleted before ")
+    assert line.endswith(": the clock went ahead by 365 days, check it")
+
+    process.send_signal(signal.SIGTERM)
+    process.communicate(timeout=WAIT_SECONDS)
+    logged = _without_times((short_tmp / "logs/daemon.log").read_text())
+    assert logged == f"{STARTED}{line}\n{STOPPED}"
+    assert old.review(task_id).exists()
+    assert old.evidence(task_id).exists()
+    assert old.purges() == []
+
+
+def test_a_stop_ends_the_sweep_after_the_deletion_in_progress(short_tmp, old_tasks, monkeypatch):
+    old = old_tasks()
+    first, second = old.add(), old.add()
+    old.wait(31)
+    stopped = threading.Event()
+
+    class Loop(SchedulerLoop):
+        def stop(self):
+            super().stop()
+            stopped.set()
+
+    def remove(parent, name):
+        if not stopped.is_set():
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert stopped.wait(WAIT_SECONDS)
+        remove_entry(parent, name)
+
+    monkeypatch.setattr(main_module, "SchedulerLoop", Loop)
+    monkeypatch.setattr(sweep_module, "remove_entry", remove)
+    assert _run_to_the_end(short_tmp) == 0
+
+    assert not old.folder(first).exists()
+    assert not old.evidence(first).exists()
+    assert old.folder(second).exists()
+    assert old.purges() == [first]
+
+
+def test_a_sweep_that_fails_leaves_the_loop_and_the_statuses_alone(
+    short_tmp, monkeypatch, run_steps, capsys
+):
+    (short_tmp / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
+    events, loops = [], []
+    dropped = threading.Semaphore(0)
+
+    class Loop(SchedulerLoop):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            loops.append(self)
+
+    def drop(self):
+        events.append("drop")
+        dropped.release()
+
+    def fail(self, conn):
+        events.append("sweep")
+        raise OSError(MARKER)
+
+    monkeypatch.setattr(main_module, "SchedulerLoop", Loop)
+    monkeypatch.setattr(Daemon, "drop_ended_statuses", drop)
+    monkeypatch.setattr(sweep_module.Sweep, "run", fail)
+
+    def end():
+        assert dropped.acquire(timeout=WAIT_SECONDS)
+        loops[0].wake()
+        assert dropped.acquire(timeout=WAIT_SECONDS)
+        signal.raise_signal(signal.SIGTERM)
+
+    assert run_steps(end) == 0
+    assert events == ["drop", "sweep", "drop"]
+    failed = "evalwright: sweep failed: OSError\n"
+    assert capsys.readouterr().err == STARTED + failed + STOPPED
+
+
+def _expect_log(process: subprocess.Popen, *lines: str) -> None:
+    """Read these lines, in this order, from the process's stderr."""
+    assert [f"{_next_line(process.stderr)}\n" for _ in lines] == list(lines)
+
+
 def _expect(process: subprocess.Popen, *lines: str) -> None:
     """Read these lines, in any order, from the process's output."""
-    read = []
-    for _ in lines:
-        readable, _, _ = select.select([process.stdout], [], [], WAIT_SECONDS)
-        assert readable, "the daemon printed too little"
-        # Unbuffered, because select() doesn't see what a buffer holds.
-        read.append(_read_line(process.stdout.fileno()))
-    assert sorted(read) == sorted(lines)
+    assert sorted(_next_line(process.stdout) for _ in lines) == sorted(lines)
+
+
+def _next_line(stream) -> str:
+    readable, _, _ = select.select([stream], [], [], WAIT_SECONDS)
+    assert readable, "the daemon printed too little"
+    # Unbuffered, because select() doesn't see what a buffer holds.
+    return _read_line(stream.fileno())
 
 
 def _read_line(fd: int) -> str:

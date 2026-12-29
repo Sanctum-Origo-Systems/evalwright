@@ -125,8 +125,9 @@ The change is compared with the project's default branch. For another target, ad
 ### Old files
 
 The files of a task that is over are kept for a while, how long depends on its label. Then they are
-due, but today they go only when you say so. The first command lists what is due, and the second one
-has the daemon delete it:
+due, and the daemon deletes them: after its start and once a day, at `sweep_time` under `retention`
+in `~/evalwright/config.yaml`, by default 09:00. The first command lists what is due, and the second
+one has the daemon delete it at once:
 
 ```sh
 evalwright clean --dry-run
