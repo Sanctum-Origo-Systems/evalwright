@@ -5,6 +5,9 @@ import unicodedata
 MAX_COLUMNS = 100
 """The width that output fits in (SPEC.md#versions-and-the-cli)."""
 
+CUT = "..."
+"""What stands for the text that a line leaves out."""
+
 
 def one_line(text: str) -> str:
     """``text`` with each character that isn't printable replaced by its escape.
@@ -28,3 +31,16 @@ def fitting(line: str, limit: int = MAX_COLUMNS) -> int:
         if taken > limit:
             return index
     return len(line)
+
+
+def shorten(path: str, limit: int) -> str:
+    """``path`` in at most ``limit`` columns, if need be without its middle.
+
+    More is left of its end: the name.
+    """
+    if columns(path) <= limit:
+        return path
+    room = limit - len(CUT)
+    head = room // 3
+    tail = fitting(path[::-1], room - head)
+    return path[: fitting(path, head)] + CUT + path[len(path) - tail :]

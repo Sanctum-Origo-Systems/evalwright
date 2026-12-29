@@ -21,6 +21,7 @@ from evalwright.daemon.doctor import DaemonContext
 from evalwright.daemon.server import Daemon
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.retention.sweep import Sweep
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
@@ -77,6 +78,7 @@ def serve(
     after_call: Callable[[str], None] | None = None,
     doctor: DaemonContext | None = None,
     harness: Harness | None = None,
+    sweep: Sweep | None = None,
 ) -> Iterator[TaskDaemon]:
     """Serve on ``home`` until the block ends, by default with only the fixture driver.
 
@@ -98,6 +100,7 @@ def serve(
             after_call=after_call,
             doctor=doctor,
             harness=harness,
+            sweep=sweep,
         )
         ready = threading.Event()
         thread = threading.Thread(

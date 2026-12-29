@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import json
 import os
-import re
 import signal
 import subprocess
 import time
@@ -26,7 +25,7 @@ from evalwright.adapters.base import (
     Trajectory,
 )
 from evalwright.adapters.claude_settings import is_parsed_only, render_settings
-from evalwright.adapters.claude_stream import read_usage, to_trajectory
+from evalwright.adapters.claude_stream import read_usage, to_trajectory, version_in
 from evalwright.cli.client import call, load_config
 from evalwright.cli.launch import RUNNER_VARIABLE, process_start_time
 from evalwright.core.clock import Clock
@@ -312,10 +311,10 @@ class ClaudeCode:
             output = done.stdout.decode("utf-8")
         except UnicodeDecodeError:
             raise RuntimeError("claude --version printed something that isn't UTF-8") from None
-        version = re.match(r"\d+\.\d+\.\d+[-+.\w]*", output)
+        version = version_in(output)
         if version is None:
             raise RuntimeError("claude --version printed no version")
-        return version[0]
+        return version
 
     def _wait_for_pgid(self, process: subprocess.Popen, pgid_file: Path) -> None:
         """Return once the launcher, which leads the new group, has recorded it."""

@@ -33,7 +33,7 @@ from evalwright.adapters.selftest import (
     plan,
 )
 from evalwright.classes.loader import class_names, class_spec
-from evalwright.cli import doctor, gates, tasks
+from evalwright.cli import clean, doctor, gates, tasks
 from evalwright.cli.client import (
     DEFAULT_HOME,
     ClientError,
@@ -706,6 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.set_defaults(func=_cmd_daemon)
     tasks.add_commands(commands, partial(_global_flags, top=False))
     gates.add_commands(commands, partial(_global_flags, top=False))
+    clean.add_commands(commands, partial(_global_flags, top=False))
     doctor_command = commands.add_parser(
         "doctor", help="check the setup, or with --live that the harness is confined"
     )

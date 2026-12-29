@@ -69,10 +69,14 @@ def test_harness_installed_follows_the_injected_which(tmp_path):
 
 # harness_version
 
+NAMED_VERSION = b"claude 9.9.9.1234 (Example Build, channel stable)\n"
 
-def _version(home: Path, answer: tuple[int, bytes] | Exception) -> CheckResult:
-    """The result if ``claude --version`` gives ``answer`` and the tested version is 2.1.358."""
-    (home / "config.yaml").write_text("harness: {claude_code: {tested_version: 2.1.358}}")
+
+def _version(
+    home: Path, answer: tuple[int, bytes] | Exception, tested: str = "2.1.358"
+) -> CheckResult:
+    """The result if ``claude --version`` gives ``answer`` and the tested version is ``tested``."""
+    (home / "config.yaml").write_text(f"harness: {{claude_code: {{tested_version: {tested}}}}}")
     calls = []
 
     def run(argv: list[str], stdin: bytes) -> subprocess.CompletedProcess[bytes]:
@@ -98,6 +102,20 @@ def test_another_version_is_a_warning_that_names_both(tmp_path, installed):
     hint = _not_passed(result, "harness_version", Status.WARN)
     assert f"claude is {installed}, " in hint
     assert "tested version is 2.1.358:" in hint
+
+
+def test_a_version_after_the_name_of_the_program_passes_if_it_was_tested(tmp_path):
+    result = _version(tmp_path, (0, NAMED_VERSION), tested="9.9.9.1234")
+    assert result == CheckResult("harness_version", Status.PASS, "")
+
+
+@pytest.mark.parametrize("tested", ["0.0.0", "9.9.9.1235"])
+def test_a_version_after_the_name_is_named_alone_if_another_was_tested(tmp_path, tested):
+    result = _version(tmp_path, (0, NAMED_VERSION), tested=tested)
+    hint = _not_passed(result, "harness_version", Status.WARN)
+    assert "claude is 9.9.9.1234, " in hint
+    assert f"tested version is {tested}:" in hint
+    assert "Example Build" not in hint
 
 
 @pytest.mark.parametrize(

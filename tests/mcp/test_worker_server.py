@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 from contextlib import closing, nullcontext
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +30,7 @@ from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
 
 WAIT_SECONDS = 30
+STUCK_SECONDS = 0.1  # the limit of a call to a daemon that uses all of it
 ATTEMPT = 41
 FAKE_TOKEN = "fictitious-bridge-token"
 
@@ -52,10 +54,21 @@ def run(short_tmp, monkeypatch, capsys):
     """Run the command on ``messages``, one line each, until stdin ends.
 
     A message is sent as JSON unless it's bytes. Returns the exit code, the parsed ``responses``
-    and stderr. In every run, the bridge token is on neither stream.
+    and stderr. In every run, the bridge token is on neither stream. ``call_seconds`` replaces the
+    limit of a call to the daemon.
     """
 
-    def run(*messages, token=FAKE_TOKEN, attempt_id=str(ATTEMPT), flags=(), home=short_tmp):
+    def run(
+        *messages,
+        token=FAKE_TOKEN,
+        attempt_id=str(ATTEMPT),
+        flags=(),
+        home=short_tmp,
+        call_seconds=None,
+    ):
+        if call_seconds is not None:
+            limited = partial(worker_server.server_from_env, call_seconds=call_seconds)
+            monkeypatch.setattr("evalwright.cli.main.server_from_env", limited)
         for name, value in [
             ("EVALWRIGHT_BRIDGE_TOKEN", token),
             ("EVALWRIGHT_ATTEMPT_ID", attempt_id),
@@ -100,7 +113,8 @@ def daemon(short_tmp, monkeypatch):
 
     ``revoke()`` revokes that token.
     """
-    monkeypatch.setattr(worker_server, "CALL_SECONDS", WAIT_SECONDS)
+    patient = partial(worker_server.server_from_env, call_seconds=WAIT_SECONDS)
+    monkeypatch.setattr("evalwright.cli.main.server_from_env", patient)
     config, clock = load(short_tmp), FakeClock(1000)
     with closing(db.connect(config.db_path())) as conn:
         db.migrate(conn)
@@ -262,6 +276,29 @@ def test_the_call_carries_an_integer_attempt_id_and_the_token(run, calls):
     assert type(calls[0][1]["attempt_id"]) is int
 
 
+@pytest.mark.parametrize(
+    ("limit", "timeout"), [({}, 5), ({"call_seconds": 0.25}, 0.25)], ids=["default", "given"]
+)
+def test_a_call_may_take_5_seconds_unless_the_caller_gives_a_limit(
+    short_tmp, monkeypatch, limit, timeout
+):
+    timeouts = []
+
+    def call(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return {"ok": True}
+
+    monkeypatch.setattr(worker_server, "call", call)
+    env = {"EVALWRIGHT_BRIDGE_TOKEN": FAKE_TOKEN, "EVALWRIGHT_ATTEMPT_ID": str(ATTEMPT)}
+    server = worker_server.server_from_env(load(short_tmp), env, **limit)
+    server.serve(io.BytesIO(json.dumps(report(5, "x")).encode() + b"\n"), io.BytesIO())
+    assert timeouts == [timeout]
+
+
+def test_calls_may_start_for_2_seconds_after_stdin_ends():
+    assert worker_server.DRAIN_SECONDS == 2  # the tests of what it does replace it
+
+
 def test_a_status_reaches_the_daemon(run, daemon):
     result = run(report(5, "reading"), token=daemon.token)
     [response] = result.responses
@@ -338,32 +375,31 @@ def _answering(answer):
 
 
 @pytest.mark.parametrize(
-    "daemon_at",
+    ("daemon_at", "call_seconds"),
     [
-        pytest.param(lambda path: nullcontext(), id="no-socket"),
-        pytest.param(_stale_socket, id="stale-socket"),
-        pytest.param(full_daemon, id="full-backlog"),
-        pytest.param(_answering(silent), id="silent"),
-        pytest.param(_answering(dripping), id="dripping"),
-        pytest.param(_answering(endless), id="endless"),
-        pytest.param(_answering(saying(b"")), id="closed"),
-        pytest.param(_answering(saying(MARKER.encode() + b"\n")), id="not-json"),
-        pytest.param(_answering(saying(b"[" * 200_000 + b"\n")), id="nested-too-deeply"),
-        pytest.param(_answering(saying(_refusal(1002))), id="package-error"),
-        pytest.param(_answering(saying(_refusal(-32602))), id="json-rpc-error"),
-        pytest.param(_answering(saying(_refusal(1999))), id="unknown-error"),
-        pytest.param(_answering(saying(_response(result={"ok": MARKER}))), id="not-ok"),
+        # None is the default limit. These fail before it, so what fails them is the daemon.
+        pytest.param(lambda path: nullcontext(), None, id="no-socket"),
+        pytest.param(_stale_socket, None, id="stale-socket"),
+        pytest.param(full_daemon, STUCK_SECONDS, id="full-backlog"),
+        pytest.param(_answering(silent), STUCK_SECONDS, id="silent"),
+        pytest.param(_answering(dripping), STUCK_SECONDS, id="dripping"),
+        pytest.param(_answering(endless), None, id="endless"),
+        pytest.param(_answering(saying(b"")), None, id="closed"),
+        pytest.param(_answering(saying(MARKER.encode() + b"\n")), None, id="not-json"),
+        pytest.param(_answering(saying(b"[" * 200_000 + b"\n")), None, id="nested-too-deeply"),
+        pytest.param(_answering(saying(_refusal(1002))), None, id="package-error"),
+        pytest.param(_answering(saying(_refusal(-32602))), None, id="json-rpc-error"),
+        pytest.param(_answering(saying(_refusal(1999))), None, id="unknown-error"),
+        pytest.param(_answering(saying(_response(result={"ok": MARKER}))), None, id="not-ok"),
     ],
 )
 def test_a_failed_call_tells_nothing_and_the_server_keeps_serving(
-    run, short_tmp, monkeypatch, daemon_at
+    run, short_tmp, daemon_at, call_seconds
 ):
-    # Long enough for the daemons that do answer: only the stuck ones use all of it.
-    monkeypatch.setattr(worker_server, "CALL_SECONDS", 1.0)
     home = short_tmp / MARKER
     home.mkdir()
     with daemon_at(home / "evalwright.sock"):
-        result = run(report(5, "x"), LIST, home=home)
+        result = run(report(5, "x"), LIST, home=home, call_seconds=call_seconds)
     refused, listed = result.responses
     assert_tool_error(refused)
     assert listed["result"]["tools"]
@@ -429,13 +465,21 @@ def padded_reports(count, size):
     return b"".join(lines)
 
 
-def send_until_blocked(fd, data):
-    """Write ``data`` to a pipe until nobody reads it any more. Returns how much was accepted."""
+def send_until_blocked(fd, data, at_least):
+    """Write ``data`` to a pipe until nobody reads it any more. Returns how much was accepted.
+
+    The reader has all the time it needs for the first ``at_least`` bytes, which it must accept.
+    Only after them does a short pause mean that it has stopped reading.
+    """
     os.set_blocking(fd, False)
     sent = 0
-    while sent < len(data) and select.select([], [fd], [], 1.0)[1]:
+    while sent < len(data):
+        patience = WAIT_SECONDS if sent < at_least else 0.25
+        if not select.select([], [fd], [], patience)[1]:
+            break
         sent += os.write(fd, data[sent : sent + 65_536])
     os.set_blocking(fd, True)
+    assert sent >= at_least
     return sent
 
 
@@ -459,14 +503,14 @@ def test_a_full_queue_sees_the_end_of_stdin_when_the_call_has_ended(monkeypatch,
 
     def call(*args, **kwargs):  # to a daemon that never answers
         made.append(args)
-        closed.wait(WAIT_SECONDS)  # however long a busy machine takes to fill the pipe
-        threading.Event().wait(0.5)
+        closed.wait(WAIT_SECONDS)  # the first call is still waiting when stdin ends
+        threading.Event().wait(0.2)
         raise ClientError("out of time")
 
     monkeypatch.setattr(worker_server, "call", call)
     monkeypatch.setattr(worker_server, "DRAIN_SECONDS", 0)
     data = padded_reports(6000, 1000)
-    sent = send_until_blocked(serving.stdin.fileno(), data)
+    sent = send_until_blocked(serving.stdin.fileno(), data, worker_server.MAX_QUEUED_BYTES)
     assert sent < len(data)
     # Each of the dozens of requests that the pipe still holds would take a call of its own.
     serving.stdin.close()
@@ -487,7 +531,7 @@ def test_empty_lines_fill_the_queue_too(monkeypatch, serving):
     monkeypatch.setattr(worker_server, "call", call)
     monkeypatch.setattr(worker_server, "MAX_QUEUED_BYTES", 10_000)
     data = padded_reports(1, 1) + b"\n" * 1_000_000
-    sent = send_until_blocked(serving.stdin.fileno(), data)
+    sent = send_until_blocked(serving.stdin.fileno(), data, worker_server.MAX_QUEUED_BYTES)
     answered.set()
     assert sent < len(data)
 
@@ -525,15 +569,34 @@ def test_a_server_name_is_required(capsys):
     assert exc.value.code == 2
 
 
+COMMAND = ["-m", "evalwright.cli.main"]
+
+# The same, but a call to the daemon may take only 0.25 seconds, and none starts after stdin ends.
+# It takes a program to say so: the command has no option or variable that the harness could use.
+HURRIED_COMMAND = [
+    "-c",
+    """
+import sys
+from functools import partial
+from evalwright.cli import main
+from evalwright.mcp import worker_server
+main.server_from_env = partial(main.server_from_env, call_seconds=0.25)
+worker_server.DRAIN_SECONDS = 0
+sys.exit(main.main())
+""",
+]
+
+
 @pytest.fixture
-def process(short_tmp):
-    """The command, running in a process of its own."""
+def process(request, short_tmp):
+    """The command, running in a process of its own. A parameter replaces ``COMMAND``."""
+    command = getattr(request, "param", COMMAND)
     env = os.environ | {
         "EVALWRIGHT_BRIDGE_TOKEN": FAKE_TOKEN,
         "EVALWRIGHT_ATTEMPT_ID": str(ATTEMPT),
     }
     process = subprocess.Popen(
-        [sys.executable, "-m", "evalwright.cli.main", "--home", str(short_tmp), "mcp", "worker"],
+        [sys.executable, *command, "--home", str(short_tmp), "mcp", "worker"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -559,14 +622,15 @@ def test_the_process_answers_each_request_at_once_and_exits_0_when_stdin_closes(
     assert (process.returncode, out, err) == (0, b"", b"")
 
 
+@pytest.mark.parametrize("process", [HURRIED_COMMAND], indirect=True, ids=["hurried"])
 def test_the_process_exits_0_soon_after_stdin_closes_during_a_call(short_tmp, process):
-    ids = list(range(12))  # one after the other, their calls would take a minute
+    ids = list(range(60))  # one after the other, their calls would take 15 seconds
     with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
         for id_ in ids:
             process.stdin.write(json.dumps(report(id_, "x")).encode() + b"\n")
         process.stdin.flush()
         assert daemon.asked.wait(WAIT_SECONDS), "the call was not made"
-        out, err = process.communicate(timeout=WAIT_SECONDS)  # it closes stdin
+        out, err = process.communicate(timeout=10)  # it closes stdin
     assert (process.returncode, err) == (0, b"")
     responses = [json.loads(line) for line in out.splitlines()]
     assert [response["id"] for response in responses] == ids
@@ -583,7 +647,7 @@ def test_a_stuck_daemon_blocks_the_sender_and_no_accepted_request_is_lost(short_
 
     data = padded_reports(500, 100_000)  # 50 MB
     with fake_daemon(short_tmp / "evalwright.sock", answer):
-        accepted = send_until_blocked(process.stdin.fileno(), data)
+        accepted = send_until_blocked(process.stdin.fileno(), data, worker_server.MAX_QUEUED_BYTES)
         works_again.set()
         assert accepted < 5 * 1_048_576
         end = data.index(b"\n", accepted - 1) + 1  # of the request that is only partly sent

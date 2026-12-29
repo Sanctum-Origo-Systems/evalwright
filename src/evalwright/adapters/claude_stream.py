@@ -3,6 +3,9 @@
 SPEC.md#claude-code-stream-map says how the stream is read, SPEC.md#trajectory-lines how each
 line is written. ``trajectory_counters.py`` adds the ``retry`` lines and the summary. A hook or
 sandbox ``refusal`` isn't built: SPEC.md doesn't pin where one goes.
+
+``version_in`` reads what ``claude --version`` prints. It's here because the doctor's checks can't
+import ``claude_code.py``: that import would be circular.
 """
 
 import json
@@ -42,6 +45,10 @@ _SHOWN_INPUT = {
 _REFUSED = re.compile(
     r"Permission to use (?s:.+?) has been denied|[^\n]*denied by your permission settings"
 )
+
+# Matched from the start of the output only: a number further on can be anything, such as another
+# program's version or an address. Some builds print their name first.
+_VERSION = re.compile(r"(?:claude +)?(\d+\.\d+\.\d+[-+.\w]*)")
 
 type _Line = dict[str, object]
 
@@ -137,6 +144,15 @@ def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
 def read_version(harness_jsonl: Path) -> str | None:
     """The version of the harness that wrote the stream, or None if it doesn't say."""
     return _text(_init(_read_file(harness_jsonl)).get("claude_code_version"))
+
+
+def version_in(output: str) -> str | None:
+    """The bare version in what ``claude --version`` printed, or None if it doesn't start with one.
+
+    Only the name ``claude`` may come before it.
+    """
+    version = _VERSION.match(output)
+    return version[1] if version else None
 
 
 def read_exit_code(harness_jsonl: Path) -> int | None:

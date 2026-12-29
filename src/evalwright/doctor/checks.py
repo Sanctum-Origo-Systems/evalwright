@@ -9,7 +9,6 @@ database.
 
 import functools
 import os
-import re
 import shlex
 import stat
 import subprocess
@@ -21,6 +20,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.adapters.claude_stream import version_in
 from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import client
 from evalwright.cli.init import HOME_MODE
@@ -295,7 +295,10 @@ def harness_version(ctx: DoctorContext) -> _Outcome:
         return Status.FAIL, f"claude --version could not run ({type(error).__name__}): {fix}"
     if done.returncode != 0:
         return Status.FAIL, f"claude --version ended with {done.returncode}: {fix}"
-    installed = _version_in(done.stdout)
+    try:
+        installed = version_in(done.stdout.decode("utf-8"))
+    except UnicodeDecodeError:
+        installed = None
     if installed is None:
         return Status.FAIL, f"claude --version printed no version: {fix}"
     tested = ctx.config.data["harness"]["claude_code"]["tested_version"]
@@ -305,15 +308,6 @@ def harness_version(ctx: DoctorContext) -> _Outcome:
         f"claude is {installed}, but the tested version is {tested}: run evalwright doctor --live, "
         "and if it passes, set harness.claude_code.tested_version to the installed version"
     )
-
-
-def _version_in(output: bytes) -> str | None:
-    """The version that ``claude --version`` printed, read as ``ClaudeCode.version`` reads it."""
-    try:
-        version = re.match(r"\d+\.\d+\.\d+[-+.\w]*", output.decode("utf-8"))
-    except UnicodeDecodeError:
-        return None
-    return version[0] if version else None
 
 
 @as_check
