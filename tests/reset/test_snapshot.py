@@ -683,6 +683,16 @@ def test_a_folder_with_a_config_is_a_home(project, text):
     assert state(project) == before
 
 
+def test_a_config_that_is_a_link_to_nothing_makes_no_home(project):
+    (project / "tasks/a").mkdir(parents=True)
+    (project / "config.yaml").symlink_to(project / "nothing.yaml")
+    before = state(project)
+    assert f"the folder {project} " in refusal(load(project))
+    assert state(project) == before
+    (project / "nothing.yaml").write_text("")
+    assert "tasks/a" in read_snapshots(load(project))[1].paths
+
+
 def test_a_folder_with_the_configured_database_is_a_home(project):
     (project / "evals/b").mkdir(parents=True)
     (project / "store").mkdir()

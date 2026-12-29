@@ -100,7 +100,8 @@ def _is_same(one: Path, other: Path) -> bool:
 
 def _check_is_home(config: Config, folders: FolderSnapshot) -> None:
     """Refuse a folder that has something to delete, but that ``--home`` may name by mistake."""
-    if not folders.paths or "config.yaml" in folders.paths:
+    # exists() follows a link: to ``load``, one that leads nowhere is a missing config.
+    if not folders.paths or (config.home / "config.yaml").exists():
         return
     if _file_state(Path(os.path.realpath(config.db_path()))) is None:
         raise _refusal(
