@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import loop_processes
@@ -398,7 +399,7 @@ def _without_times(text: str) -> str:
     """The text of a log file without the time that each line starts with."""
     lines = text.splitlines(keepends=True)
     for line in lines:
-        time.strptime(line.partition(" ")[0], "%Y-%m-%dT%H:%M:%SZ")
+        datetime.strptime(line.partition(" ")[0], "%Y-%m-%dT%H:%M:%SZ")
     return "".join(line.partition(" ")[2] for line in lines)
 
 
