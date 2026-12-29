@@ -29,6 +29,10 @@ from evalwright.store.repo import SqliteStore, append_audit, apply_transition, t
 
 DAY = 86_400
 NOW = 1_000 * DAY + 17
+GB = 2**30
+TOO_LARGE = (
+    "evalwright: over total_cap_gb: nothing is deleted for that: unpin, decide or cancel tasks\n"
+)
 MARKER = "marker-from-a-task"
 WAIT_S = 30
 
@@ -103,6 +107,13 @@ class Home:
                 write(self.path / "tasks" / str(task_id) / name)
         return task_id
 
+    def add_to_cache(self, name: str, mtime: int) -> Path:
+        """An entry of ``cache/``, a folder with a file in it."""
+        entry = self.path / "cache" / name
+        write(entry / "x")
+        os.utime(entry, (mtime, mtime))
+        return entry
+
     def set(self, task_id: int, **columns: object) -> None:
         with closing(self.connect()) as conn, transaction(conn):
             names = ", ".join(f"{name} = ?" for name in columns)
@@ -135,14 +146,14 @@ class Home:
         (at,) = self.conn.execute("SELECT purged_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return at
 
-    def deleted(self) -> list[tuple[int, int, str, dict]]:
+    def deleted(self) -> list[tuple[int, int | None, str, dict]]:
         """Every ``deleted`` audit row, as (at, task_id, actor, meta)."""
         rows = self.conn.execute(
             "SELECT at, task_id, actor, meta FROM audit WHERE action = 'deleted' ORDER BY seq"
         )
         return [(*row[:3], json.loads(row[3])) for row in rows]
 
-    def kinds(self) -> list[tuple[int, str]]:
+    def kinds(self) -> list[tuple[int | None, str]]:
         return [(task_id, meta["kind"]) for _, task_id, _, meta in self.deleted()]
 
     def files(self) -> dict[str, tuple[int, str | None]]:
@@ -222,6 +233,11 @@ def before_the_deletion(monkeypatch: pytest.MonkeyPatch, change: Callable[[], No
     monkeypatch.setattr(sweep_module, "append_audit", append)
 
 
+def set_sizes(monkeypatch: pytest.MonkeyPatch, **sizes: int) -> None:
+    """Let ``size_of`` give these numbers of GB by name, and 0 for any other name."""
+    monkeypatch.setattr(sweep_module, "size_of", lambda parent, name: sizes.get(name, 0) * GB)
+
+
 def refuse(monkeypatch: pytest.MonkeyPatch, refused: str, code: int) -> None:
     """Let ``remove_entry`` fail for this name."""
 
@@ -284,17 +300,53 @@ def test_the_snapshot_has_every_task_with_what_is_left_of_its_folders(home):
                 folder=False,
                 evidence=(),
             ),
-        )
+        ),
+        leases=True,
     )
+
+
+def test_the_snapshot_has_every_entry_of_the_cache(home, tmp_path):
+    folder = home.add_to_cache("folder", NOW - 5)
+    link = home.path / "cache/link"
+    link.symlink_to(tmp_path)
+    os.utime(link, (NOW - 7, NOW - 7), follow_symlinks=False)
+    (home.path / "cache/empty").touch()
+    os.utime(home.path / "cache/empty", ns=(0, NOW * 10**9 + 999_999_999))
+
+    snapshot = read_snapshot(home.conn, home.path)
+
+    parent = home.path / "cache"
+    assert sorted(snapshot.cache) == [
+        ("empty", NOW, 0),
+        ("folder", NOW - 5, size_of(parent, folder.name)),
+        ("link", NOW - 7, size_of(parent, link.name)),
+    ]
+    assert not snapshot.leases
+
+
+def test_a_cache_entry_that_vanishes_meanwhile_is_left_out(home, monkeypatch):
+    for name in ("vanishes", "stays"):
+        home.add_to_cache(name, NOW)
+
+    def measure(parent: int, name: str) -> int:
+        if name == "vanishes":
+            shutil.rmtree(home.path / "cache" / name)
+        return size_of(parent, name)
+
+    monkeypatch.setattr(sweep_module, "size_of", measure)
+    assert [name for name, *_ in read_snapshot(home.conn, home.path).cache] == ["stays"]
 
 
 def test_missing_folders_are_empty(home):
     home.add(attempts=0, folder=False)
     (home.path / "tasks").rmdir()
     (home.path / "evidence").rmdir()
+    assert not (home.path / "cache").exists()
 
-    (task,) = read_snapshot(home.conn, home.path).tasks
+    snapshot = read_snapshot(home.conn, home.path)
+    (task,) = snapshot.tasks
     assert (task.folder, task.entries, task.evidence) == (False, frozenset(), ())
+    assert snapshot.cache == ()
     assert home.run() == SweepResult(swept=())
 
 
@@ -309,10 +361,11 @@ def test_a_missing_home_is_empty(home, tmp_path, monkeypatch):
     assert home.run() == SweepResult(swept=())
 
 
-@pytest.mark.parametrize("name", ["tasks", "evidence"])
+@pytest.mark.parametrize("name", ["tasks", "evidence", "cache"])
 @pytest.mark.parametrize("kind", ["link", "file"])
 def test_a_top_folder_that_is_no_real_folder_stops_the_sweep(home, name, kind):
     home.add()
+    home.add_to_cache("x", NOW)
     folder, moved = home.path / name, home.path / "moved"
     folder.rename(moved)
     if kind == "link":
@@ -540,6 +593,187 @@ def test_the_next_sweep_finishes_what_a_killed_one_left(home, survives):
     assert home.rows() == before  # no second row, and ``purged_at`` as it was
 
 
+# The cache and the total. By default the cache may have 10 GB, and everything together 20 GB.
+
+
+def test_a_cache_over_its_limit_loses_its_oldest_entries(home, tmp_path, monkeypatch, capsys):
+    outside = tmp_path / "outside"
+    write(outside / "a.txt")
+    kept = tree(outside)
+    home.add_to_cache("new", NOW - 1)
+    home.add_to_cache("middle", NOW - 2)
+    home.add_to_cache("old", NOW - 3)
+    link = home.path / "cache/link"
+    link.symlink_to(outside)
+    os.utime(link, (NOW - 4, NOW - 4), follow_symlinks=False)
+    set_sizes(monkeypatch, link=1, old=5, middle=5, new=5)
+
+    planned = home.sweep.planned(home.conn)
+    assert (home.left("cache"), home.deleted()) == (["link", "middle", "new", "old"], [])
+    assert home.run() == planned
+
+    assert planned.swept == (
+        Swept(Deletion("cache", None, ("cache/link",), NOW - 4), (GB,), (False,)),
+        Swept(Deletion("cache", None, ("cache/old",), NOW - 3), (5 * GB,), (False,)),
+    )
+    assert home.left("cache") == ["middle", "new"]  # exactly at the limit
+    assert tree(outside) == kept
+    assert home.deleted() == [
+        (NOW, None, "sweep", {"kind": "cache", "bytes": GB}),
+        (NOW, None, "sweep", {"kind": "cache", "bytes": 5 * GB}),
+    ]
+    before = home.rows()
+    assert home.run() == SweepResult(swept=())
+    assert home.rows() == before
+    assert capsys.readouterr().err == ""
+
+
+def test_the_folder_of_the_cache_stays(home, monkeypatch):
+    home.add_to_cache("only", NOW)
+    set_sizes(monkeypatch, only=11)
+
+    home.run()
+
+    assert home.left("cache") == []
+
+
+def test_with_a_lease_anywhere_the_cache_loses_nothing(home, monkeypatch):
+    home.add_lease(home.add(state=TaskState.RUNNING))
+    due = home.add()
+    home.add_to_cache("x", 0)
+    set_sizes(monkeypatch, x=11)
+
+    home.run()
+
+    assert home.left("cache") == ["x"]
+    assert home.kinds() == [(due, "purge")]
+
+
+@pytest.mark.parametrize(
+    ("call", "gone"),
+    [(1, []), (4, []), (5, ["a"])],
+    ids=["during the snapshot", "after the plan", "after the first entry"],
+)
+def test_a_lease_that_is_added_after_the_plan_keeps_the_cache(home, monkeypatch, call, gone):
+    task_id = home.add(state=TaskState.RUNNING)
+    for name in ("a", "b", "c"):  # the plan has a and b
+        home.add_to_cache(name, 0)
+    calls = []
+
+    def measure(parent: int, name: str) -> int:
+        calls.append(name)
+        if len(calls) == call:
+            home.add_lease(task_id)
+        return 6 * GB if name in ("a", "b", "c") else 0
+
+    monkeypatch.setattr(sweep_module, "size_of", measure)
+    result = home.run()
+
+    assert sorted(calls[:3]) == ["a", "b", "c"]
+    assert calls[3:5] == ["a", "b"]
+    assert [swept.deletion.paths for swept in result.swept] == [(f"cache/{name}",) for name in gone]
+    assert home.left("cache") == [name for name in ("a", "b", "c") if name not in gone]
+    assert home.kinds() == [(None, "cache")] * len(gone)
+
+
+def test_a_step_of_the_clock_holds_the_cache_too(home, monkeypatch):
+    with transaction(home.conn):
+        at = NOW - 15 * DAY
+        append_audit(home.conn, at=at, task_id=None, actor="user", action="pinned", meta={})
+    home.add_to_cache("x", 0)
+    set_sizes(monkeypatch, x=11)
+    until = NOW + 20 * 3_600
+
+    planned = home.sweep.planned(home.conn)
+    assert ([swept.deletion.kind for swept in planned.swept], planned.held_until) == (
+        ["cache"],
+        until,
+    )
+    assert home.run() == SweepResult(swept=(), held_until=until)
+    assert (home.left("cache"), home.deleted()) == (["x"], [])
+
+    home.clock.advance(20 * 3_600)
+    home.run()
+    assert home.left("cache") == []
+
+
+def test_a_cache_entry_that_fails_stops_nothing_else(home, monkeypatch, capsys):
+    for name in (MARKER, "x"):
+        home.add_to_cache(name, 0)
+    set_sizes(monkeypatch, **{MARKER: 11, "x": 11})
+    refuse(monkeypatch, MARKER, errno.EIO)
+
+    result = home.run()
+
+    assert [swept.failed for swept in result.swept] == [(True,), (False,)]
+    assert home.left("cache") == [MARKER]
+    assert capsys.readouterr().err == "evalwright: cache failed: EIO: will try again\n"
+
+
+@pytest.mark.parametrize(("tasks", "lines"), [(8, 0), (9, 1)])
+def test_over_the_total_there_is_a_line_and_nothing_is_deleted(
+    home, monkeypatch, capsys, tasks, lines
+):
+    home.add(days=1)
+    home.set(home.add(), pinned=1)
+    home.add(state=TaskState.WAITING_GATE)
+    home.add_lease(home.add(state=TaskState.RUNNING))
+    home.add_to_cache("x", 0)
+    set_sizes(monkeypatch, tasks=tasks, evidence=8, cache=4, x=4)
+    before = home.files(), home.rows()
+
+    assert home.sweep.planned(home.conn) == SweepResult(swept=())
+    assert capsys.readouterr().err == ""
+    for _ in range(2):
+        assert home.run() == SweepResult(swept=())
+        assert capsys.readouterr().err == TOO_LARGE * lines
+
+    assert (home.files(), home.rows()) == before
+    assert home.left("cache") == ["x"]
+
+
+@pytest.mark.parametrize("name", ["tasks", "evidence", "cache"])
+def test_the_total_is_measured_after_the_deletions(home, monkeypatch, capsys, name):
+    due, stays = home.add(attempts=1), home.add(days=1, attempts=1)
+    for entry in ("old", "stays"):
+        home.add_to_cache(entry, 0)
+    gone = {"tasks": str(due), "evidence": uid(due, 1), "cache": "old"}[name]
+
+    def measure(parent: int, measured: str) -> int:
+        if measured == name:
+            return (21 if gone in home.left(name) else 20) * GB
+        return 11 * GB if measured == "old" else 0
+
+    monkeypatch.setattr(sweep_module, "size_of", measure)
+    home.run()
+
+    assert (home.left("tasks"), home.left("cache")) == ([str(stays)], ["stays"])
+    assert capsys.readouterr().err == ""
+
+
+def test_a_held_sweep_warns_of_the_total_too(home, monkeypatch, capsys):
+    with transaction(home.conn):
+        at = NOW - 15 * DAY
+        append_audit(home.conn, at=at, task_id=None, actor="user", action="pinned", meta={})
+    home.add()
+    set_sizes(monkeypatch, tasks=21)
+
+    assert home.run().held_until is not None
+
+    held, line = capsys.readouterr().err.splitlines(keepends=True)
+    assert "nothing is deleted before" in held
+    assert line == TOO_LARGE
+
+
+def test_a_sweep_that_is_stopped_does_not_measure_the_total(home, monkeypatch, capsys):
+    home.add()
+    set_sizes(monkeypatch, tasks=21)
+
+    Sweep(home.config, home.clock, stopping=lambda: True).run(home.conn)
+
+    assert capsys.readouterr().err == ""
+
+
 # Links and errors
 
 
@@ -675,6 +909,7 @@ def test_no_folder_stays_open(home):
     linked = home.path / "tasks" / str(home.add(days=4))
     linked.rename(home.path / "moved")
     linked.symlink_to(home.path / "moved")
+    home.add_to_cache("x", NOW)
     read_snapshot(home.conn, home.path)  # SQLite opens its files at the first query
     before = open_files()
 

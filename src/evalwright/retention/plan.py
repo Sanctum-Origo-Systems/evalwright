@@ -3,12 +3,14 @@
 Pure: no I/O, no clock and no store import. The sweep reads the snapshot and carries the plan out.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Literal
 
 from evalwright.core.types import TERMINAL_STATES, TaskLabel, TaskState
+
+GB = 2**30  # the unit of ``cache_cap_gb`` and ``total_cap_gb``, in bytes
 
 _DAY_S = 86_400
 
@@ -32,29 +34,34 @@ class TaskFolders:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Every task, in any order. An entry that belongs to no task isn't in here."""
+    """Every task and the cache, in any order. A task folder that no row names isn't in here."""
 
     tasks: tuple[TaskFolders, ...]
+    cache: tuple[tuple[str, int, int], ...] = ()  # name, mtime and bytes of each entry of cache/
+    leases: bool = False  # whether any lease row exists
 
 
 @dataclass(frozen=True)
 class Deletion:
-    """What to delete of one task, in the order of ``paths``."""
+    """What to delete of one task, in the order of ``paths``, or one entry of the cache."""
 
-    kind: Literal["workspace", "purge"]
-    task_id: int
+    kind: Literal["workspace", "purge", "cache"]
+    task_id: int | None  # None for the cache
     paths: tuple[str, ...]  # relative to the home, such as "tasks/7/work"
-    due_at: int
+    due_at: int  # for the cache, the mtime of the entry
 
 
 def plan(snapshot: Snapshot, retention: Mapping[str, object], now: int) -> tuple[Deletion, ...]:
     """What is due at ``now``, by task ID, with at most one ``Deletion`` for a task.
 
+    After the tasks comes one for each entry that the cache has to lose, the oldest first.
+
     ``retention`` is that section of the config.
     """
     tasks = sorted(snapshot.tasks, key=lambda task: task.id)
     deletions = (_deletion(task, retention, now) for task in tasks)
-    return tuple(deletion for deletion in deletions if deletion is not None)
+    of_tasks = (deletion for deletion in deletions if deletion is not None)
+    return (*of_tasks, *_cache(snapshot, retention["cache_cap_gb"] * GB))
 
 
 def _deletion(task: TaskFolders, retention: Mapping[str, object], now: int) -> Deletion | None:
@@ -87,6 +94,17 @@ def _purge(task: TaskFolders, due_at: int) -> Deletion | None:
 def _workspace(task: TaskFolders, due_at: int) -> Deletion | None:
     paths = [f"tasks/{task.id}/{name}" for name in sorted(task.entries) if _in_workspace(name)]
     return Deletion("workspace", task.id, tuple(paths), due_at) if paths else None
+
+
+def _cache(snapshot: Snapshot, cap: int) -> Iterator[Deletion]:
+    if snapshot.leases:  # the harness may be using it
+        return
+    over = sum(size for _, _, size in snapshot.cache) - cap
+    for name, mtime, size in sorted(snapshot.cache, key=lambda entry: (entry[1], entry[0])):
+        if over <= 0:
+            return
+        yield Deletion("cache", None, (f"cache/{name}",), mtime)
+        over -= size
 
 
 def _in_workspace(name: str) -> bool:
