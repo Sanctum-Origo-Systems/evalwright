@@ -213,10 +213,38 @@ def test_a_heartbeat_without_a_live_lease_is_lease_lost(
     conn.commit()
     before = _contents(conn)
     with pytest.raises(EvalwrightError) as raised:
-        leases.heartbeat(ATTEMPT, 500, 77)
+        leases.heartbeat(ATTEMPT, 500, 77, sandbox_off=True)
     assert raised.value.code is ErrorCode.LEASE_LOST
     assert _contents(conn) == before
     assert not conn.in_transaction
+
+
+def _attempts(conn):
+    return conn.execute("SELECT id, state, terminal_reason, error_code FROM attempts").fetchall()
+
+
+def test_a_heartbeat_keeps_that_the_sandbox_is_off(conn, clock, store, leases, lease):
+    _add_attempt(conn, _add_task(conn, store), attempt_id=ATTEMPT + 1)
+    other = (ATTEMPT + 1, "running", None, None)
+    leases.heartbeat(ATTEMPT)
+    assert _attempts(conn) == [(ATTEMPT, "running", None, None), other]
+    clock.advance(600)
+    leases.heartbeat(ATTEMPT, sandbox_off=True)
+    assert _times(conn) == (NOW + 600, NOW + 600 + TTL)
+    leases.heartbeat(ATTEMPT)  # a later one doesn't take it back
+    assert _attempts(conn) == [(ATTEMPT, "running", None, "SANDBOX_OFF"), other]
+
+
+def test_a_report_that_cannot_be_stored_does_not_extend_the_lease(conn, clock, leases, lease):
+    conn.execute(
+        "CREATE TEMP TRIGGER fail BEFORE UPDATE ON attempts "
+        "BEGIN SELECT RAISE(ABORT, 'injected'); END"
+    )
+    before = _contents(conn)
+    clock.advance(600)
+    with pytest.raises(sqlite3.IntegrityError, match="injected"):
+        leases.heartbeat(ATTEMPT, sandbox_off=True)
+    assert _contents(conn) == before
 
 
 def test_only_the_first_process_group_is_stored(conn, clock, leases, lease):

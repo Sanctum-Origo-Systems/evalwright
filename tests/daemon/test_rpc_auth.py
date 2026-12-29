@@ -318,6 +318,29 @@ def test_a_heartbeat_with_an_unusable_process_group_is_invalid(
     assert _work(conn) == before
 
 
+def test_a_heartbeat_reports_that_the_sandbox_of_its_own_attempt_is_off(
+    client, conn, clock, tokens
+):
+    clock.advance(600)
+    response = client.call(
+        "worker.heartbeat", tokens[ATTEMPT].runner, attempt_id=ATTEMPT, sandbox_off=True
+    )
+    assert response["result"] == {"ok": True}
+    assert _lease(conn, ATTEMPT) == (clock.now(), clock.now() + 1500, None, None)
+    codes = conn.execute("SELECT id, error_code FROM attempts ORDER BY id").fetchall()
+    assert codes == [(ATTEMPT, "SANDBOX_OFF"), (OTHER_ATTEMPT, None)]
+
+
+@pytest.mark.parametrize("sandbox_off", [False, None, 0, 1, "true", {}, [True]])
+def test_a_heartbeat_with_any_other_sandbox_off_is_invalid(client, conn, tokens, sandbox_off):
+    before = _work(conn)
+    response = client.call(
+        "worker.heartbeat", tokens[ATTEMPT].runner, attempt_id=ATTEMPT, sandbox_off=sandbox_off
+    )
+    assert _code(response) == INVALID_PARAMS
+    assert _work(conn) == before
+
+
 @pytest.mark.parametrize(("owner", "which", "revoked", "_on_finish", "code"), REFUSED)
 def test_a_refused_heartbeat_leaves_the_lease_unchanged(
     client, conn, store, clock, tokens, owner, which, revoked, _on_finish, code

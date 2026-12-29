@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
+from evalwright.core.errors import ErrorCode
 from evalwright.core.types import GateStatus, Identity, Task, TaskState, TerminalReason
 from evalwright.daemon.evidence import EvidenceCheck, verify_evidence
 from evalwright.daemon.finalize_guards import (
@@ -26,6 +27,7 @@ from evalwright.daemon.finalize_guards import (
 from evalwright.daemon.finalize_rules import FinishDecision, decide_finish
 from evalwright.daemon.finish_params import FinishParams, parse_finish, settle_outcome
 from evalwright.daemon.rpc import InvalidParamsError
+from evalwright.daemon.selftests import record_sandbox_off_in
 from evalwright.store.repo import SqliteStore, append_audit, apply_transition, transaction
 from evalwright.worker.folders import RUNNER_FILES
 
@@ -105,6 +107,9 @@ def finalize(
             now=now,
         )
         _write_records(conn, attempt, task, finish, evidence, decision, now)
+        # By the code that was sent: the decision has another one if the evidence failed.
+        if finish.error_code == ErrorCode.SANDBOX_OFF.name:
+            record_sandbox_off_in(conn, attempt.id, at=now)
         gate_id = _move_task(conn, attempt, decision, now)
         result: dict[str, object] = {"state": decision.task_state.value}
         if gate_id is not None:

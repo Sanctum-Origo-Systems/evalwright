@@ -27,6 +27,7 @@ from evalwright.core.types import (
     TerminalReason,
 )
 from evalwright.daemon.log import log
+from evalwright.daemon.selftests import record_sandbox_off_in
 from evalwright.store.repo import (
     SqliteStore,
     append_audit,
@@ -164,6 +165,7 @@ class Leases:
         attempt_id: int,
         harness_pgid: int | None = None,
         harness_started_at: int | None = None,
+        sandbox_off: bool = False,
     ) -> bool:
         """Extend the attempt's lease from now, and return whether its task is ``cancelled``.
 
@@ -172,6 +174,9 @@ class Leases:
 
         The first call that names the harness process group stores it with its leader's start
         time. Later ones don't change either. Raises ``ValueError`` for one without the other.
+
+        ``sandbox_off`` says that the harness runs without the sandbox it needs. That is stored as
+        the attempt's ``error_code``, which ``expire`` goes by if no finish follows.
 
         Raises ``LEASE_LOST``, changing nothing, if the attempt has no lease, the lease has
         expired or the attempt is already being stopped.
@@ -197,6 +202,11 @@ class Leases:
             if not updated:
                 message = f"attempt {attempt_id} no longer holds its lease"
                 raise EvalwrightError(ErrorCode.LEASE_LOST, message)
+            if sandbox_off:
+                self._conn.execute(
+                    "UPDATE attempts SET error_code = ? WHERE id = ?",
+                    (ErrorCode.SANDBOX_OFF.name, attempt_id),
+                )
             [state] = self._conn.execute(
                 "SELECT tasks.state FROM leases JOIN tasks ON tasks.id = leases.task_id "
                 "WHERE leases.attempt_id = ?",
@@ -251,11 +261,16 @@ class Leases:
             if not updated:
                 return
             revoke_identity_rows(self._conn, lease.attempt_id, at=now)
+            attempt, error_code = self._conn.execute(
+                "SELECT n, error_code FROM attempts WHERE id = ?", (lease.attempt_id,)
+            ).fetchone()
+            if error_code == ErrorCode.SANDBOX_OFF.name:  # from a heartbeat
+                reason = TerminalReason.ERROR
+                record_sandbox_off_in(self._conn, lease.attempt_id, at=now)
             self._conn.execute(
                 "UPDATE attempts SET terminal_reason = ?, state = ?, ended_at = ? WHERE id = ?",
                 (reason, TERMINAL_TO_ATTEMPT_STATE[reason], now, lease.attempt_id),
             )
-            attempt, _ = self._attempt(lease)
             append_audit(
                 self._conn,
                 at=now,
@@ -265,11 +280,14 @@ class Leases:
                 meta={"attempt": attempt, "terminal_reason": reason},
             )
 
-    def _attempt(self, lease: Lease) -> tuple[int, str]:
-        """The number and the terminal reason of the lease's attempt."""
-        return self._conn.execute(
+    def _attempt(self, lease: Lease) -> tuple[int, FailReason]:
+        """The number of the attempt that ``_end_attempt`` ended, and why it failed."""
+        attempt, reason = self._conn.execute(
             "SELECT n, terminal_reason FROM attempts WHERE id = ?", (lease.attempt_id,)
         ).fetchone()
+        # Lease expiry ends an attempt as an ``error`` only if its sandbox was off.
+        sandbox_off = reason == TerminalReason.ERROR
+        return attempt, FailReason.SANDBOX_OFF if sandbox_off else FailReason(reason)
 
     def _stop(self, lease: Lease, now: int, spawner: Spawner) -> None:
         """Signal what is left of an ended attempt, or release its lease if nothing is.
@@ -372,7 +390,12 @@ class Leases:
             # A cancelled task stays so, and one whose lease was stuck has already failed.
             if deleted and task.state is TaskState.RUNNING:
                 _, reason = self._attempt(lease)
-                self.retry_or_fail(task, FailReason(reason))
+                self.retry_or_fail(task, reason)
+                if reason is FailReason.SANDBOX_OFF:
+                    self._conn.execute(
+                        "UPDATE tasks SET fail_code = ? WHERE id = ?",
+                        (ErrorCode.SANDBOX_OFF.name, task.id),
+                    )
 
     def _mark_stuck(self, lease: Lease, now: int, pid: int | None, pgid: int | None) -> None:
         """Fail the task and record what survives, the first time only. The lease stays.
@@ -407,7 +430,7 @@ class Leases:
             apply_transition(self._conn, expected=state, new=TaskState.FAILED, **event)
             self._conn.execute(
                 "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
-                (ErrorCode.LEASE_LOST.name, FailReason(reason), lease.task_id),
+                (ErrorCode.LEASE_LOST.name, reason, lease.task_id),
             )
 
     def retry_or_fail(self, task: Task, reason: FailReason) -> TaskState:

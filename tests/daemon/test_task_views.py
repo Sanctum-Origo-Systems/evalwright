@@ -249,7 +249,13 @@ def test_it_shows_an_attempts_metadata_without_its_uid_and_evidence_folder(daemo
         "credential_mode": "none",
         "quota_pool": "pool-name",
         "quota_used": 0.5,
+        "selftest_id": 8,
     }
+    _write(
+        daemon,
+        "INSERT INTO selftests (id, endpoint, harness_version, policy_hash, auth_path, passed, "
+        "report_sha256, at) VALUES (8, 'endpoint-name', '1.2.3', 'p', 'cloud_profile', 1, 'r', 0)",
+    )
     row = {"id": 42} | shown | hidden
     columns = daemon.conn.execute("SELECT name FROM pragma_table_info('attempts')")
     assert set(row) == {name for (name,) in columns}  # a new column belongs in one of the two

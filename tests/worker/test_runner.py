@@ -12,12 +12,10 @@ import json
 import os
 import runpy
 import signal
-import sqlite3
 import subprocess
 import threading
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -43,7 +41,6 @@ from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.daemon.finish_params import parse_finish
 from evalwright.mcp.worker_server import server_from_env
-from evalwright.store import db
 from evalwright.worker import folders, runner
 from evalwright.worker.folders import RUNNER_FILES
 from evalwright.worker.runner import AttemptContext, run_attempt
@@ -210,7 +207,6 @@ class Attempt:
             attempt_uid="01FICTITIOUSATTEMPTUID0001",
             n=1,
             home=home,
-            db_path=home / "daemon.db",
             run_spec=RunSpec(
                 task_dir=self.task_dir,
                 prompt="Review the merge request.",
@@ -1400,14 +1396,19 @@ def test_an_empty_summary_does_not_change_a_timeout(attempt):
     assert (finish["trajectory"]["complete"], finish["trajectory"]["caps_hit"]) == (0, "wall_clock")
 
 
-def test_the_runner_imports_nothing_of_one_adapter_but_the_sandbox_gate():
-    tree = ast.parse(Path(runner.__file__).read_text(encoding="utf-8"))
+def imported(module: Path) -> set[str]:
+    """The names that a module's file imports, each with those of the packages it's from."""
     names = set()
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             names |= {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
             names |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+    return names
+
+
+def test_the_runner_imports_nothing_of_one_adapter_but_the_sandbox_gate():
+    names = imported(Path(runner.__file__))
     assert "evalwright.adapters.base" in names
     assert not [name for name in names if name.startswith("evalwright.adapters.claude")]
     of_the_gate = {name for name in names if name.startswith("evalwright.adapters.sandbox_gate.")}
@@ -1815,56 +1816,96 @@ def needs_sandbox(attempt: Attempt, *lines: str) -> Path:
     """Have the run need the sandbox and start with these lines. Returns the stream's file."""
     attempt.change(run_spec=dataclasses.replace(attempt.ctx.run_spec, sandbox=True))
     attempt.harness.play(lines=lines)
-    with closing(db.connect(attempt.ctx.db_path)) as conn:
-        db.migrate(conn)
     return attempt.task_dir / "run/harness.jsonl"
 
 
-def selftest_rows(attempt: Attempt) -> list[tuple]:
-    with closing(db.connect(attempt.ctx.db_path)) as conn:
-        return conn.execute(
-            "SELECT endpoint, harness_version, policy_hash, auth_path, endpoint_sha256, passed, "
-            "report_sha256, cost_usd, at FROM selftests ORDER BY id"
-        ).fetchall()
+def sandbox_reports(attempt: Attempt) -> list[dict]:
+    """The heartbeats with a ``sandbox_off``, without what every heartbeat has."""
+    return [
+        {name: value for name, value in params.items() if name not in FIRST_HEARTBEAT}
+        for params in attempt.client.params("worker.heartbeat")
+        if "sandbox_off" in params
+    ]
 
 
-def assert_sandbox_off(attempt: Attempt, at: int) -> dict:
+def assert_sandbox_off(attempt: Attempt, at: int, *, stopped_before: bool = False) -> dict:
     """Run an attempt that must be over at ``at`` seconds as its sandbox isn't confirmed.
 
-    It adds one failing self-test row for the run's key, and that is there before the finish.
+    One heartbeat says so. The harness is stopped after that, or was ``stopped_before`` for
+    another reason.
     """
-    at_finish = []
+    cancels_at_report = []
 
     def on_call(method):
-        if method == "worker.finish":
-            at_finish.extend(selftest_rows(attempt))
+        if "sandbox_off" in attempt.client.calls[-1][1]:
+            cancels_at_report.append(len(attempt.harness.cancels))
 
     attempt.client.on_call = on_call
     finish = attempt.run()
     assert_failed(attempt, finish, "error", "SANDBOX_OFF")
     assert [grace_s for _, grace_s in attempt.harness.cancels] == [10]
     assert attempt.client.times("worker.finish") == [at]
-    sha256 = hashlib.sha256(b'{"attempt":41,"reason":"SANDBOX_OFF"}').hexdigest()
-    key = ("claude-max", "1.2.3", "b" * 64, "subscription_login", "c" * 64)
-    assert at_finish == [(*key, 0, sha256, 0.0, START + at)]
-    assert selftest_rows(attempt) == at_finish
+    [report] = sandbox_reports(attempt)
+    assert report["sandbox_off"] is True
+    assert cancels_at_report == [int(stopped_before)]
     return finish
 
 
-def test_a_run_with_its_sandbox_adds_no_self_test_row(attempt):
+def test_a_run_with_its_sandbox_reports_nothing_about_it(attempt):
     needs_sandbox(attempt, SANDBOX_IS_ON)
     assert attempt.run()["outcome"] == "ok"
-    assert selftest_rows(attempt) == []
+    assert sandbox_reports(attempt) == []
 
 
-def test_a_run_without_a_sandbox_that_cannot_be_recorded_is_not_reported(attempt):
+NAMED_GROUP = {"harness_pgid": GROUP, "harness_started_at": GROUP_STARTED_AT}
+
+
+@pytest.mark.parametrize("group", [{}, NAMED_GROUP], ids=["no-group", "group"])
+def test_the_report_of_a_missing_sandbox_names_the_group_if_there_is_one(attempt, group):
     needs_sandbox(attempt, SANDBOX_IS_OFF)
-    with closing(db.connect(attempt.ctx.db_path)) as conn:
-        conn.execute("DROP TABLE selftests")
-    with pytest.raises(sqlite3.OperationalError):
-        attempt.run_only()
+    if group:
+        stops_with_its_group(attempt)
+    assert_sandbox_off(attempt, 0)
+    assert sandbox_reports(attempt) == [{**group, "sandbox_off": True}]
+
+
+@pytest.mark.parametrize("answer", [DOWN, INVALID_STATE], ids=["no-reply", "other-error"])
+def test_a_missing_sandbox_is_reported_once_and_the_harness_stopped_whatever_the_answer(
+    attempt, answer
+):
+    needs_sandbox(attempt, SANDBOX_IS_OFF)
+    attempt.client.replies["worker.heartbeat"] = [OK, answer]
+    assert_sandbox_off(attempt, 0)
+    assert attempt.client.times("worker.heartbeat") == [0, 0]
+
+
+@pytest.mark.parametrize("error", [LEASE_LOST, BAD_TOKEN], ids=["lease-lost", "bad-token"])
+def test_a_lease_lost_when_a_missing_sandbox_is_reported_ends_the_run_without_a_finish(
+    attempt, error
+):
+    needs_sandbox(attempt, SANDBOX_IS_OFF)
+    attempt.client.replies["worker.heartbeat"] = [OK, error]
+    attempt.run_only()
+    assert len(sandbox_reports(attempt)) == 1
     assert len(attempt.harness.cancels) == 1
     assert attempt.client.params("worker.finish") == []
+    assert not attempt.evidence_dir.exists()
+
+
+def test_an_interrupt_while_a_missing_sandbox_is_reported_stops_the_harness(attempt):
+    needs_sandbox(attempt, SANDBOX_IS_OFF)
+    interrupt = SystemExit()
+    attempt.client.replies["worker.heartbeat"] = [OK, interrupt]
+    assert_raised(attempt, interrupt)
+    assert len(attempt.harness.cancels) == 1
+
+
+def test_no_module_of_the_worker_imports_the_store():
+    package = Path(runner.__file__).parent
+    names = {name for path in package.rglob("*.py") for name in imported(path)}
+    assert "evalwright.adapters.base" in names
+    assert not [name for name in names if f"{name}.".startswith("evalwright.store.")]
+    assert "db_path" not in {field.name for field in dataclasses.fields(AttemptContext)}
 
 
 def test_a_missing_first_event_stops_the_harness_long_before_the_next_heartbeat(attempt):
@@ -1872,7 +1913,7 @@ def test_a_missing_first_event_stops_the_harness_long_before_the_next_heartbeat(
     attempt.change(heartbeat_s=300)
     stops_with_its_group(attempt)
     assert_sandbox_off(attempt, 31)  # the first look after the 30 s
-    assert attempt.client.times("worker.heartbeat") == [0, 0]
+    assert attempt.client.times("worker.heartbeat") == [0, 0, 31]
 
 
 def test_a_missing_stream_is_looked_for_again(attempt, gate):
@@ -2036,7 +2077,7 @@ def test_a_run_without_a_sandbox_that_cannot_be_read_has_an_empty_usage(
         never_ends(attempt, 20)
     read = getattr(attempt.harness, method)
     setattr(attempt.harness, method, raise_once(read, ValueError(MARKER)))
-    finish = assert_sandbox_off(attempt, 20 if timed_out else 0)
+    finish = assert_sandbox_off(attempt, 20 if timed_out else 0, stopped_before=timed_out)
     usage = finish["usage"]
     assert usage.pop("harness_version") == "1.2.3"
     assert set(usage.values()) == {None}
@@ -2141,7 +2182,7 @@ def test_a_run_that_needs_no_sandbox_is_not_checked(attempt, gate, lines):
 def test_a_run_stopped_at_the_cap_without_a_first_event_had_no_sandbox(attempt):
     needs_sandbox(attempt)
     never_ends(attempt, 20)
-    finish = assert_sandbox_off(attempt, 20)
+    finish = assert_sandbox_off(attempt, 20, stopped_before=True)
     assert finish["trajectory"]["caps_hit"] == "wall_clock"
 
 
@@ -2153,14 +2194,19 @@ def test_a_run_cancelled_before_its_first_event_is_cancelled(attempt):
     assert len(attempt.harness.cancels) == 1
 
 
-def test_a_cancel_reported_after_the_sandbox_was_found_off_does_not_hide_that(attempt):
+@pytest.mark.parametrize(
+    ("accepted", "times"), [(2, [0, 0, 0]), (3, [0, 0, 0, 13])], ids=["at-the-report", "later"]
+)
+def test_a_cancel_reported_after_the_sandbox_was_found_off_does_not_hide_that(
+    attempt, accepted, times
+):
     needs_sandbox(attempt, SANDBOX_IS_OFF)
     attempt.change(heartbeat_s=13)
     attempt.harness.on_start = lambda task: attempt.write_group()  # it outlives the cancel
-    attempt.client.replies["worker.heartbeat"] = [OK, OK, CANCELLED]
+    attempt.client.replies["worker.heartbeat"] = [OK] * accepted + [CANCELLED]
     attempt.on_wait = lambda elapsed: attempt.groups.clear() if elapsed == 45 else None
     assert_sandbox_off(attempt, 45)
-    assert attempt.client.times("worker.heartbeat") == [0, 0, 13]
+    assert attempt.client.times("worker.heartbeat") == times
 
 
 def cancel_raises(attempt: Attempt, *errors: BaseException) -> list[dict]:
