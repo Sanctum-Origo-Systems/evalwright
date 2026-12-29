@@ -19,6 +19,7 @@ import socket
 import threading
 from collections.abc import Callable, Sequence
 
+from evalwright.adapters.base import Harness
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode
@@ -31,6 +32,7 @@ from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import MAX_PID, Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.daemon.log import log
+from evalwright.daemon.selftests import expected_settings
 from evalwright.daemon.task_views import list_tasks, show_task, shown_task_id
 from evalwright.daemon.tasks import add_task, cancel_task
 from evalwright.drivers.base import SourceDriver
@@ -76,6 +78,9 @@ class Daemon:
 
     ``doctor`` is what the checks of ``doctor.daemon`` look at, by default this process.
 
+    ``harness`` is what the tasks run in. With it, the answer to a ``daemon.ping`` that names an
+    ``endpoint`` also has what a self-test of that endpoint must have run with to count here.
+
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID and
     exactly as sent. It is kept nowhere else, and only until ``drop_ended_statuses`` finds that the
     attempt has ended.
@@ -91,6 +96,7 @@ class Daemon:
         drivers: Sequence[SourceDriver] = DRIVERS,
         after_call: Callable[[str], None] | None = None,
         doctor: DaemonContext | None = None,
+        harness: Harness | None = None,
     ) -> None:
         self._config = config
         self._store = store
@@ -99,6 +105,7 @@ class Daemon:
         self._drivers = drivers
         self._after_call = after_call
         self._doctor = doctor or DaemonContext(db_path=config.db_path(), pid=os.getpid())
+        self._harness = harness
         self.statuses: dict[int, str] = {}
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
@@ -128,6 +135,7 @@ class Daemon:
                 # Not in __init__: the registry is shared by the whole process, so only a daemon
                 # that got the socket may put its own handlers there.
                 for method, handler in (
+                    ("daemon.ping", self._ping),
                     ("doctor.daemon", self._run_doctor),
                     ("gate.decide", self._decide_gate),
                     ("gate.list", self._list_gates),
@@ -286,6 +294,13 @@ class Daemon:
     def _public_key(self) -> str:
         """The owner's key in the config, or the empty string, which verifies nothing."""
         return self._config.data["signing"]["public_key"]
+
+    def _ping(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        answer = rpc.ping(params, identity)
+        if self._harness is not None and "endpoint" in params:
+            expected = expected_settings(self._config, self._harness, params["endpoint"])
+            answer["selftest"] = expected
+        return answer
 
     def _run_doctor(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         return run_checks(self._doctor)

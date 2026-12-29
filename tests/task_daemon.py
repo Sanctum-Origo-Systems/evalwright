@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest import mock
 
+from evalwright.adapters.base import Harness
 from evalwright.config.load import Config, load
 from evalwright.core.clock import FakeClock
 from evalwright.daemon import rpc
@@ -75,6 +76,7 @@ def serve(
     drivers: Sequence[SourceDriver] | None = None,
     after_call: Callable[[str], None] | None = None,
     doctor: DaemonContext | None = None,
+    harness: Harness | None = None,
 ) -> Iterator[TaskDaemon]:
     """Serve on ``home`` until the block ends, by default with only the fixture driver.
 
@@ -95,6 +97,7 @@ def serve(
             drivers=(fixture_driver(),) if drivers is None else drivers,
             after_call=after_call,
             doctor=doctor,
+            harness=harness,
         )
         ready = threading.Event()
         thread = threading.Thread(

@@ -14,13 +14,13 @@ from pathlib import Path
 
 import pytest
 from selftest_agent import Agent, raise_at
-from task_daemon import FIXTURE_URL, fixture_driver
+from task_daemon import FIXTURE_URL, fixture_driver, serve
 
 from evalwright import __version__
 from evalwright.adapters import selftest
 from evalwright.adapters.base import SelfTestReport
 from evalwright.adapters.fake import FakeHarness, FakeScript
-from evalwright.adapters.selftest import SelfTestError, plan
+from evalwright.adapters.selftest import SelfTestError, harness_runs, plan
 from evalwright.classes import loader
 from evalwright.classes.loader import class_spec
 from evalwright.cli import client
@@ -32,9 +32,10 @@ from evalwright.config.schema import PROVIDER_SWITCHES
 from evalwright.core.clock import FakeClock, SystemClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
+from evalwright.daemon import rpc
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import open_scheduler
-from evalwright.daemon.selftests import SelfTestKey, latest_passed
+from evalwright.daemon.selftests import SelfTestKey, expected_settings, latest_passed
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
@@ -130,13 +131,14 @@ def claude(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def pings(monkeypatch):
-    """A daemon that answers. Returns the calls to it."""
+def pings(monkeypatch, harness):
+    """A daemon that answers, with the code and the config of the command. Returns the calls."""
     pings = []
 
     def call(method, params, *, config, timeout):
         pings.append((method, config.home))
-        return {"ok": True, "version": __version__}
+        expected = expected_settings(config, harness, params["endpoint"])
+        return {"ok": True, "version": __version__, "selftest": expected}
 
     monkeypatch.setattr(main_module, "call", call)
     return pings
@@ -178,13 +180,14 @@ def held(classes, tools, sandbox=False):
     return [f"{classes}: {probe.name}: held" for probe in plan(tools, sandbox)]
 
 
-def configure(home, env):
+def configure(home, env, **others):
     endpoint = {
         "id": "claude-max",
         "harness": "claude_code",
         "auth": "subscription_login",
         "labels": ["public"],
         "env": env,
+        **others,
     }
     # JSON is YAML too.
     (home / "config.yaml").write_text(json.dumps({"endpoints": [endpoint]}))
@@ -869,6 +872,124 @@ def test_without_a_login_the_line_has_the_command_that_signs_in(short_tmp, docto
 def test_the_daemon_of_this_home_is_asked(home, doctor, pings):
     assert doctor()[0] == 0
     assert pings == [("daemon.ping", home)]
+
+
+@pytest.fixture
+def real_call(monkeypatch, pings):
+    """The command calls the daemon that is running, not the stand-in of ``pings``."""
+    monkeypatch.setattr(main_module, "call", client.call)
+
+
+@pytest.fixture
+def assert_refused(doctor, harness, store, claude):
+    """Run the command. It must end with one line that has ``named`` in it, and run nothing."""
+
+    def check(named, *flags):
+        code, out, err = doctor(*flags)
+        assert (code, out, doctor.announced) == (1, [], None)
+        [line] = err
+        assert line.startswith(f"evalwright: the running daemon has {named}, ")
+        assert "evalwright daemon --foreground" in line
+        _, _, debug = doctor(*flags, "--debug")
+        assert MARKER not in f"{line}{debug}"
+        assert (harness.tested, harness.runs, rows(store), claude.calls) == ([], [], [], [])
+
+    return check
+
+
+OTHER_CONFIGS = {
+    # name: what the endpoint had when the daemon started, what the line says
+    "env": ({"env": {"EXAMPLE_KEY": f"{MARKER}-1"}}, "other settings for this endpoint"),
+    "no-env": ({"env": {}}, "other settings for this endpoint"),
+    "auth": ({"auth": "cloud_profile"}, "other settings for this endpoint"),
+    "id": ({"id": "old"}, "no usable settings for this endpoint"),
+    "env-without-a-hash": (
+        {"env": {"EXAMPLE_KEY": f"{MARKER}\ud800"}},
+        "no usable settings for this endpoint",
+    ),
+}
+
+
+@pytest.mark.parametrize(("before", "named"), OTHER_CONFIGS.values(), ids=OTHER_CONFIGS)
+def test_a_daemon_from_before_a_change_of_the_config_stops_it_before_the_first_run(
+    home, harness, real_call, assert_refused, before, named
+):
+    env = {"EXAMPLE_KEY": MARKER}
+    configure(home, **{"env": env, **before})
+    with serve(home, harness=harness):
+        configure(home, env)
+        assert_refused(named)
+
+
+@pytest.mark.parametrize("says_what_it_expects", [True, False])
+def test_a_daemon_of_another_version_stops_it_before_the_first_run(
+    home, harness, real_call, assert_refused, monkeypatch, says_what_it_expects
+):
+    if says_what_it_expects:
+        monkeypatch.setattr(rpc, "__version__", "0.0.0-other")
+    # Else it's as one from before this check, whose version number may be the same.
+    with serve(home, harness=harness if says_what_it_expects else None):
+        assert_refused("another version of evalwright")
+
+
+class OtherPolicy(Harness):
+    """Its policy differs only for a class with Bash."""
+
+    def policy_hash(self, tools, sandbox):
+        return "ab" * 32 if tools == WITH_BASH else super().policy_hash(tools, sandbox)
+
+
+def test_a_daemon_with_another_policy_for_one_class_stops_it_before_the_first_run(
+    home, real_call, assert_refused, two_classes
+):
+    with serve(home, harness=OtherPolicy(home)):
+        assert_refused("another policy")
+
+
+def test_another_policy_for_a_class_that_is_not_tested_does_not_matter(
+    home, doctor, harness, real_call, two_classes
+):
+    configure(home, {}, classes=["mr_review"])
+    with serve(home, harness=OtherPolicy(home)):
+        assert doctor() == (0, held("mr_review", PARSED_ONLY), [])
+    assert len(harness.runs) == harness_runs(plan(PARSED_ONLY, False))
+
+
+def test_with_a_matching_daemon_every_probe_has_its_run(
+    home, doctor, harness, store, real_call, two_classes
+):
+    configure_two(home, {"PROVIDER_SWITCH": "fox"})
+    with serve(home, harness=Harness(home)):
+        assert doctor("--endpoint", "second")[0] == 0
+    probes = plan(PARSED_ONLY, False) + plan(WITH_BASH, True)
+    assert len(harness.runs) == harness_runs(probes)
+    assert [row[4] for row in rows(store)] == [1, 1]
+
+
+def test_the_stored_hash_is_that_of_the_named_endpoint(home, doctor, store):
+    configure_two(home, {"PROVIDER_SWITCH": "fox"})
+    assert doctor("--endpoint", "second")[0] == 0
+    assert doctor()[0] == 0
+    assert store.conn.execute(
+        "SELECT endpoint, endpoint_sha256 FROM selftests ORDER BY id"
+    ).fetchall() == [
+        (name, hashlib.sha256(settings).hexdigest())
+        for name, settings in (
+            ("second", b'{"env":{"PROVIDER_SWITCH":"fox"},"harness":"claude_code"}'),
+            ("first", b'{"env":{"PROVIDER_SWITCH":"heron"},"harness":"claude_code"}'),
+        )
+    ]
+
+
+@pytest.mark.parametrize("name", ["", "sec", "cond", "Second", "SECOND", "second "])
+def test_only_the_exact_name_of_an_endpoint_is_accepted(
+    home, doctor, harness, store, pings, claude, name
+):
+    configure_two(home, {})
+    code, out, err = doctor("--endpoint", name)
+    assert (code, out, len(err)) == (2, [], 1)
+    assert (harness.tested, harness.runs, rows(store)) == ([], [], [])
+    assert (pings, claude.calls) == ([], [])
 
 
 def test_a_self_test_leaves_the_login_as_it_is(home, doctor):
