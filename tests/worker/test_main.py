@@ -133,7 +133,6 @@ def ctx(tmp_path: Path) -> AttemptContext:
         attempt_uid="01FICTITIOUSATTEMPTUID0001",
         n=1,
         home=home,
-        db_path=home / "evalwright.db",
         run_spec=RunSpec(
             task_dir=task_dir,
             prompt="Review the merge request.",

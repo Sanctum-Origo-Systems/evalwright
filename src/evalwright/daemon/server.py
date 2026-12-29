@@ -363,9 +363,12 @@ class Daemon:
         ):
             message = "harness_pgid and harness_started_at are not a process group and its start"
             raise rpc.InvalidParamsError(message)
+        sandbox_off = "sandbox_off" in params
+        if sandbox_off and params["sandbox_off"] is not True:
+            raise rpc.InvalidParamsError("sandbox_off is not true")
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
             leases = Leases(conn, self._clock, self._config)
-            cancelled = leases.heartbeat(identity.attempt_id, pgid, started_at)
+            cancelled = leases.heartbeat(identity.attempt_id, pgid, started_at, sandbox_off)
         # Not an error: the runner still has to stop the harness and send its worker.finish.
         return {"ok": True, "cancelled": True} if cancelled else {"ok": True}
 

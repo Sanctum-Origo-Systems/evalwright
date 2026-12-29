@@ -23,8 +23,9 @@ from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import EndpointChooser
 from evalwright.daemon.preflight import Preflight
 from evalwright.daemon.scheduler import Scheduler
-from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
+from evalwright.daemon.selftests import SelfTestKey, latest_passed, record_sandbox_off
 from evalwright.store import db
+from evalwright.store.repo import transaction
 from evalwright.worker.runner import run_attempt
 
 PARSED_ONLY = "research"
@@ -74,6 +75,7 @@ class World:
         self.home = daemon.config.home
         self.harness = Harness(self.clock)
         self.spawner = FakeSpawner(self.clock)
+        self.dies_at = None  # the method whose call the runner doesn't live to make
         [endpoint] = daemon.config.data["endpoints"]
         self.settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
         self.chooser = EndpointChooser(daemon.config, self.store, self.harness)
@@ -89,6 +91,7 @@ class World:
             harness=self.harness.name,
             harness_version=self.harness.version,
             tested_version=self.chooser.tested_version,
+            selftest_id=self.chooser.selftest_id,
             rng=lambda size: hashlib.shake_256(str(next(calls)).encode()).digest(size),
         )
 
@@ -102,8 +105,14 @@ class World:
         self.clock.advance(60)
         selftests.record(self.store, *key, PASSING, PASSING.cost_usd, home=self.home)
 
-    def dispatch(self, class_):
+    def dispatch(self, class_, *, fixture=False):
         """Add a task and tick. Returns the task as it is then."""
+        if fixture:
+            with transaction(self.conn):
+                self.conn.execute(
+                    "INSERT INTO eval_runs (id, mode, suite, k, endpoint, harness_version, "
+                    "started_at) VALUES (3, 'replay', 'mvp-v1', 1, 'claude-max', '1', 0)"
+                )
         task_id = self.store.insert_task(
             owner="user",
             class_=class_,
@@ -111,18 +120,19 @@ class World:
             spec_path="spec.md",
             spec_sha256="a" * 64,
             label=TaskLabel.PUBLIC,
+            eval_run_id=3 if fixture else None,
         )
         self.scheduler.tick()
         return self.store.get_task(task_id)
 
-    def run(self):
-        """Do what the last started runner does: run its attempt to the end."""
+    def context(self):
+        """What the last started runner is told. Its task folder is ready."""
         task, attempt, runner_token, bridge_token = self.spawner.spawns[-1]
         task_dir = self.home / "tasks" / str(task.id)
         for folder in ("artifacts", "work", "run"):
             (task_dir / folder).mkdir(parents=True)
         (self.home / "evidence").mkdir(exist_ok=True)
-        ctx = context.build_context(
+        return context.build_context(
             task,
             attempt,
             runner_token,
@@ -130,11 +140,17 @@ class World:
             config=self.daemon.config,
             harness=self.harness,
         )
-        run_attempt(ctx, self.harness, self, self.clock, self.clock.advance)
-        return attempt.id
+
+    def run(self, ctx=None, harness=None):
+        """Do what a runner does, by default the last started one: run its attempt to the end."""
+        ctx = ctx or self.context()
+        run_attempt(ctx, harness or self.harness, self, self.clock, self.clock.advance)
+        return ctx.attempt_id
 
     def call(self, method, params):
         """The runner's calls to the daemon."""
+        if method == self.dies_at:
+            raise SystemExit
         return self.daemon.call(method, **params)["result"]
 
     def rows(self, sql, *values):
@@ -421,3 +437,68 @@ def test_a_run_without_its_sandbox_blocks_the_next_dispatch(world):
 
     assert_refused(world, SANDBOXED)
     assert len(world.harness.runs) == 1
+
+
+def test_an_attempt_has_the_id_of_the_newest_row_of_its_key(world):
+    key = world.key(PARSED_ONLY, sandbox=False)
+    world.passes(key)
+    world.passes(key)
+    world.passes(world.key(SANDBOXED, sandbox=True))
+    world.dispatch(PARSED_ONLY)
+    assert world.rows("SELECT selftest_id FROM attempts") == [(2,)]
+
+
+@pytest.mark.parametrize(
+    ("changed", "template"),
+    [({"env": ENV}, "settings-1"), ({"id": "other"}, "settings-1"), ({}, "settings-2")],
+    ids=["env", "endpoint-gone", "policy"],
+)
+def test_the_failing_row_has_the_key_of_the_dispatch_whatever_has_changed(
+    short_tmp, changed, template
+):
+    configure(short_tmp)
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        key = world.key(SANDBOXED, sandbox=True)
+        world.passes(key)
+        world.dispatch(SANDBOXED)
+        ctx = world.context()
+    configure(short_tmp, **changed)
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        world.harness.template = template
+        world.run(ctx, Harness(world.clock))  # the runner still has the old settings
+        assert world.rows(KEYS) == [(*key, 1), (*key, 0)]
+        assert latest_passed(world.store, key) is False
+
+
+@pytest.mark.parametrize("fixture", [False, True], ids=["real", "fixture"])
+@pytest.mark.parametrize("restart", [False, True], ids=["same-daemon", "restarted"])
+def test_a_worker_that_dies_after_its_report_does_not_run_again(short_tmp, restart, fixture):
+    def assert_over(world):
+        """The dead worker's lease expires, and nothing runs with its key again."""
+        world.spawner.processes.clear()
+        world.clock.advance(3000)
+        world.outlast_the_backoff()
+        attempts = world.rows("SELECT terminal_reason, error_code FROM attempts")
+        assert attempts == [("error", "SANDBOX_OFF")]
+        assert world.rows(KEYS) == [(*key, 1), (*key, 0)]
+        task = world.store.get_task(task_id)
+        assert task.state is TaskState.FAILED
+        assert (task.fail_code, task.fail_reason) == ("SANDBOX_OFF", "sandbox_off")
+        assert_refused(world, SANDBOXED)
+
+    with serve(short_tmp) as daemon:
+        world = World(daemon)
+        key = world.key(SANDBOXED, sandbox=True)
+        world.passes(key)
+        task_id = world.dispatch(SANDBOXED, fixture=fixture).id
+        world.dies_at = "worker.finish"
+        with pytest.raises(SystemExit):
+            world.run()
+        assert world.rows(KEYS) == [(*key, 1)]  # so far only the attempt knows
+        if not restart:
+            assert_over(world)
+    if restart:
+        with serve(short_tmp) as daemon:
+            assert_over(World(daemon))

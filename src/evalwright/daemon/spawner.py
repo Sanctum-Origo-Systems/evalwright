@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from evalwright.cli.launch import process_start_time
+from evalwright.cli.launch import process_alive, process_start_time, unless_gone
 from evalwright.core.types import Attempt, Task
 from evalwright.daemon.leases import MAX_PID
 from evalwright.worker.context import write_context
@@ -76,7 +76,7 @@ class ProcessSpawner:
 
         One that has ended but wasn't reaped still has its start time.
         """
-        return _unless_gone(process_start_time, pid)
+        return unless_gone(process_start_time, pid)
 
     def process_alive(self, pid: int, started_at: int) -> bool:
         """Whether a process with this PID and start time exists and hasn't ended.
@@ -87,11 +87,7 @@ class ProcessSpawner:
         if runner is not None and runner.poll() is not None:
             del self._runners[pid]
             return False
-        # The state comes first: if the PID is reused in between, the start time tells.
-        state = _unless_gone(_process_state, pid)
-        if state is None or state.startswith("Z"):
-            return False
-        return self.process_started_at(pid) == started_at
+        return process_alive(pid, started_at)
 
     def group_gone(self, pgid: int) -> bool:
         """Whether no process is left in this process group. If that's unclear, it isn't gone.
@@ -134,33 +130,7 @@ def _write(stdin: IO[bytes], data: bytes) -> None:
     """Write the context and close stdin, whatever happens.
 
     An error is dropped. The runner has ended, or it gets a cut-off context, which it refuses.
-    Either way its lease expires, which ends the attempt.
+    Either way it is dead soon, and the next tick ends the attempt.
     """
     with contextlib.suppress(OSError), stdin:
         stdin.write(data)
-
-
-def _unless_gone[T](look: Callable[[int], T], pid: int) -> T | None:
-    """What ``look`` finds out about a process, or None if there is no such process."""
-    try:
-        return look(pid)
-    except (FileNotFoundError, ProcessLookupError):  # Linux; the second if it goes meanwhile
-        # On macOS, a missing `ps` would be a FileNotFoundError too, and says nothing about pid.
-        if sys.platform == "darwin":
-            raise
-        return None
-    except subprocess.CalledProcessError as error:  # macOS
-        if error.returncode != 1:  # `ps` exits with 1 if no process matches
-            raise
-        return None
-
-
-def _process_state(pid: int) -> str:
-    """The state of a process, which starts with ``Z`` if it has ended but wasn't reaped."""
-    if sys.platform == "darwin":
-        done = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=True
-        )
-        return done.stdout.strip()
-    # Field 3 is the first one after the command name, which may itself hold a ")".
-    return Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()[0]

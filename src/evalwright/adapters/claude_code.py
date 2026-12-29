@@ -28,7 +28,7 @@ from evalwright.adapters.base import (
 from evalwright.adapters.claude_settings import is_parsed_only, render_settings
 from evalwright.adapters.claude_stream import read_usage, to_trajectory
 from evalwright.cli.client import call, load_config
-from evalwright.cli.launch import process_start_time
+from evalwright.cli.launch import RUNNER_VARIABLE, process_start_time
 from evalwright.core.clock import Clock
 from evalwright.daemon.bridge_probe import probe_bridge_token
 from evalwright.worker.env import build_env
@@ -201,6 +201,8 @@ class ClaudeCode:
             return self._add(run, _Replay(self._recording, self._clock), version)
         argv = claude_config.launch_command(run)
         env = claude_config.launch_env(run, self._home, self._parent_env)
+        # For the launcher, which starts no harness if this process, the runner, is dead by then.
+        env[RUNNER_VARIABLE] = f"{os.getpid()} {process_start_time(os.getpid())}"
         claude_config._replace(_stream(run.task_dir), b"")
         pgid_file = run.task_dir / "run/harness.pgid"
         # An earlier attempt's file would name a group that isn't this run's.

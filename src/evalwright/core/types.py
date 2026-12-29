@@ -167,6 +167,7 @@ class Attempt:
     credential_mode: str | None
     quota_pool: str | None
     quota_used: float | None
+    selftest_id: int | None  # the passing self-test that dispatch found for it
 
 
 @dataclass(frozen=True)

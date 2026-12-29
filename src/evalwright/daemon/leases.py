@@ -27,6 +27,7 @@ from evalwright.core.types import (
     TerminalReason,
 )
 from evalwright.daemon.log import log
+from evalwright.daemon.selftests import record_sandbox_off_in
 from evalwright.store.repo import (
     SqliteStore,
     append_audit,
@@ -164,6 +165,7 @@ class Leases:
         attempt_id: int,
         harness_pgid: int | None = None,
         harness_started_at: int | None = None,
+        sandbox_off: bool = False,
     ) -> bool:
         """Extend the attempt's lease from now, and return whether its task is ``cancelled``.
 
@@ -172,6 +174,9 @@ class Leases:
 
         The first call that names the harness process group stores it with its leader's start
         time. Later ones don't change either. Raises ``ValueError`` for one without the other.
+
+        ``sandbox_off`` says that the harness runs without the sandbox it needs. That is stored as
+        the attempt's ``error_code``, which ``expire`` goes by if no finish follows.
 
         Raises ``LEASE_LOST``, changing nothing, if the attempt has no lease, the lease has
         expired or the attempt is already being stopped.
@@ -197,6 +202,11 @@ class Leases:
             if not updated:
                 message = f"attempt {attempt_id} no longer holds its lease"
                 raise EvalwrightError(ErrorCode.LEASE_LOST, message)
+            if sandbox_off:
+                self._conn.execute(
+                    "UPDATE attempts SET error_code = ? WHERE id = ?",
+                    (ErrorCode.SANDBOX_OFF.name, attempt_id),
+                )
             [state] = self._conn.execute(
                 "SELECT tasks.state FROM leases JOIN tasks ON tasks.id = leases.task_id "
                 "WHERE leases.attempt_id = ?",
@@ -205,7 +215,9 @@ class Leases:
         return state == TaskState.CANCELLED
 
     def expire(self, now: int, spawner: Spawner) -> None:
-        """End every attempt whose lease has expired, and take each stop as far as it can go.
+        """End every attempt whose lease has expired or whose runner is dead, and go on with stops.
+
+        If it can't tell whether a runner is alive, the lease waits for its expiry.
 
         Call it on every tick and at daemon start, outside a transaction. It never waits: what is
         still alive gets a signal, and a later call looks again. How far a stop has come is only
@@ -216,38 +228,49 @@ class Leases:
         A lease that fails in the same way on every call is logged once. An error from the store
         is raised.
         """
-        for lease in self._select("expires_at <= ? AND stop_started_at IS NULL", now):
+        for lease in self._select("stop_started_at IS NULL"):
             self._end_attempt(lease, now, spawner)
         for lease in self._select("stop_started_at IS NOT NULL"):
             self._stop(lease, now, spawner)
 
-    def _select(self, where: str, *values: int) -> list[Lease]:
-        rows = self._conn.execute(f"SELECT {_LEASE_COLUMNS} FROM leases WHERE {where}", values)
+    def _select(self, where: str) -> list[Lease]:
+        rows = self._conn.execute(f"SELECT {_LEASE_COLUMNS} FROM leases WHERE {where}")
         return [Lease(*row) for row in rows.fetchall()]
 
     def _end_attempt(self, lease: Lease, now: int, spawner: Spawner) -> None:
-        """End the attempt and start its stop, unless it was ended or extended in the meantime."""
+        """End the attempt and start its stop, if its runner is dead or its lease has expired.
+
+        Changes nothing if the attempt was ended in the meantime, or if the lease of a live runner
+        was extended.
+        """
         failures = []
         with _collect(failures):
             alive = spawner.process_alive(lease.holder_pid, lease.holder_started_at)
         self._report(lease, failures)
         if failures:  # the terminal reason isn't known, so a later call ends the attempt
             return
+        if alive and lease.expires_at > now:
+            return
         reason = TerminalReason.LEASE_LOST if alive else TerminalReason.WORKER_LOST
         with transaction(self._conn):
             updated = self._conn.execute(
                 "UPDATE leases SET stop_started_at = :now WHERE attempt_id = :attempt_id "
-                "AND expires_at <= :now AND stop_started_at IS NULL",
-                {"now": now, "attempt_id": lease.attempt_id},
+                "AND (expires_at <= :now OR NOT :alive) AND stop_started_at IS NULL",
+                {"now": now, "attempt_id": lease.attempt_id, "alive": alive},
             ).rowcount
             if not updated:
                 return
             revoke_identity_rows(self._conn, lease.attempt_id, at=now)
+            attempt, error_code = self._conn.execute(
+                "SELECT n, error_code FROM attempts WHERE id = ?", (lease.attempt_id,)
+            ).fetchone()
+            if error_code == ErrorCode.SANDBOX_OFF.name:  # from a heartbeat
+                reason = TerminalReason.ERROR
+                record_sandbox_off_in(self._conn, lease.attempt_id, at=now)
             self._conn.execute(
                 "UPDATE attempts SET terminal_reason = ?, state = ?, ended_at = ? WHERE id = ?",
                 (reason, TERMINAL_TO_ATTEMPT_STATE[reason], now, lease.attempt_id),
             )
-            attempt, _ = self._attempt(lease)
             append_audit(
                 self._conn,
                 at=now,
@@ -257,11 +280,14 @@ class Leases:
                 meta={"attempt": attempt, "terminal_reason": reason},
             )
 
-    def _attempt(self, lease: Lease) -> tuple[int, str]:
-        """The number and the terminal reason of the lease's attempt."""
-        return self._conn.execute(
+    def _attempt(self, lease: Lease) -> tuple[int, FailReason]:
+        """The number of the attempt that ``_end_attempt`` ended, and why it failed."""
+        attempt, reason = self._conn.execute(
             "SELECT n, terminal_reason FROM attempts WHERE id = ?", (lease.attempt_id,)
         ).fetchone()
+        # Lease expiry ends an attempt as an ``error`` only if its sandbox was off.
+        sandbox_off = reason == TerminalReason.ERROR
+        return attempt, FailReason.SANDBOX_OFF if sandbox_off else FailReason(reason)
 
     def _stop(self, lease: Lease, now: int, spawner: Spawner) -> None:
         """Signal what is left of an ended attempt, or release its lease if nothing is.
@@ -364,7 +390,12 @@ class Leases:
             # A cancelled task stays so, and one whose lease was stuck has already failed.
             if deleted and task.state is TaskState.RUNNING:
                 _, reason = self._attempt(lease)
-                self.retry_or_fail(task, FailReason(reason))
+                self.retry_or_fail(task, reason)
+                if reason is FailReason.SANDBOX_OFF:
+                    self._conn.execute(
+                        "UPDATE tasks SET fail_code = ? WHERE id = ?",
+                        (ErrorCode.SANDBOX_OFF.name, task.id),
+                    )
 
     def _mark_stuck(self, lease: Lease, now: int, pid: int | None, pgid: int | None) -> None:
         """Fail the task and record what survives, the first time only. The lease stays.
@@ -399,7 +430,7 @@ class Leases:
             apply_transition(self._conn, expected=state, new=TaskState.FAILED, **event)
             self._conn.execute(
                 "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
-                (ErrorCode.LEASE_LOST.name, FailReason(reason), lease.task_id),
+                (ErrorCode.LEASE_LOST.name, reason, lease.task_id),
             )
 
     def retry_or_fail(self, task: Task, reason: FailReason) -> TaskState:

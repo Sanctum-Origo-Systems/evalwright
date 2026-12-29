@@ -88,6 +88,12 @@ def _check_values(table: str, column: str) -> list[str]:
     return re.findall(r"'([^']*)'", check.group(1))
 
 
+def _added_columns(table: str) -> list[str]:
+    """The definitions of the columns that later migrations add, which SPEC.md has in sentences."""
+    text = SPEC.read_text(encoding="utf-8")
+    return re.findall(rf"^Migration `\d{{4}}` adds the column `{table}\.([^`]+)`", text, re.M)
+
+
 def _columns(table: str) -> dict[str, str]:
     """Each column's name and the rest of its definition, in order, without table constraints."""
     definitions, depth = [""], 0
@@ -97,6 +103,7 @@ def _columns(table: str) -> dict[str, str]:
             definitions.append("")
         else:
             definitions[-1] += char
+    definitions += _added_columns(table)
     pairs = (definition.split(maxsplit=1) for definition in definitions)
     return {name: rest for name, rest in pairs if name not in CONSTRAINTS}
 
@@ -114,6 +121,10 @@ def test_enum_values_match_the_check_list(enum):
     # __members__ includes aliases, which iterating the enum would hide.
     values = [member.value for member in enum.__members__.values()]
     assert values == _check_values(*ENUMS[enum])
+
+
+def test_the_columns_of_later_migrations_are_found():
+    assert _added_columns("attempts") == ["selftest_id INTEGER REFERENCES selftests(id)"]
 
 
 @each_dataclass

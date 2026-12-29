@@ -59,6 +59,7 @@ class _Ready(NamedTuple):
 
     endpoint: str  # its ID in the config
     harness_version: str
+    selftest_id: int | None  # the passing self-test that the endpoint was chosen by
 
 
 def _bug(error: Exception) -> _Failure:
@@ -103,7 +104,8 @@ class Scheduler:
     ``harness_version`` is called once for each dispatch, because the harness may be updated between
     two of them. ``tested_version()`` is the version whose self-test the last ``choose_endpoint``
     went by, or None if it went by none. If the two differ, the task fails with
-    ``SELFTEST_REQUIRED``.
+    ``SELFTEST_REQUIRED``. ``selftest_id()`` is the ID of that self-test's row, or None. The attempt
+    keeps it.
 
     ``stops_within(seconds)`` waits until the daemon is stopping, but no longer than that, and
     returns whether it is. The loop sets it. By default it says no at once.
@@ -122,6 +124,7 @@ class Scheduler:
         harness: str,
         harness_version: Callable[[], str],
         tested_version: Callable[[], str | None] = lambda: None,
+        selftest_id: Callable[[], int | None] = lambda: None,
         rng: Callable[[int], bytes],
     ) -> None:
         scheduler = config.data["scheduler"]
@@ -137,6 +140,7 @@ class Scheduler:
         self._harness = harness
         self._harness_version = harness_version
         self._tested_version = tested_version
+        self._selftest_id = selftest_id
         self._rng = rng
         self._store = SqliteStore(conn, clock)
         self._leases = Leases(conn, clock, config)  # the retry rule, and lease expiry
@@ -144,7 +148,7 @@ class Scheduler:
         self.stops_within: Callable[[float], bool] = lambda seconds: False
 
     def tick(self) -> None:
-        """Handle the leases that ran out, then start runnable tasks while a slot is free.
+        """End the attempts that are lost, then start runnable tasks while a slot is free.
 
         The first tick begins by requeuing the tasks that an earlier daemon left in ``preflight``.
         A tick ends early after a task that fails its checks or whose runner can't be started.
@@ -238,7 +242,7 @@ class Scheduler:
         try:
             class_spec(task.class_)
             endpoint = self._choose_endpoint(task)
-            tested_version = self._tested_version()
+            tested_version, selftest_id = self._tested_version(), self._selftest_id()
             self._preflight.run(task, self._home / "tasks" / str(task.id))
         except EvalwrightError as error:
             data = error.data or {}
@@ -257,7 +261,7 @@ class Scheduler:
         # The harness may have updated itself since the choice, such as during a slow fetch.
         if tested_version is not None and version != tested_version:
             return _Failure(ErrorCode.SELFTEST_REQUIRED, _SELFTEST_PRESENT)
-        return _Ready(endpoint, version)
+        return _Ready(endpoint, version, selftest_id)
 
     def _fail(self, task_id: int, failure: _Failure) -> bool:
         """Fail the task. Returns False, or True if it was cancelled and so is left alone.
@@ -385,9 +389,10 @@ class Scheduler:
         uid = new_ulid(now * 1000, self._rng)
         [row] = self._conn.execute(
             "INSERT INTO attempts (uid, task_id, n, endpoint, harness, harness_version, state, "
-            "started_at, evidence_dir) VALUES (:uid, :task_id, "
+            "started_at, evidence_dir, selftest_id) VALUES (:uid, :task_id, "
             "(SELECT coalesce(max(n), 0) + 1 FROM attempts WHERE task_id = :task_id), "
-            ":endpoint, :harness, :harness_version, :state, :started_at, :evidence_dir) "
+            ":endpoint, :harness, :harness_version, :state, :started_at, :evidence_dir, "
+            ":selftest_id) "
             f"RETURNING {_ATTEMPT_COLUMNS}",
             {
                 "uid": uid,
@@ -398,6 +403,7 @@ class Scheduler:
                 "state": AttemptState.RUNNING,
                 "started_at": now,
                 "evidence_dir": str(self._home / "evidence" / uid),
+                "selftest_id": ready.selftest_id,
             },
         ).fetchall()
         attempt = Attempt(*row)

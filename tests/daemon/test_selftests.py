@@ -19,6 +19,7 @@ from evalwright.daemon.selftests import (
     newest_id,
     record,
     record_sandbox_off,
+    record_sandbox_off_in,
     retry_while_locked,
 )
 from evalwright.store import db
@@ -131,6 +132,11 @@ def test_record_sandbox_off_adds_a_free_failing_row(store):
     record_sandbox_off(store, KEY, 7)
     sha256 = hashlib.sha256(b'{"attempt":7,"reason":"SANDBOX_OFF"}').hexdigest()
     assert rows(store) == [(*KEY, 0, sha256, 0.0, 1000)]
+
+
+def test_the_row_of_an_attempt_is_only_added_in_a_transaction(store):
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        record_sandbox_off_in(store.conn, 7, at=1000)
 
 
 def test_only_the_newest_row_counts(store, clock, tmp_path):

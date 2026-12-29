@@ -112,7 +112,7 @@ def use_template(monkeypatch: pytest.MonkeyPatch, template: str) -> None:
 def test_every_field_of_a_review(home, monkeypatch):
     use_template(monkeypatch, "$meta_path|$diff_path|$files_path|$review_json_path")
     scheduler = {"lease_ttl_minutes": 20, "lease_heartbeat_minutes": 2}
-    ctx = build(configure(home, scheduler=scheduler, db="/example/other.db"))
+    ctx = build(configure(home, scheduler=scheduler))
 
     task_dir = home / "tasks" / "7"
     names = ("work/meta.json", "work/diff.patch", "work/files", "artifacts/review.json")
@@ -125,7 +125,6 @@ def test_every_field_of_a_review(home, monkeypatch):
         attempt_uid="01FICTITIOUSATTEMPTUID0001",
         n=2,
         home=home,
-        db_path=Path("/example/other.db"),
         run_spec=RunSpec(
             task_dir=task_dir,
             prompt="|".join(f"{task_dir}/{name}" for name in names),
@@ -154,7 +153,7 @@ def test_every_field_of_a_review(home, monkeypatch):
 def test_every_field_has_its_type(home):
     ctx = build(configure(home))
     run = ctx.run_spec
-    for path in (ctx.home, ctx.db_path, run.task_dir, run.mcp_config, run.evidence_dir):
+    for path in (ctx.home, run.task_dir, run.mcp_config, run.evidence_dir):
         assert isinstance(path, Path)
     for names in (ctx.class_outputs, run.allowed_tools):
         assert type(names) is tuple

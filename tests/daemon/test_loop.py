@@ -429,6 +429,18 @@ def test_a_later_endpoint_is_used_if_only_that_one_has_passed(make_home):
     assert home.rows("SELECT endpoint FROM attempts") == [("two",)]
 
 
+def test_an_attempt_has_the_id_of_the_newest_self_test_of_its_endpoint(make_home):
+    home = make_home(BOTH_PUBLIC, passed=False)
+    pass_self_test(home.store, home.config, index=1)
+    pass_self_test(home.store, home.config, index=1)
+    pass_self_test(home.store, home.config, report=FAILING)  # another endpoint's is the newest
+    home.add_task()
+    home.run()
+    assert home.rows("SELECT endpoint, selftest_id FROM attempts") == [("two", 2)]
+    [spawned] = home.spawner.spawns
+    assert spawned.attempt.selftest_id == 2
+
+
 def test_an_endpoint_that_never_passed_runs_nothing(make_home):
     home = make_home(ONE_EACH)  # the endpoint that did pass doesn't allow the label
     task_id = home.add_task(label=TaskLabel.WORK_CONFIDENTIAL)
@@ -789,3 +801,48 @@ def test_an_added_task_runs_to_its_gate(short_tmp):
         assert daemon.store.get_task(task_id).state == "waiting_gate"
         gates = daemon.conn.execute("SELECT task_id, status FROM gates").fetchall()
         assert gates == [(task_id, "open")]
+
+
+def test_the_next_task_starts_soon_after_a_worker_is_killed(short_tmp):
+    (short_tmp / "config.yaml").write_text("scheduler: { lease_ttl_minutes: 25 }")
+    launched = threading.Semaphore(0)
+    runners = []
+
+    def launch(argv, **options):
+        # It never calls the daemon, and ends only when it is killed.
+        runner = subprocess.Popen([argv[0], "-c", "import signal; signal.pause()"], **options)
+        runners.append(runner)
+        launched.release()
+        return runner
+
+    with serve(short_tmp) as daemon:  # its clock stands still, so no lease ever expires
+        config, harness = daemon.config, ReviewHarness()
+        pass_self_test(daemon.store, config)
+        spawner = ProcessSpawner(
+            partial(build_context, config=config, harness=harness),
+            config.socket_path(),
+            popen=launch,
+        )
+        parts = (config, daemon.clock, harness, spawner)
+        loop = SchedulerLoop(
+            partial(open_scheduler, *parts, drivers=(fixture_driver(),)),
+            0.05,
+            db_path=config.db_path(),
+        )
+        first, second = (_add(daemon)["result"]["task_id"] for _ in range(2))
+        try:
+            with in_thread(loop):
+                assert launched.acquire(timeout=WAIT_S), "the first worker did not start"
+                runners[0].kill()
+                assert launched.acquire(timeout=WAIT_S), "the second worker did not start"
+        finally:
+            for runner in runners:
+                runner.kill()
+                runner.wait(WAIT_S)
+        states = [daemon.store.get_task(task_id).state for task_id in (first, second)]
+        assert states == ["queued", "running"]
+        attempts = daemon.conn.execute(
+            "SELECT task_id, terminal_reason FROM attempts ORDER BY id"
+        ).fetchall()
+        assert attempts == [(first, "worker_lost"), (second, None)]
+        assert len(runners) == 2

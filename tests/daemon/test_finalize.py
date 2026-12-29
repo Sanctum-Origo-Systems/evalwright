@@ -624,6 +624,27 @@ def test_a_lease_that_expires_during_the_evidence_check(queue, second, during_ch
     assert queue.rows("gates") == []
 
 
+def test_a_finish_that_commits_just_before_a_dead_runner_is_noticed_wins(
+    queue, second, monkeypatch
+):
+    run = queue.run()
+    after_finish = []
+
+    def finish_and_exit(pid, started_at):
+        """The runner finishes after ``expire`` has read its lease, and is dead when checked."""
+        queue.finish(run, second)
+        after_finish.append(queue.snapshot())
+        return False
+
+    monkeypatch.setattr(queue.spawner, "process_alive", finish_and_exit)
+    expire(queue, queue.conn)
+
+    assert [queue.snapshot()] == after_finish
+    assert queue.task(run).state == "waiting_gate"
+    assert queue.ending(run) == ("ok", "ok", None)
+    assert len(queue.audit(run, "attempt_ended")) == 1
+
+
 def test_a_lease_that_runs_out_unnoticed_during_the_evidence_check(queue, during_check):
     run = queue.run()
     during_check(lambda: queue.clock.advance(TTL))
@@ -854,6 +875,106 @@ def test_a_cancelled_task_stays_cancelled(queue, fixture, outcome):
     assert json.loads(stored["result_json"]) == result
     assert [row["passed"] for row in queue.rows("grader_results")] == [1, 0]
     assert None not in queue.tokens(run)
+
+
+# A run without its sandbox
+
+
+SANDBOX_OFF = {"outcome": "error", "error_code": "SANDBOX_OFF", "gate": None}
+KEY = {
+    "endpoint": "claude-max",
+    "harness_version": "1.2.3",
+    "policy_hash": "ab" * 32,
+    "auth_path": "subscription_login",
+    "endpoint_sha256": "ef" * 32,
+}
+
+
+def run_after_a_pass(queue, *, fixture=False):
+    """A run whose dispatch found a passing self-test."""
+    run = queue.run(fixture=fixture)
+    queue.write(
+        f"INSERT INTO selftests (id, {', '.join(KEY)}, passed, report_sha256, at) "
+        "VALUES (8, ?, ?, ?, ?, ?, 1, 'r', 0)",
+        *KEY.values(),
+    )
+    queue.write("UPDATE attempts SET selftest_id = 8 WHERE id = ?", run.id)
+    return run
+
+
+def failed_selftests(queue):
+    return queue.rows("selftests", passed=0)
+
+
+def the_failed_selftest(run, at):
+    report = json.dumps({"attempt": run.id, "reason": "SANDBOX_OFF"}, separators=(",", ":"))
+    sha256 = hashlib.sha256(report.encode()).hexdigest()
+    return {"id": 9, **KEY, "passed": 0, "report_sha256": sha256, "cost_usd": 0.0, "at": at}
+
+
+@pytest.mark.parametrize(
+    ("fixture", "outcome", "state"),
+    [(False, "error", "failed"), (False, "ok", "failed"), (True, "error", "graded")],
+    ids=["real", "contradictory-ok", "fixture"],
+)
+def test_a_finish_with_sandbox_off_adds_one_failing_self_test(queue, fixture, outcome, state):
+    run = run_after_a_pass(queue, fixture=fixture)
+    queue.clock.advance(60)
+    for _ in range(2):  # the second is a replay
+        assert queue.finish(run, **SANDBOX_OFF | {"outcome": outcome})["state"] == state
+        assert failed_selftests(queue) == [the_failed_selftest(run, NOW + 60)]
+
+
+def test_a_heartbeat_and_a_finish_with_sandbox_off_add_one_row_together(queue):
+    run = run_after_a_pass(queue)
+    Leases(queue.conn, queue.clock, queue.config).heartbeat(run.id, sandbox_off=True)
+    assert failed_selftests(queue) == []
+    queue.finish(run, **SANDBOX_OFF)
+    expire(queue, queue.conn)
+    assert failed_selftests(queue) == [the_failed_selftest(run, NOW)]
+
+
+def test_a_finish_with_sandbox_off_whose_evidence_fails_still_adds_the_row(queue):
+    run = run_after_a_pass(queue)
+    (run.folder / "run.json").unlink()
+    queue.finish(run, **SANDBOX_OFF)
+    assert queue.ending(run) == ("error", "error", "EVIDENCE_MISSING")
+    assert failed_selftests(queue) == [the_failed_selftest(run, NOW)]
+
+
+def test_a_finish_with_sandbox_off_of_a_cancelled_task_still_adds_the_row(queue):
+    run = run_after_a_pass(queue)
+    queue.cancel(run.task_id)
+    assert queue.finish(run, **SANDBOX_OFF)["state"] == "cancelled"
+    assert queue.task(run).state == "cancelled"
+    assert failed_selftests(queue) == [the_failed_selftest(run, NOW)]
+
+
+def test_any_other_finish_adds_no_self_test(queue):
+    run = run_after_a_pass(queue)
+    queue.finish(run, outcome="error", error_code="SELFTEST_REQUIRED", gate=None)
+    assert failed_selftests(queue) == []
+
+
+def test_a_finish_with_sandbox_off_of_an_attempt_without_a_self_test_adds_no_row(queue):
+    run = queue.run()  # as from before the column
+    assert queue.finish(run, **SANDBOX_OFF)["state"] == "failed"
+    assert queue.ending(run) == ("error", "error", "SANDBOX_OFF")
+    assert queue.rows("selftests") == []
+
+
+@pytest.mark.parametrize("write", ["selftests", "attempt_results"])
+def test_a_failed_transaction_leaves_neither_the_row_nor_an_ended_attempt(queue, write):
+    run = run_after_a_pass(queue)
+    before = queue.snapshot()
+    queue.conn.execute(
+        f"CREATE TEMP TRIGGER fail BEFORE INSERT ON {write} "
+        "BEGIN SELECT RAISE(ABORT, 'injected'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="injected"):
+        queue.finish(run, **SANDBOX_OFF)
+    assert queue.snapshot() == before
+    assert queue.ending(run) == (None, "running", None)
 
 
 # Failures
