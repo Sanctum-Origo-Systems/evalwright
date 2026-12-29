@@ -528,6 +528,29 @@ def test_a_purged_task_without_its_folder_is_not_tampered(daemon, keys):
     assert _rows(daemon, *TABLES, "audit") == before
 
 
+@pytest.mark.parametrize("method", ["gate.list", "task.show"])
+def test_an_older_decision_that_is_put_back_is_tampered(daemon, keys, method):
+    gate = _decided(daemon, keys)
+    [accepted] = daemon.conn.execute("SELECT approval_id FROM gates").fetchone()
+    draft = _artifacts(daemon, gate[1]) / "review.md"
+    draft.write_bytes(CHANGED)
+    assert _listed(daemon, gate) == "tampered"
+    signed = _hashes(FILES | {"review.md": CHANGED})
+    _decide(daemon, keys, gate, decision="rejected", artifacts=signed)
+    assert _list(daemon) == []
+    draft.write_bytes(FILES["review.md"])
+    _write(daemon, "UPDATE gates SET approval_id = ? WHERE id = ?", accepted, gate[0])
+    earlier = _events(daemon, "gate_tampered")
+
+    for _ in range(2):
+        if method == "gate.list":
+            assert _list(daemon) == [_entry(gate, "tampered")]
+        else:
+            assert _show(daemon, gate) == ("waiting_gate", None, "tampered")
+        assert _stored(daemon, gate) == ("tampered", "waiting_gate", None)
+        assert len(_events(daemon, "gate_tampered")) == len(earlier) + 1
+
+
 # Done without a decision
 
 
@@ -554,17 +577,40 @@ def test_a_done_task_without_a_decided_gate_is_tampered(daemon, keys, edit):
     _refused(daemon, code, reason, **_signed(keys, _payload(daemon, keys, gate)))
 
 
-def test_a_done_fixture_task_is_not_tampered(daemon):
-    eval_run_id = _write(
+def _add_eval_run(daemon):
+    return _write(
         daemon,
         "INSERT INTO eval_runs (mode, suite, k, endpoint, harness_version, started_at) "
         "VALUES ('replay', 'mvp-v1', 1, 'fake', '1.0.0', 7)",
     )
-    fixture, _ = _add_task(daemon, "done", eval_run_id)
+
+
+def test_a_done_fixture_task_is_tampered(daemon):
+    """A fixture task ends in ``graded``, so a ``done`` one was changed by hand."""
+    eval_run_id = _add_eval_run(daemon)
+    done, _ = _add_task(daemon, "done", eval_run_id)
+    graded, _ = _add_task(daemon, "graded", eval_run_id)
     real, _ = _add_task(daemon, "done")
-    assert _list(daemon) == [_entry((None, real), "tampered", {})]
-    assert _show(daemon, (None, fixture)) == ("done", None, None)
+    assert _list(daemon) == [_entry((None, task), "tampered", {}) for task in (done, real)]
+    assert _show(daemon, (None, done)) == ("done", None, "tampered")
+    assert _show(daemon, (None, graded)) == ("graded", None, None)
     assert _show(daemon, (None, real)) == ("done", None, "tampered")
+
+
+@pytest.mark.parametrize("edit", ["open", "closed", "deleted"])
+def test_a_mark_as_a_fixture_task_does_not_hide_a_changed_file(daemon, keys, edit):
+    gate = _decided(daemon, keys)
+    (_artifacts(daemon, gate[1]) / "review.md").write_bytes(CHANGED)
+    eval_run_id = _add_eval_run(daemon)
+    _write(daemon, "UPDATE tasks SET eval_run_id = ? WHERE id = ?", eval_run_id, gate[1])
+    if edit == "deleted":
+        _write(daemon, "DELETE FROM gates WHERE id = ?", gate[0])
+    else:
+        _write(daemon, "UPDATE gates SET status = ? WHERE id = ?", edit, gate[0])
+
+    gate_id = None if edit == "deleted" else gate[0]
+    assert _list(daemon) == [_entry((gate_id, gate[1]), "tampered", {})]
+    assert _show(daemon, gate) == ("done", NOW, "tampered")
 
 
 # Decisions that can't be checked

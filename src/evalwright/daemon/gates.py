@@ -148,14 +148,29 @@ def decide(
         raise
 
 
+@dataclass(frozen=True)
+class _Newest:
+    """The newest decision on each gate at one moment, by gate ID. See ``_has_later_decision``."""
+
+    approvals: dict[int, int]  # the ID of the newest approval whose payload names the gate
+    audited: dict[int, object]  # the approval_id in its newest audit row, which may be anything
+
+
 def verify_stored(
-    store: SqliteStore, clock: Clock, public_key: str, gate_id: int, *, home: Path
+    store: SqliteStore,
+    clock: Clock,
+    public_key: str,
+    gate_id: int,
+    *,
+    home: Path,
+    newest: _Newest | None = None,
 ) -> bool:
     """Whether the gate's stored decision still holds. If it fails, its task is reopened.
 
     It holds, and nothing is written, if the stored signature is this key's over the stored
-    payload, the payload matches the gate and the approval's other columns, and the files are as
-    signed. Its age doesn't matter. ``public_key`` and ``home`` are as for ``decide``.
+    payload, the payload matches the gate and the approval's other columns, no other decision on
+    the gate came later, and the files are as signed. Its age doesn't matter. ``public_key`` and
+    ``home`` are as for ``decide``.
 
     An unverified decision is False too, but nothing is written, whatever else is wrong with it:
     with the right key back it is checked again.
@@ -168,18 +183,20 @@ def verify_stored(
     on.
 
     The write lock is taken only if the first check fails: a decision that holds never makes
-    another writer wait.
+    another writer wait. ``newest`` saves that check from reading the later decisions itself. It
+    may be out of date, so the check that leads to a write doesn't use it.
 
     Raises, writing nothing, ``NOT_FOUND`` for an unknown gate, ``INVALID_STATE`` for an ``open``
     or ``closed`` one, which has no decision that counts, and ``OSError`` as ``files_match`` does.
     """
     now = clock.now()
     with _snapshot(store.conn):
-        stored = _check_stored(store.conn, public_key, gate_id, home)
+        stored = _check_stored(store.conn, public_key, gate_id, home, newest)
     if not stored.fails:
         return stored.holds
     # Checked again in the transaction that writes. Since the first time, a purge may have set
-    # purged_at and deleted files, or another call may have written this already.
+    # purged_at and deleted files, or another call may have written this already. The gate may
+    # also have a new decision that newest doesn't have.
     with transaction(store.conn):
         stored = _check_stored(store.conn, public_key, gate_id, home)
         if not stored.fails:
@@ -303,11 +320,17 @@ def verify_decided(
         "SELECT id FROM gates WHERE status = ? AND (? IS NULL OR task_id = ?) ORDER BY id",
         (GateStatus.DECIDED, task_id, task_id),
     ).fetchall()
+    newest = None
+    if task_id is None:
+        # Read once for all gates: if each read them itself, the time would grow with the square
+        # of the number of decisions, which are never deleted.
+        with _snapshot(store.conn):
+            newest = _newest_decisions(store.conn)
     for (gate_id,) in decided:
         # NOT_FOUND or INVALID_STATE: the gate has changed since the query, for example because
         # another call found it tampered and its task was then cancelled. So it has no decision.
         with suppress(EvalwrightError):
-            verify_stored(store, clock, public_key, gate_id, home=home)
+            verify_stored(store, clock, public_key, gate_id, home=home, newest=newest)
 
 
 def gate_status(conn: sqlite3.Connection, public_key: str, task_id: int) -> str | None:
@@ -332,15 +355,16 @@ def gate_status(conn: sqlite3.Connection, public_key: str, task_id: int) -> str 
 
 
 def _done_without_decision(conn: sqlite3.Connection) -> dict[int, int | None]:
-    """The real tasks that are ``done`` without a ``decided`` or ``tampered`` gate, by ID.
+    """The tasks that are ``done`` without a ``decided`` or ``tampered`` gate, by ID.
 
-    Each has the ID of its newest gate, or None if it has no gate. A real task reaches ``done``
-    only through a decided gate (SPEC.md#task-lifecycle), so its rows were changed by hand.
+    Each has the ID of its newest gate, or None if it has no gate. A task reaches ``done`` only
+    through a decided gate (SPEC.md#task-lifecycle), so its rows were changed by hand. That is so
+    for one marked as a fixture task too: those end in ``graded``.
     """
     return dict(
         conn.execute(
             "SELECT tasks.id, max(gates.id) FROM tasks LEFT JOIN gates ON gates.task_id = tasks.id "
-            "WHERE tasks.state = ? AND tasks.eval_run_id IS NULL AND tasks.id NOT IN "
+            "WHERE tasks.state = ? AND tasks.id NOT IN "
             "(SELECT task_id FROM gates WHERE status IN (?, ?)) GROUP BY tasks.id",
             (TaskState.DONE, GateStatus.DECIDED, GateStatus.TAMPERED),
         )
@@ -423,7 +447,13 @@ class _Decidable:
     is_done: bool  # its task already is, because the decision it has is unverified
 
 
-def _check_stored(conn: sqlite3.Connection, public_key: str, gate_id: int, home: Path) -> _Stored:
+def _check_stored(
+    conn: sqlite3.Connection,
+    public_key: str,
+    gate_id: int,
+    home: Path,
+    newest: _Newest | None = None,
+) -> _Stored:
     """The checks of ``verify_stored``, which says what they are and what this raises.
 
     Writes nothing. The caller must have a transaction open, so that every query sees the same
@@ -456,6 +486,7 @@ def _check_stored(conn: sqlite3.Connection, public_key: str, gate_id: int, home:
         and _is_id(signed["gate_id"])  # True and 1.0 equal 1 too
         and _is_id(signed["task_id"])
         and (signed["gate_id"], signed["task_id"]) == (gate_id, task_id)
+        and not _has_later_decision(conn, gate_id, approval_id, newest)
         and files_match(home / "tasks" / str(task_id), signed["artifacts"], purged=purged)
     )
     return _Stored(task_id, approval_id, holds=holds, is_reopenable=bool(is_done) and not purged)
@@ -492,6 +523,79 @@ def _stored_fields(
         return None
     signed = [fields[name] for name in ("kind", "key_id", "nonce", "decision", "note_sha256")]
     return fields if columns == [value.encode("utf-8") for value in signed] else None
+
+
+def _has_later_decision(
+    conn: sqlite3.Connection, gate_id: int, approval_id: int, newest: _Newest | None
+) -> bool:
+    """Whether another decision on the gate came after this approval.
+
+    A later ``approvals`` row shows one if it is a decision whose payload names the gate. So does
+    the gate's newest ``gate_decided`` audit row if it names another approval, also when the later
+    decision was deleted or changed. Without such an audit row, nothing is compared with it.
+
+    The answer comes from ``newest`` if it is given, else from the rows as they are now.
+    """
+    if newest is not None:
+        return (
+            newest.approvals.get(gate_id, approval_id) > approval_id
+            or newest.audited.get(gate_id, approval_id) != approval_id
+        )
+    # As bytes, because a changed column may not be UTF-8, which sqlite3 can't return as text.
+    later = conn.execute(
+        "SELECT CAST(payload AS BLOB) FROM approvals WHERE kind = ? AND id > ?",
+        (_KIND, approval_id),
+    )
+    if any(_named_gate(_json_fields(payload)) == gate_id for (payload,) in later):
+        return True
+    audited = conn.execute(
+        "SELECT CAST(meta AS BLOB) FROM audit WHERE action = 'gate_decided' ORDER BY seq DESC"
+    )
+    for (meta,) in audited:
+        fields = _json_fields(meta)
+        if _named_gate(fields) == gate_id:
+            return fields.get("approval_id") != approval_id
+    return False
+
+
+def _newest_decisions(conn: sqlite3.Connection) -> _Newest:
+    """What ``_has_later_decision`` compares with, for every gate that a row names.
+
+    The caller must have a transaction open, so that both queries see the same moment.
+    """
+    newest = _Newest({}, {})
+    # Oldest first, so that the newest row of each gate stays. As bytes, as above.
+    approvals = conn.execute(
+        "SELECT id, CAST(payload AS BLOB) FROM approvals WHERE kind = ? ORDER BY id", (_KIND,)
+    )
+    for approval_id, payload in approvals:
+        gate_id = _named_gate(_json_fields(payload))
+        if gate_id is not None:
+            newest.approvals[gate_id] = approval_id
+    audited = conn.execute(
+        "SELECT CAST(meta AS BLOB) FROM audit WHERE action = 'gate_decided' ORDER BY seq"
+    )
+    for (meta,) in audited:
+        fields = _json_fields(meta)
+        gate_id = _named_gate(fields)
+        if gate_id is not None:
+            newest.audited[gate_id] = fields.get("approval_id")
+    return newest
+
+
+def _json_fields(data: bytes) -> dict[str, object]:
+    """The fields of a stored JSON object. Empty if it can't be read or isn't an object."""
+    try:
+        fields = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply
+        return {}
+    return fields if isinstance(fields, dict) else {}
+
+
+def _named_gate(fields: Mapping[str, object]) -> int | None:
+    """The ID of the gate that the fields name, or None if they name none."""
+    named = fields.get("gate_id")
+    return named if _is_id(named) else None  # True and 1.0 equal 1 too
 
 
 def _verified_fields(public_key: str, payload: bytes, signature: bytes) -> dict[str, object]:
