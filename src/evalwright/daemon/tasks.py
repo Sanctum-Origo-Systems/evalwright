@@ -1,7 +1,7 @@
-"""Adding and cancelling a task: what ``task.add`` and ``task.cancel`` check and write.
+"""What ``task.add``, ``task.cancel`` and ``task.pin`` check and write.
 
-SPEC.md#task-lifecycle and SPEC.md#labels-and-endpoints. The spec's text is only ever in
-``spec.md`` in the task folder. The store holds that file's path and sha256.
+SPEC.md#task-lifecycle, SPEC.md#labels-and-endpoints and SPEC.md#retention. The spec's text is only
+ever in ``spec.md`` in the task folder. The store holds that file's path and sha256.
 """
 
 import hashlib
@@ -28,6 +28,7 @@ _TEMPLATE = "mr"
 _ACTOR = "user"
 _PARAMS = frozenset({"class", "template", "source", "text", "auth"})
 _CANCEL_PARAMS = frozenset({"task_id", "auth"})
+_PIN_PARAMS = frozenset({"task_id", "pinned", "auth"})
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
 
 
@@ -116,12 +117,10 @@ def cancel_task(
     """
     if params.keys() - _CANCEL_PARAMS:
         raise InvalidParamsError("a param is not one of task_id and auth")
-    task_id = params.get("task_id")
-    if type(task_id) is not int:  # True is an instance of int too
-        raise InvalidParamsError("task_id is not a whole number")
+    task_id = _task_id(params)
     with transaction(conn):
         now = clock.now()  # read under the write lock, which may take a while to get
-        state = _state(conn, task_id)
+        state = TaskState(_read(conn, task_id, "state")[0])
         apply_transition(
             conn,
             at=now,
@@ -137,13 +136,50 @@ def cancel_task(
     return {"task_id": task_id, "state": TaskState.CANCELLED}
 
 
-def _state(conn: sqlite3.Connection, task_id: int) -> TaskState:
+def pin_task(
+    conn: sqlite3.Connection, clock: Clock, params: Mapping[str, object]
+) -> dict[str, object]:
+    """Pin or unpin a task, whatever its state, and return its ``task_id`` and ``pinned``.
+
+    A pinned task is kept until it is unpinned. One that already is what was asked for gets the
+    same answer, and nothing is written. Unpinning deletes nothing: the next sweep decides that.
+
+    Raises, writing nothing, ``InvalidParamsError`` for params it can't use, ``NOT_FOUND`` for an
+    unknown task and ``INVALID_STATE`` for pinning one that was purged.
+    """
+    if params.keys() - _PIN_PARAMS:
+        raise InvalidParamsError("a param is not one of task_id, pinned and auth")
+    task_id = _task_id(params)
+    pinned = params.get("pinned")
+    if not isinstance(pinned, bool):
+        raise InvalidParamsError("pinned is not true or false")
+    with transaction(conn):
+        now = clock.now()  # read under the write lock, which may take a while to get
+        was_pinned, purged_at = _read(conn, task_id, "pinned, purged_at")
+        if pinned and purged_at is not None:
+            raise EvalwrightError(ErrorCode.INVALID_STATE, "its files were deleted")
+        if pinned != bool(was_pinned):
+            conn.execute("UPDATE tasks SET pinned = ? WHERE id = ?", (int(pinned), task_id))
+            action = "pinned" if pinned else "unpinned"
+            append_audit(conn, at=now, task_id=task_id, actor=_ACTOR, action=action, meta={})
+    return {"task_id": task_id, "pinned": pinned}
+
+
+def _task_id(params: Mapping[str, object]) -> int:
+    task_id = params.get("task_id")
+    if type(task_id) is not int:  # True is an instance of int too
+        raise InvalidParamsError("task_id is not a whole number")
+    return task_id
+
+
+def _read(conn: sqlite3.Connection, task_id: int, columns: str) -> tuple:
+    """These columns of the task's row. Raises ``NOT_FOUND`` for an unknown task."""
     row = None
     if 0 < task_id <= _MAX_ID:  # Python can't pass SQLite a larger one
-        row = conn.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        row = conn.execute(f"SELECT {columns} FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         raise EvalwrightError(ErrorCode.NOT_FOUND, "there is no such task")
-    return TaskState(row[0])
+    return row
 
 
 def _close_gate(conn: sqlite3.Connection, task_id: int, now: int) -> None:

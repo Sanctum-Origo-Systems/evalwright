@@ -1,4 +1,5 @@
-"""``evalwright add mr``, ``status``, ``show`` and ``cancel`` (FR-13), mostly on a real daemon.
+"""``evalwright add mr``, ``status``, ``show`` and ``cancel`` (FR-13), and ``pin`` and ``unpin``
+(FR-7), mostly on a real daemon.
 
 Every home is ``short_tmp`` or a folder in it. A fake daemon stands in where the answer must be
 one that the real daemon doesn't give.
@@ -27,14 +28,21 @@ ADD = ["add", "mr", FIXTURE_URL]
 STATUS = ["status"]
 SHOW = ["show", "40"]
 CANCEL = ["cancel", "40"]
+PIN = ["pin", "40"]
+UNPIN = ["unpin", "40"]
 MARKER = "marker-7d20"
 DAY = 86_400
 MAX_COLUMNS = 100
 
 every_command = pytest.mark.parametrize(
-    "command", [ADD, STATUS, SHOW, CANCEL], ids=["add-mr", "status", "show", "cancel"]
+    "command",
+    [ADD, STATUS, SHOW, CANCEL, PIN, UNPIN],
+    ids=["add-mr", "status", "show", "cancel", "pin", "unpin"],
 )
-by_id = pytest.mark.parametrize("command", [SHOW, CANCEL], ids=["show", "cancel"])
+by_id = pytest.mark.parametrize(
+    "command", [SHOW, CANCEL, PIN, UNPIN], ids=["show", "cancel", "pin", "unpin"]
+)
+pin_or_unpin = pytest.mark.parametrize("command", [PIN, UNPIN], ids=["pin", "unpin"])
 flag_position = pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
 
 
@@ -306,6 +314,11 @@ def test_any_other_refusal_of_a_new_task_is_exit_1(short_tmp, run, code):
         ["cancel"],
         ["cancel", "two\nlines"],
         ["cancel", "1.5"],
+        ["pin"],
+        ["pin", "poem"],
+        ["pin", "1", "2"],
+        ["unpin"],
+        ["unpin", "1.5"],
     ],
     ids=ascii,
 )
@@ -741,7 +754,61 @@ def test_after_ctrl_c_the_task_may_have_been_cancelled(short_tmp, monkeypatch, r
     assert "start over" not in err
 
 
-# show and cancel
+# pin and unpin
+
+
+def test_pin_and_unpin_say_what_they_did(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="running", label="public")
+    _insert_task(daemon, 41, state="queued", label="public")
+
+    assert run(*PIN, "--home", short_tmp) == (0, "task 40 pinned\n", "")
+    assert "  pinned: yes" in run(*SHOW, "--home", short_tmp)[1].splitlines()
+    assert "  pinned: no" in run("show", "41", "--home", short_tmp)[1].splitlines()
+
+    line = "task 40 unpinned: its files go at the next sweep if their time is over\n"
+    assert run(*UNPIN, "--home", short_tmp) == (0, line, "")
+    assert "  pinned: no" in run(*SHOW, "--home", short_tmp)[1].splitlines()
+
+
+def test_pin_of_a_purged_task_is_exit_7(short_tmp, daemon, run):
+    _insert_task(daemon, 40, state="failed", label="public")
+    _write(daemon, "UPDATE tasks SET finished_at = 7, purged_at = 8")
+    code, out, err = run(*PIN, "--home", short_tmp)
+    assert code == 7
+    _assert_one_line(out, err)
+    assert "task 40: its files were deleted" in err
+    assert "evalwright show 40" in err
+    assert run(*UNPIN, "--home", short_tmp)[0] == 0
+
+
+@pin_or_unpin
+@pytest.mark.parametrize(
+    "answer",
+    [b"", b"not json\n", _response(result={}), _response(result={"task_id": 40})],
+    ids=["closed", "not-json", "wrong-shape", "no-pinned"],
+)
+def test_without_an_answer_the_task_may_have_been_pinned(short_tmp, run, command, answer):
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*command, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert f"the task may have been {command[0]}ned: look with evalwright show 40" in err
+
+
+@pin_or_unpin
+def test_after_ctrl_c_the_task_may_have_been_pinned(short_tmp, monkeypatch, run, command):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tasks_module, "call", interrupted)
+    code, out, err = run(*command, "--home", short_tmp)
+    assert code == 1
+    _assert_one_line(out, err)
+    assert f"the task may have been {command[0]}ned: look with evalwright show 40" in err
+    assert "start over" not in err
+
+
+# Every command that takes an ID
 
 
 @by_id
@@ -783,6 +850,8 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
     assert "did not answer in time" in err
     assert ("may have been added" in err) == (command == ADD)
     assert ("may have been cancelled" in err) == (command == CANCEL)
+    assert ("may have been pinned" in err) == (command == PIN)
+    assert ("may have been unpinned" in err) == (command == UNPIN)
 
 
 @pytest.mark.parametrize(
@@ -800,6 +869,8 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
         (SHOW, _shown_task(files=None)),
         (SHOW, _shown_task(created_at="today")),
         (CANCEL, {}),
+        (PIN, {}),
+        (UNPIN, {}),
     ],
     ids=[
         "add-mr",
@@ -814,6 +885,8 @@ def test_a_daemon_that_never_answers_is_exit_1(short_tmp, monkeypatch, run, comm
         "show-files",
         "show-created-at",
         "cancel",
+        "pin",
+        "unpin",
     ],
 )
 def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, run, command, result):
@@ -877,6 +950,20 @@ def test_cancel_escapes_what_the_daemon_sends(short_tmp, run):
     assert (code, out, err) == (0, f"task 40 {ESCAPED}\n", "")
 
 
+@pytest.mark.parametrize(
+    ("command", "pinned", "shown"),
+    [(PIN, True, "pinned"), (UNPIN, False, "unpinned: its files go at the next sweep")],
+    ids=["pin", "unpin"],
+)
+def test_pin_and_unpin_escape_what_the_daemon_sends(short_tmp, run, command, pinned, shown):
+    answer = _response(result={"task_id": HOSTILE, "pinned": pinned})
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*command, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    assert out.startswith(f"task {ESCAPED} {shown}")
+    assert out.removesuffix("\n").isprintable()
+
+
 @every_command
 def test_the_stack_trace_escapes_what_the_daemon_sends(short_tmp, run, command):
     with fake_daemon(short_tmp / "evalwright.sock", _error(-32602, "no\x1b[2J \ud800")):
@@ -905,6 +992,8 @@ def test_output_that_cannot_be_written_is_exit_1(short_tmp, daemon, command, fla
     assert os.strerror(errno.EBADF) in done.stderr
     assert ("task 41 was added" in done.stderr) == (command == ADD)
     assert ("task 40 was cancelled" in done.stderr) == (command == CANCEL)
+    assert ("task 40 was pinned" in done.stderr) == (command == PIN)
+    assert ("task 40 was unpinned" in done.stderr) == (command == UNPIN)
     [(newest,)] = daemon.conn.execute("SELECT max(id) FROM tasks").fetchall()
     assert newest == (41 if command == ADD else 40)
 
@@ -952,6 +1041,11 @@ def test_json_is_the_result_of_the_call(short_tmp, daemon, run, after):
     code, out, err = run(*_with_flags(SHOW, after, "--json"), "--home", short_tmp)
     assert (code, err) == (0, "")
     assert json.loads(out) == daemon.call("task.show", task_id=40)["result"]
+
+    for command, pinned in ((PIN, True), (UNPIN, False)):
+        code, out, err = run(*_with_flags(command, after, "--json"), "--home", short_tmp)
+        assert (code, err) == (0, "")
+        assert json.loads(out) == {"task_id": 40, "pinned": pinned}
 
     code, out, err = run(*_with_flags(CANCEL, after, "--json"), "--home", short_tmp)
     assert (code, err) == (0, "")
