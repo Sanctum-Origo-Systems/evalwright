@@ -255,6 +255,20 @@ def test_it_starts_the_worker_as_a_plain_child(ctx, writers):
     assert set(options) == {"stdin", "env"}
 
 
+def test_debug_is_only_an_argument_of_the_worker(ctx, writers):
+    plain, debug = FakePopen(), FakePopen()
+    spawn(ProcessSpawner(lambda *_: ctx, SOCKET, popen=plain))
+    spawn(ProcessSpawner(lambda *_: ctx, SOCKET, debug=True, popen=debug))
+    for writer in writers:
+        writer.join(WAIT_S)
+    [(argv, options)] = plain.launches
+    [(debug_argv, debug_options)] = debug.launches
+    assert debug_argv == [*argv, "--debug"]
+    # What the harness gets is made from these two.
+    assert debug_options["env"] == options["env"]
+    assert debug.stdin.events == plain.stdin.events
+
+
 def test_a_real_child_is_in_the_daemons_process_group(ctx, running, no_hang):
     pid = spawn(spawner(ctx, running(SLEEPER)))
     assert os.getpgid(pid) == os.getpgrp()

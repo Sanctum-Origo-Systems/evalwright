@@ -701,22 +701,114 @@ def test_a_signal_stops_the_whole_harness_before_the_process_ends(
     assert "worker.finish" not in [method for method, _ in client.calls]
 
 
+# What it says when it ends early
+
+
+@pytest.fixture
+def run_entry(ctx, monkeypatch) -> Callable[..., int]:
+    """Call what the module calls, with the context on stdin, and return the exit code."""
+
+    def run_entry(*argv: str, socket_path: Path = Path("/example/none.sock"), **parts) -> int:
+        data = write_context(ctx, socket_path)
+        monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data)))
+        return entry.run(argv, **parts)
+
+    return run_entry
+
+
+def ended_line(error: str) -> str:
+    return f"evalwright: worker of attempt 41 ended: {error}\n"
+
+
+def test_an_attempt_that_is_reported_ends_with_0_and_says_nothing(run_entry, capsys):
+    clock, client = FakeClock(START), FakeClient()
+    assert run_entry("--debug", client=client, **with_fakes(clock, SpyHarness(clock))) == 0
+    assert finish_of(client)["outcome"] == "ok"
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("error", [RuntimeError, SystemExit])
+def test_an_errors_message_is_shown_only_with_debug(run_entry, capsys, error):
+    clock = FakeClock(START)
+    harness = SpyHarness(clock)
+
+    def fail(run):
+        raise error(f"{MARKER}\n\x1b[31mred")
+
+    harness.on_start = fail
+    parts = {"client": FakeClient(), **with_fakes(clock, harness)}
+    assert run_entry(**parts) == 1
+    assert capsys.readouterr() == ("", ended_line(error.__name__))
+
+    assert run_entry("--debug", **parts) == 1
+    out, err = capsys.readouterr()
+    first, second, *others = err.splitlines(keepends=True)
+    assert (out, first) == ("", ended_line(error.__name__))
+    assert "Traceback" in second
+    assert MARKER in "".join(others)
+    assert "\x1b" not in err
+
+
+@pytest.mark.parametrize(
+    ("answer", "error"),
+    [(None, "DaemonNotRunningError"), (silent_until_left, "NoUsableAnswerError")],
+)
+def test_a_daemon_that_never_answers_is_one_line(
+    run_entry, short_tmp, monkeypatch, capsys, no_hang, answer, error
+):
+    monkeypatch.setattr(entry, "CALL_SECONDS", SHORT_S)
+    clock = FakeClock(START)
+    socket_path = short_tmp / "s"
+    with fake_daemon(socket_path, answer) if answer else contextlib.nullcontext():
+        code = run_entry(socket_path=socket_path, **with_fakes(clock, SpyHarness(clock)))
+    assert code == 1
+    assert capsys.readouterr() == ("", ended_line(error))
+
+
+def test_a_signal_during_the_last_line_changes_nothing(run_entry, monkeypatch):
+    lines = []
+
+    def log(message):
+        for signum in STOP_SIGNALS:
+            signal.raise_signal(signum)
+        lines.append(message)
+
+    monkeypatch.setattr(entry, "log", log)
+    clock = FakeClock(START)
+    harness = SpyHarness(clock)
+    harness.on_start = lambda run: 1 / 0
+    assert run_entry(client=FakeClient(), **with_fakes(clock, harness)) == 1
+    assert lines == ["worker of attempt 41 ended: ZeroDivisionError"]
+
+
 # The real process
+
+WORKER = (sys.executable, "-m", "evalwright.worker")
 
 
 @contextlib.contextmanager
 def worker(
-    ctx: AttemptContext, socket_path: Path, path: str = os.defpath, **output
+    ctx: AttemptContext,
+    socket_path: Path,
+    path: str = os.defpath,
+    *,
+    command: tuple[str, ...] = WORKER,
+    cut_off: int = 0,
+    **output,
 ) -> Iterator[subprocess.Popen]:
-    """``python -m evalwright.worker`` with the context on stdin. ``path`` is its ``PATH``."""
+    """``python -m evalwright.worker`` with the context on stdin. ``path`` is its ``PATH``.
+
+    ``cut_off`` is how many bytes of the context's end are missing.
+    """
+    data = write_context(ctx, socket_path)
     with subprocess.Popen(
-        [sys.executable, "-m", "evalwright.worker"],
+        command,
         env={"PATH": path},
         stdin=subprocess.PIPE,
         **(output or {"stderr": subprocess.PIPE}),
     ) as process:
         try:
-            process.stdin.write(write_context(ctx, socket_path))
+            process.stdin.write(data[: len(data) - cut_off])
             process.stdin.close()
             yield process
         finally:
@@ -732,8 +824,7 @@ def test_the_module_runs_the_attempt_from_stdin(ctx, short_tmp):
     ):
         stderr = process.stderr.read()
         assert process.wait(30) == 1
-    assert b"the lease is lost" in stderr
-    assert RUNNER_TOKEN.encode() not in stderr
+    assert stderr.decode() == ended_line("EvalwrightError")
     [request] = [json.loads(line) for line in daemon.requests]
     assert request["method"] == "worker.heartbeat"
     assert request["params"] == {"attempt_id": 41, "auth": {"token": RUNNER_TOKEN}}
@@ -741,7 +832,7 @@ def test_the_module_runs_the_attempt_from_stdin(ctx, short_tmp):
 
 
 @pytest.mark.parametrize(
-    ("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, -2), (signal.SIGHUP, 129)]
+    ("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)]
 )
 def test_a_signal_ends_the_process_with_its_code(ctx, short_tmp, signum, code):
     with (
@@ -751,6 +842,42 @@ def test_a_signal_ends_the_process_with_its_code(ctx, short_tmp, signum, code):
         assert daemon.asked.wait(30)
         process.send_signal(signum)
         assert process.wait(30) == code
+        assert process.stderr.read() == b""
+
+
+# Runs the module as ``python -m`` does, and gets the signal in its argument during the imports.
+SIGNALLED_EARLY = """
+import runpy, signal, sys
+class Finder:
+    def find_spec(self, name, path, target=None):
+        if name == "evalwright.adapters.claude_code":
+            signal.raise_signal(int(sys.argv[1]))
+sys.meta_path.insert(0, Finder())
+runpy.run_module("evalwright.worker", run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize(("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+def test_a_signal_during_the_imports_ends_it_as_quietly(signum, code):
+    done = subprocess.run(
+        [sys.executable, "-c", SIGNALLED_EARLY, str(int(signum))],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (code, b"", b"")
+
+
+@pytest.mark.parametrize("flags", [(), ("--debug",)])
+def test_a_cut_off_context_is_one_line_with_nothing_of_it(ctx, short_tmp, flags):
+    with worker(ctx, short_tmp / "s", command=(*WORKER, *flags), cut_off=1) as process:
+        stderr = process.stderr.read().decode()
+        assert process.wait(30) == 1
+    first, *trace = stderr.splitlines()
+    assert first == "evalwright: worker ended: ValueError"
+    assert bool(trace) == bool(flags)
+    for private in (RUNNER_TOKEN, ctx.bridge_token, ctx.attempt_uid, str(ctx.home), short_tmp.name):
+        assert private not in stderr
 
 
 class FakeProgram:
@@ -784,6 +911,77 @@ def program(ctx, tmp_path) -> Iterator[FakeProgram]:
     program = FakeProgram(ctx, tmp_path)
     yield program
     end_harness(ctx, program.fifo)
+
+
+@pytest.mark.parametrize(("signum", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+def test_a_signal_while_the_harness_runs_stops_it_and_prints_nothing(
+    ctx, short_tmp, program, signum, code
+):
+    with (
+        fake_daemon(short_tmp / "s", saying(OK_LINE)),
+        worker(ctx, short_tmp / "s", program.path) as process,
+    ):
+        pgid = program.wait_until_ready()
+        process.send_signal(signum)
+        assert process.wait(30) == code
+        assert not group_exists(pgid)
+        assert process.stderr.read() == b""
+
+
+def test_a_harness_that_cannot_be_started_is_one_line_without_a_path(ctx, short_tmp, program):
+    path = program.path.replace(f":{BIN}:", ":")  # without the ``evalwright`` that launches it
+    assert shutil.which("claude", path=path) and not shutil.which("evalwright", path=path)
+    with (
+        fake_daemon(short_tmp / "s", saying(OK_LINE)),
+        worker(ctx, short_tmp / "s", path) as process,
+    ):
+        stderr = process.stderr.read().decode()
+        assert process.wait(30) == 1
+    assert stderr == ended_line("FileNotFoundError")
+    assert "/" not in stderr
+
+
+@contextlib.contextmanager
+def closed_stderr(kind: str) -> Iterator[dict]:
+    """Arguments for ``worker``: its stderr is closed, or is a pipe that nobody reads."""
+    if kind == "closed":
+        command = ("/bin/sh", "-c", 'exec "$@" 2>&-', "sh", *WORKER, "--debug")
+        yield {"command": command, "stdout": subprocess.DEVNULL}
+        return
+    reading, writing = os.pipe()
+    os.close(reading)
+    with open(writing, "wb") as unread:
+        yield {"command": (*WORKER, "--debug"), "stderr": unread}
+
+
+@pytest.mark.parametrize("kind", ["closed", "unread"])
+def test_a_closed_stderr_changes_nothing_after_a_signal(ctx, short_tmp, program, kind):
+    with (
+        closed_stderr(kind) as options,
+        fake_daemon(short_tmp / "s", saying(OK_LINE)),
+        worker(ctx, short_tmp / "s", program.path, **options) as process,
+    ):
+        pgid = program.wait_until_ready()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(30) == 143
+        assert not group_exists(pgid)
+
+
+@pytest.mark.parametrize("kind", ["closed", "unread"])
+def test_a_closed_stderr_changes_nothing_after_an_error(ctx, short_tmp, program, kind):
+    refusal = response(error={"code": int(ErrorCode.INVALID_STATE), "message": "refused"})
+
+    def answer(daemon, conn):
+        """Accept the first heartbeat and refuse the one that names the harness."""
+        conn.sendall(OK_LINE if len(daemon.requests) == 1 else refusal)
+
+    with (
+        closed_stderr(kind) as options,
+        fake_daemon(short_tmp / "s", answer),
+        worker(ctx, short_tmp / "s", program.path, **options) as process,
+    ):
+        assert process.wait(30) == 1
+        assert not group_exists(recorded_pgid(ctx))
 
 
 def test_a_sighup_stops_the_harness_when_nobody_reads_the_output(ctx, short_tmp, program):

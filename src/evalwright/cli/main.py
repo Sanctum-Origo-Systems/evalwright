@@ -125,7 +125,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             config, store, clock, drivers=drivers, after_call=after_call, harness=harness
         )
         spawner = ProcessSpawner(
-            partial(build_context, config=config, harness=harness), config.socket_path()
+            partial(build_context, config=config, harness=harness),
+            config.socket_path(),
+            debug=args.debug,
         )
         loop = SchedulerLoop(
             partial(
