@@ -397,7 +397,11 @@ class _RunFolder:
         """Remove the folder, or as much of it as possible, but not what has taken its place."""
         try:
             if self.is_the_same():
-                _remove_run_folder(self.path, clock)
+                try:
+                    _remove_run_folder(self.path, clock)
+                except KeyboardInterrupt:  # the command ignores later signals: once more is enough
+                    _remove_run_folder(self.path, clock)
+                    raise
         finally:
             os.close(self._fd)
 
@@ -655,15 +659,15 @@ class _Driver:
         )
         self.folder.check()
         handle = self.harness.start(spec)
-        self.costs.append(None)  # unknown until the run is collected
         try:
+            self.costs.append(None)  # unknown until the run is collected
             timed_out = not self._ends_in_time(handle)
+            if timed_out:
+                self.harness.cancel(handle)  # an interrupt can end it before it sends SIGKILL
         except BaseException:  # an interrupt too: no run may outlive its folder
             with suppress(Exception):  # it must not take the place of an interrupt
                 self.harness.cancel(handle)
             raise
-        if timed_out:
-            self.harness.cancel(handle)
 
         result = self.harness.collect(handle)
         self.costs[-1] = result.usage.cost_usd

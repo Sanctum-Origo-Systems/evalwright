@@ -186,7 +186,8 @@ class ClaudeCode:
         The caller has made ``work/tmp/`` and ``run/``, and ``run.mcp_config`` in it. Raises
         ``ValueError``, with nothing started, if that file is missing or the run can't be prepared,
         and ``RuntimeError``, with nothing spawned, if ``version`` does. If it fails or is
-        interrupted after that, it first ends what it has spawned.
+        interrupted after that, it first ends what it has spawned. What the launcher and the
+        harness write to stderr goes nowhere.
         """
         # Imported late: claude_config itself imports this module, for `command`.
         from evalwright.adapters import claude_config
@@ -215,6 +216,8 @@ class ClaudeCode:
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=stdout,
+                    # Not this process's own: the text can hold an account name or a path.
+                    stderr=subprocess.DEVNULL,
                 )
             self._wait_for_pgid(process, pgid_file)
             group = _ProcessGroup(process, self._clock, self._sleep)

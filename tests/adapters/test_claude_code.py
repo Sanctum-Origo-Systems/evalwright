@@ -334,8 +334,9 @@ def test_start_spawns_exactly_what_claude_config_gives(run, launched):
     assert process.kwargs["env"] == expected_env
     assert process.kwargs["cwd"] == run.task_dir / "work"
     assert process.kwargs["stdin"] == subprocess.DEVNULL
+    assert process.kwargs["stderr"] == subprocess.DEVNULL
     assert (run.task_dir / "run/harness.jsonl").read_bytes() == b"a line\n"
-    assert set(process.kwargs) == {"env", "cwd", "stdin", "stdout"}
+    assert set(process.kwargs) == {"env", "cwd", "stdin", "stdout", "stderr"}
 
     settings = render_settings(run.task_dir, HOME, run.allowed_tools, run.sandbox)
     assert (run.task_dir / "run/settings.json").read_bytes() == settings
@@ -641,6 +642,14 @@ def test_a_launcher_that_ends_without_a_group_is_an_error(run, printed, tmp_path
     path = f"{_program(tmp_path / 'bin', text)}:{os.defpath}"
     with pytest.raises(RuntimeError, match=f"exited with {code} and recorded no group"):
         ClaudeCode(HOME, {"PATH": path}, SystemClock()).start(run)
+
+
+def test_what_the_harness_writes_to_stderr_goes_nowhere(child, run, capfd):
+    text = "The quick brown fox"
+    process = child(f"print('an event', flush=True)\nprint({text!r}, file=sys.stderr, flush=True)")
+    process.exit(0)
+    assert capfd.readouterr() == ("", "")
+    assert (run.task_dir / "run/harness.jsonl").read_text() == "an event\n"
 
 
 @pytest.mark.parametrize("code", [0, 7])
