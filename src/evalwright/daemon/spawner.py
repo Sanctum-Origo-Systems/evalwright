@@ -30,7 +30,7 @@ class ProcessSpawner:
     """Starts ``python -m evalwright.worker`` as a plain child, in the daemon's process group.
 
     The worker gets its context on stdin, the runner token included, which goes nowhere else.
-    ``popen`` is for tests.
+    With ``debug``, a worker that ends early prints its stack trace too. ``popen`` is for tests.
     """
 
     def __init__(
@@ -38,10 +38,13 @@ class ProcessSpawner:
         build_context: ContextBuilder,
         socket_path: Path,
         *,
+        debug: bool = False,
         popen: Callable[..., subprocess.Popen] = subprocess.Popen,
     ) -> None:
         self._build_context = build_context
         self._socket_path = socket_path
+        # An argument, not a variable, so that the harness never sees it.
+        self._argv = [sys.executable, "-m", "evalwright.worker", *(["--debug"] if debug else [])]
         self._popen = popen
         # The runners started here, by PID, until they're seen to have ended. Until then nobody
         # reaps them, so their PIDs aren't reused.
@@ -56,9 +59,7 @@ class ProcessSpawner:
         self._runners = {pid: one for pid, one in self._runners.items() if one.poll() is None}
         ctx = self._build_context(task, attempt, runner_token, bridge_token)
         data = write_context(ctx, self._socket_path)
-        runner = self._popen(
-            [sys.executable, "-m", "evalwright.worker"], stdin=subprocess.PIPE, env=_runner_env()
-        )
+        runner = self._popen(self._argv, stdin=subprocess.PIPE, env=_runner_env())
         try:
             # A pipe may hold less than the context, so writing here could block the daemon.
             threading.Thread(target=_write, args=(runner.stdin, data), daemon=True).start()

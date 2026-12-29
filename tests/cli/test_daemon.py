@@ -33,6 +33,7 @@ from evalwright.config.load import load
 from evalwright.config.schema import PROVIDER_SWITCHES
 from evalwright.core.clock import SystemClock
 from evalwright.daemon import rpc
+from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.server import Daemon
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
@@ -248,6 +249,19 @@ def test_debug_adds_the_stack_trace_in_both_positions(short_tmp, capsys, debug_f
     err = capsys.readouterr().err
     assert "Traceback" in err
     assert err.splitlines()[-1].startswith("evalwright: config: ")
+
+
+@pytest.mark.parametrize(("flags", "debug"), [([], False), (["--debug"], True)])
+def test_debug_is_passed_on_to_the_workers(short_tmp, monkeypatch, flags, debug):
+    passed = []
+
+    def spawner(*args, **options):
+        passed.append(options)
+        raise DaemonStartError("this is all the test needs")
+
+    monkeypatch.setattr(main_module, "ProcessSpawner", spawner)
+    assert main([*flags, *FOREGROUND, "--home", str(short_tmp)]) == 1
+    assert passed == [{"debug": debug}]
 
 
 def test_global_flags_parse_alike_before_and_after_the_command():
