@@ -18,7 +18,7 @@ from functools import partial
 from evalwright.adapters.claude_code import env_outside_a_run
 from evalwright.adapters.redact import redact
 from evalwright.cli import tasks
-from evalwright.cli.text import MAX_COLUMNS, columns, fitting, one_line
+from evalwright.cli.text import CUT, MAX_COLUMNS, columns, fitting, one_line, shorten
 from evalwright.config.load import Config, load
 from evalwright.doctor.checks import CHECKS, CheckResult, DoctorContext, Status
 from evalwright.security.keystore import KeyStore
@@ -31,7 +31,6 @@ PROGRAM_SECONDS = 10.0
 MAX_OUTPUT = 1024 * 1024
 """How many bytes a program that a check runs may print, on stdout and stderr together."""
 
-_CUT = "..."
 _SHORTEST_PATH = 12  # columns. With them, a line still has room for what is wrong with the path.
 
 
@@ -173,17 +172,9 @@ def _line(result: CheckResult, paths: Iterable[str]) -> str:
             excess = columns(line) - MAX_COLUMNS
             if excess <= 0:
                 return line
-            shown = _shorten(path, max(columns(path) - excess, _SHORTEST_PATH))
+            shown = shorten(path, max(columns(path) - excess, _SHORTEST_PATH))
             line = line[:start] + shown + line[start + len(path) :]
             end = start + len(shown)
     if columns(line) > MAX_COLUMNS:
-        line = line[: fitting(line, MAX_COLUMNS - len(_CUT))] + _CUT
+        line = line[: fitting(line, MAX_COLUMNS - len(CUT))] + CUT
     return line
-
-
-def _shorten(path: str, limit: int) -> str:
-    """``path`` in ``limit`` columns, without its middle. More is left of its end: the name."""
-    room = limit - len(_CUT)
-    head = room // 3
-    tail = fitting(path[::-1], room - head)
-    return path[: fitting(path, head)] + _CUT + path[len(path) - tail :]

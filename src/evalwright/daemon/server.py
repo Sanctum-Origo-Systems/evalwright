@@ -5,8 +5,9 @@ protocol. This module joins them, looks up tokens and writes the ``refused`` aud
 ``rpc.py``, which has no store, and handles ``worker.heartbeat`` and ``worker.report_status``.
 What ``worker.finish`` does is in ``finalize.py``, and what ``task.add``, ``task.cancel`` and
 ``task.pin`` do in ``tasks.py``. What ``task.list`` and ``task.show`` return is in
-``task_views.py``, and what ``gate.list`` and ``gate.decide`` do in ``gates.py``. The checks of
-``doctor.daemon`` are in ``doctor.py``.
+``task_views.py``, and what ``gate.list`` and ``gate.decide`` do in ``gates.py``. What
+``clean.plan`` and ``clean.run`` return is in ``cleaning.py``. The checks of ``doctor.daemon`` are
+in ``doctor.py``.
 """
 
 import contextlib
@@ -25,6 +26,7 @@ from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode
 from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
+from evalwright.daemon.cleaning import plan_clean, run_clean
 from evalwright.daemon.doctor import DaemonContext, run_checks
 from evalwright.daemon.finalize import finalize
 from evalwright.daemon.gates import decide_gate, list_gates, verify_decided
@@ -37,6 +39,7 @@ from evalwright.daemon.task_views import list_tasks, show_task, shown_task_id
 from evalwright.daemon.tasks import add_task, cancel_task, pin_task
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.registry import DRIVERS
+from evalwright.retention.sweep import Sweep
 from evalwright.store import db
 from evalwright.store.base import Store
 from evalwright.store.repo import SqliteStore, append_audit, transaction
@@ -68,8 +71,8 @@ class Daemon:
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
     opened it, so tokens are looked up, tasks added, read, cancelled and pinned, gates listed and
-    decided, leases extended, attempts finished and audit rows written through connections of their
-    own to ``config.db_path()``, whose schema must already be migrated.
+    decided, old files deleted, leases extended, attempts finished and audit rows written through
+    connections of their own to ``config.db_path()``, whose schema must already be migrated.
 
     ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
@@ -80,6 +83,9 @@ class Daemon:
 
     ``harness`` is what the tasks run in. With it, the answer to a ``daemon.ping`` that names an
     ``endpoint`` also has what a self-test of that endpoint must have run with to count here.
+
+    ``sweep`` is what ``clean.plan`` and ``clean.run`` use, by default one with this ``config`` and
+    ``clock``. A home needs a single one: only then does a sweep wait for the one before it.
 
     ``statuses`` holds each attempt's latest ``worker.report_status`` text, by attempt ID and
     exactly as sent. It is kept nowhere else, and only until ``drop_ended_statuses`` finds that the
@@ -97,6 +103,7 @@ class Daemon:
         after_call: Callable[[str], None] | None = None,
         doctor: DaemonContext | None = None,
         harness: Harness | None = None,
+        sweep: Sweep | None = None,
     ) -> None:
         self._config = config
         self._store = store
@@ -106,6 +113,7 @@ class Daemon:
         self._after_call = after_call
         self._doctor = doctor or DaemonContext(db_path=config.db_path(), pid=os.getpid())
         self._harness = harness
+        self._sweep = sweep or Sweep(config, clock)
         self.statuses: dict[int, str] = {}
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()  # those being served; guarded by _lock
@@ -135,6 +143,8 @@ class Daemon:
                 # Not in __init__: the registry is shared by the whole process, so only a daemon
                 # that got the socket may put its own handlers there.
                 for method, handler in (
+                    ("clean.plan", self._plan_clean),
+                    ("clean.run", self._run_clean),
                     ("daemon.ping", self._ping),
                     ("doctor.daemon", self._run_doctor),
                     ("gate.decide", self._decide_gate),
@@ -302,6 +312,14 @@ class Daemon:
             expected = expected_settings(self._config, self._harness, params["endpoint"])
             answer["selftest"] = expected
         return answer
+
+    def _plan_clean(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            return plan_clean(conn, self._sweep, params)
+
+    def _run_clean(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            return run_clean(conn, self._sweep, params)
 
     def _run_doctor(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         return run_checks(self._doctor)
