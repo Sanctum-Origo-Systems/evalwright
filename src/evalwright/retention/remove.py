@@ -17,8 +17,13 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
-def remove_entry(parent: Path, name: str, *, give_up: Callable[[], bool] = lambda: False) -> None:
+def remove_entry(
+    parent: Path | int, name: str, *, give_up: Callable[[], bool] = lambda: False
+) -> None:
     """Remove the entry ``name`` of the folder ``parent``, a symlink as itself.
+
+    ``parent`` can be the descriptor of an open folder, which stays open. Of a path, only the last
+    part is checked not to be a symlink.
 
     A missing entry is fine. A call that was killed halfway leaves a smaller entry with the same
     name, and the next call removes the rest.
@@ -38,8 +43,10 @@ def remove_entry(parent: Path, name: str, *, give_up: Callable[[], bool] = lambd
         raise error
 
 
-def size_of(parent: Path, name: str) -> int:
+def size_of(parent: Path | int, name: str) -> int:
     """The bytes on disk of the entry ``name`` of the folder ``parent`` and of all that is in it.
+
+    ``parent`` is as in ``remove_entry``.
 
     Follows no link. A missing entry is 0, and so is what vanishes or can't be read. If a folder is
     moved during the walk, what wasn't counted by then can be left out.
@@ -198,12 +205,14 @@ def _check_name(name: str) -> None:
         raise ValueError(f"not a plain file name: {name!r}")
 
 
-def _open(path: Path | str, parent: int | None = None) -> int:
+def _open(path: Path | str | int, parent: int | None = None) -> int:
+    if isinstance(path, int):  # a folder that is open already: open it once more
+        path, parent = ".", path
     return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
 
 
 @contextmanager
-def _open_folder(path: Path | str, parent: int | None = None) -> Iterator[int]:
+def _open_folder(path: Path | str | int, parent: int | None = None) -> Iterator[int]:
     fd = _open(path, parent)
     try:
         yield fd
