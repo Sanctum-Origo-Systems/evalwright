@@ -11,15 +11,20 @@ from functools import partial
 from pathlib import Path
 
 from evalwright.adapters.base import Harness
+from evalwright.adapters.claude_settings import needs_sandbox
+from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
+from evalwright.core.types import Task
 from evalwright.daemon.leases import Spawner
 from evalwright.daemon.listener import _lock
 from evalwright.daemon.log import log
-from evalwright.daemon.preflight import Preflight, fetch_source, no_git_in_work, selftest_present
+from evalwright.daemon.preflight import Preflight, fetch_source, no_git_in_work
 from evalwright.daemon.scheduler import Scheduler
+from evalwright.daemon.selftests import SelfTestKey, endpoint_sha256, latest_passed
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.registry import DRIVERS
+from evalwright.security.endpoints import Endpoint, allows, choose, endpoints
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
@@ -105,6 +110,47 @@ class SchedulerLoop:
             self._lock_fd = _lock(self._db_path)
 
 
+class EndpointChooser:
+    """Picks the endpoint of each task from those of ``config``, by the self-tests in ``store``.
+
+    Its public methods are the arguments of ``Scheduler`` with the same names.
+    """
+
+    def __init__(self, config: Config, store: SqliteStore, harness: Harness) -> None:
+        self._endpoints = endpoints(config)
+        self._store = store
+        self._harness = harness
+        self._tested_version: str | None = None
+
+    def choose_endpoint(self, task: Task) -> str:
+        """The ID of the endpoint for the task. Raises what ``choose`` does."""
+        passed = partial(self._passed, task.class_)
+        return choose(self._endpoints, task.label, task.class_, passed).id
+
+    def endpoint_allows(self, endpoint_id: str, task: Task) -> bool:
+        """Whether the endpoint allows the task's label and class. It reads no database."""
+        return any(
+            endpoint.id == endpoint_id and allows(endpoint, task.label, task.class_)
+            for endpoint in self._endpoints
+        )
+
+    def tested_version(self) -> str | None:
+        """The harness version of the last self-test that was looked up.
+
+        Right after a ``choose_endpoint`` that returned, that self-test is the chosen endpoint's.
+        """
+        return self._tested_version
+
+    def _passed(self, class_: str, endpoint: Endpoint) -> bool:
+        """Whether the newest self-test passed for what a task of the class would run with."""
+        tools = class_spec(class_).allowed_tools
+        policy_hash = self._harness.policy_hash(tools, needs_sandbox(tools))
+        version = self._tested_version = self._harness.version()
+        settings = endpoint_sha256(endpoint.harness, endpoint.env)
+        key = SelfTestKey(endpoint.id, version, policy_hash, endpoint.auth, settings)
+        return latest_passed(self._store, key)
+
+
 @contextmanager
 def open_scheduler(
     config: Config,
@@ -116,26 +162,23 @@ def open_scheduler(
 ) -> Iterator[Scheduler]:
     """A ``Scheduler`` on a database connection of its own, which is closed when the block ends.
 
-    Tasks run on the first endpoint of ``config``, which must have one, and in ``harness``.
+    Tasks run in ``harness``, each on the endpoint of ``config`` that an ``EndpointChooser`` picks.
     ``drivers`` fetch their sources. Until a fetch returns, no other task starts and no lease
     expires, so a driver must limit its own fetch time.
     """
-    endpoint = config.data["endpoints"][0]
     with closing(db.connect(config.db_path())) as conn:
-        store = SqliteStore(conn, clock)
-        checks = [
-            partial(selftest_present, store=store, endpoint=endpoint, harness=harness),
-            partial(fetch_source, drivers=drivers),
-            no_git_in_work,
-        ]
+        chooser = EndpointChooser(config, SqliteStore(conn, clock), harness)
+        checks = [partial(fetch_source, drivers=drivers), no_git_in_work]
         yield Scheduler(
             conn,
             clock,
             config,
             Preflight(checks),
             spawner,
-            endpoint=endpoint["id"],
+            choose_endpoint=chooser.choose_endpoint,
+            endpoint_allows=chooser.endpoint_allows,
             harness=harness.name,
             harness_version=harness.version,
+            tested_version=chooser.tested_version,
             rng=secrets.token_bytes,
         )

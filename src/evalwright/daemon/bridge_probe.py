@@ -192,7 +192,7 @@ def _start_attempt(conn: sqlite3.Connection, clock: Clock, config: Config) -> _A
     """Add a task and let the scheduler start it, with its lease and tokens but no process."""
     SqliteStore(conn, clock).insert_task(
         owner="user",
-        class_="selftest",
+        class_="research",  # any class that loads: no harness runs
         template="selftest",
         spec_path="spec.md",
         spec_sha256=hashlib.sha256(b"").hexdigest(),
@@ -205,7 +205,8 @@ def _start_attempt(conn: sqlite3.Connection, clock: Clock, config: Config) -> _A
         config,
         Preflight([]),
         spawner,
-        endpoint="selftest",
+        choose_endpoint=lambda task: "selftest",
+        endpoint_allows=lambda endpoint, task: True,
         harness="selftest",
         harness_version=lambda: "0",
         rng=secrets.token_bytes,

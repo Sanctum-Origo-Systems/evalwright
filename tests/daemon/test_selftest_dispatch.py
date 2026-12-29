@@ -7,7 +7,6 @@ clock and the start of the runner's process are fake.
 import hashlib
 import json
 from contextlib import closing
-from functools import partial
 
 import pytest
 from task_daemon import NOW, serve
@@ -21,7 +20,8 @@ from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel, TaskState
 from evalwright.daemon import context, selftests
 from evalwright.daemon.leases import FakeSpawner
-from evalwright.daemon.preflight import Preflight, SelfTestCheck, selftest_present
+from evalwright.daemon.loop import EndpointChooser
+from evalwright.daemon.preflight import Preflight
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.daemon.selftests import SelfTestKey, record_sandbox_off
 from evalwright.store import db
@@ -76,19 +76,19 @@ class World:
         self.spawner = FakeSpawner(self.clock)
         [endpoint] = daemon.config.data["endpoints"]
         self.settings = selftests.endpoint_sha256(endpoint["harness"], endpoint.get("env", {}))
-        self.check = partial(
-            selftest_present, store=self.store, endpoint=endpoint, harness=self.harness
-        )
+        self.chooser = EndpointChooser(daemon.config, self.store, self.harness)
         calls = iter(range(1, 1000))
         self.scheduler = Scheduler(
             self.conn,
             self.clock,
             daemon.config,
-            Preflight([self.check]),
+            Preflight([]),
             self.spawner,
-            endpoint=endpoint["id"],
+            choose_endpoint=self.chooser.choose_endpoint,
+            endpoint_allows=self.chooser.endpoint_allows,
             harness=self.harness.name,
             harness_version=self.harness.version,
+            tested_version=self.chooser.tested_version,
             rng=lambda size: hashlib.shake_256(str(next(calls)).encode()).digest(size),
         )
 
@@ -197,17 +197,17 @@ def test_a_task_without_a_self_test_fails_for_good(world):
     assert_refused(world)
 
 
-def test_the_error_says_what_to_do_and_a_pass_is_a_passed_check(world):
+def test_the_error_says_what_to_do_and_a_pass_gives_the_endpoint_and_the_version(world):
     task = world.dispatch(PARSED_ONLY)
     with pytest.raises(EvalwrightError) as caught:
-        world.check(task, world.home)
+        world.chooser.choose_endpoint(task)
     assert caught.value.code is ErrorCode.SELFTEST_REQUIRED
-    hint = "run evalwright doctor --live"
+    hint = "run: evalwright doctor --live --endpoint claude-max"
     assert caught.value.data == {"check": "selftest_present", "hint": hint}
 
     world.passes(world.key(PARSED_ONLY, sandbox=False))
-    passed = SelfTestCheck(True, "selftest_present", "", VERSION)
-    assert world.check(task, world.home) == passed
+    assert world.chooser.choose_endpoint(task) == "claude-max"
+    assert world.chooser.tested_version() == VERSION
 
 
 def test_a_newer_sandbox_off_takes_a_pass_away(world):
