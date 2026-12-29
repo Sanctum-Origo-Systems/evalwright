@@ -14,10 +14,11 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from functools import partial
 from pathlib import Path
-from typing import NoReturn
+from types import FrameType
+from typing import NoReturn, TextIO
 
 from evalwright import API_VERSION, SCHEMA_VERSION, __version__
 from evalwright.adapters.base import Harness, SelfTestReport
@@ -79,6 +80,14 @@ _PING_WAIT_S = 5  # for the daemon to answer doctor
 
 class _UsageError(Exception):
     """The arguments don't fit each other or the config. The message is one line."""
+
+
+class _StoppedError(Exception):
+    """SIGTERM or SIGHUP ended the command, after its clean-up."""
+
+    def __init__(self, signum: signal.Signals) -> None:
+        super().__init__(f"stopped by {signum.name}: run the command again to start over")
+        self.exit_code = 128 + signum
 
 
 def _versions() -> dict[str, object]:
@@ -228,7 +237,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.live:
         if args.only is not None:
             raise _UsageError("--only does not work with --live: leave one of them out")
-        return _self_test(args)
+        with _stop_signals_interrupt():
+            return _self_test(args)
     if args.endpoint is not None:
         raise _UsageError("--endpoint only works with --live: add --live, or leave it out")
     if args.only is not None and args.only not in doctor.CHECKS:
@@ -258,7 +268,7 @@ def _self_test(args: argparse.Namespace) -> int:
 
     all_passed = True
     # Opened first: a self-test costs money, so there must be a place for its result.
-    with closing(_open_database(config.db_path())) as conn:
+    with closing(_open_database(config.db_path())) as conn, _json_document(args.json) as document:
         store = SqliteStore(conn, args.clock)
         for number, (tools, names) in enumerate(classes.items()):
             sandbox = needs_sandbox(tools)
@@ -267,7 +277,7 @@ def _self_test(args: argparse.Namespace) -> int:
             if number == 0:
                 # A stdout that is broken doesn't stop the results from being stored.
                 with suppress(Exception):
-                    _print_cost(endpoint["id"], runs)
+                    _print_cost(endpoint["id"], runs, sys.stderr if args.json else sys.stdout)
             report = harness.self_test(args.home, tools, sandbox)
             # Before anything is printed: that may block, and a failure may be stored meanwhile.
             after = _newest_id(store) if report.passed else None  # a failure is always stored
@@ -281,7 +291,10 @@ def _self_test(args: argparse.Namespace) -> int:
             )
             try:
                 # Before the row too: the runs are paid, so their result must be seen.
-                _print_probes(", ".join(names), report)
+                if args.json:
+                    document.append(_as_json(names, report))
+                else:
+                    _print_probes(", ".join(names), report)
             finally:
                 _store_result(store, key, report, after=after, home=args.home, wait=args.wait)
             all_passed = all_passed and report.passed
@@ -354,10 +367,10 @@ def _check_login(home: Path, endpoint: Mapping[str, object]) -> None:
         )
 
 
-def _print_cost(endpoint_id: str, runs: int) -> None:
+def _print_cost(endpoint_id: str, runs: int, file: TextIO) -> None:
     """Say what is about to be paid for. It's fewer runs if the self-test ends early."""
     line = f"endpoint {endpoint_id}: up to {runs} harness runs, which use quota or cost money"
-    print(_one_line(line), flush=True)
+    print(_one_line(line), file=file, flush=True)
 
 
 def _newest_id(store: SqliteStore) -> int | Exception:
@@ -426,9 +439,40 @@ def _version(harness: Harness) -> str:
 
 def _print_probes(classes: str, report: SelfTestReport) -> None:
     """Print one line per probe: the classes it is for, its name and whether it held."""
-    for probe in json.loads(report.report)["probes"]:
-        result = "held" if probe["held"] else f"FAILED ({probe['reason']})"
-        print(_one_line(f"{classes}: {probe['name']}: {result}"), flush=True)
+    for name, result in _results(report):
+        print(_one_line(f"{classes}: {name}: {result}"), flush=True)
+
+
+def _results(report: SelfTestReport) -> list[tuple[str, str]]:
+    """The name of each probe, and whether it held."""
+    return [
+        (probe["name"], "held" if probe["held"] else f"FAILED ({probe['reason']})")
+        for probe in json.loads(report.report)["probes"]
+    ]
+
+
+def _as_json(classes: Sequence[str], report: SelfTestReport) -> dict[str, object]:
+    """What ``--json`` prints for one self-test."""
+    return {
+        "classes": list(classes),
+        "passed": report.passed,
+        "cost_usd": report.cost_usd,
+        "probes": [{"name": name, "result": result} for name, result in _results(report)],
+    }
+
+
+@contextmanager
+def _json_document(wanted: bool) -> Iterator[list[dict[str, object]]]:
+    """Yield a list for the self-tests, and print it as one document when the block ends.
+
+    Also if an error or a signal ends it, but not without a self-test: their runs are paid.
+    """
+    done: list[dict[str, object]] = []
+    try:
+        yield done
+    finally:
+        if wanted and done:
+            print(json.dumps({"selftests": done}, sort_keys=True), flush=True)
 
 
 def _print_cause(report: EndedReport, *, debug: bool) -> None:
@@ -493,10 +537,57 @@ def _on_stop_signals(stop: Callable[[], None]) -> Iterator[socket.socket]:
                 signal.signal(signum, handler)
 
 
+@contextmanager
+def _stop_signals_interrupt() -> Iterator[None]:
+    """Make SIGTERM and SIGHUP raise ``KeyboardInterrupt`` in the block, as SIGINT does.
+
+    So all three run the same clean-up. After it, ``_StoppedError`` leaves the block for SIGTERM
+    and SIGHUP. Only the first signal counts. Later ones do nothing, also after the block: only the
+    exit of the process is left then. A signal that is ignored, as under ``nohup``, stays so.
+    """
+    received: list[signal.Signals] = []
+
+    def interrupt(signum: int, frame: FrameType | None) -> None:
+        if not received:
+            received.append(signal.Signals(signum))
+            raise KeyboardInterrupt
+
+    before = {signum: signal.getsignal(signum) for signum in STOP_SIGNALS}
+    before = {signum: old for signum, old in before.items() if old != signal.SIG_IGN}
+    try:
+        for signum in before:
+            signal.signal(signum, interrupt)
+        yield
+    finally:
+        for signum, old in before.items():
+            signal.signal(signum, signal.SIG_IGN if received else old)
+        if received and received[0] != signal.SIGINT:
+            raise _StoppedError(received[0])
+
+
+@contextmanager
+def _terminal_may_be_gone() -> Iterator[None]:
+    """Let no failed write to stdout or stderr get out of the block, or fail again at exit.
+
+    SIGHUP often means that the terminal was closed. The error would replace the exit code.
+    """
+    with suppress(OSError):
+        yield
+    for stream in filter(None, (sys.stdout, sys.stderr)):  # None if closed before the start
+        try:
+            stream.flush()
+        except OSError:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, stream.fileno())
+            os.close(devnull)
+
+
 def _failure(error: Exception | KeyboardInterrupt) -> tuple[int, str]:
     """The exit code for an error, and what to print: what failed, then a hint."""
     if isinstance(error, KeyboardInterrupt):
         return 1, "cancelled: run the command again to start over"
+    if isinstance(error, _StoppedError):
+        return error.exit_code, str(error)
     if isinstance(error, EvalwrightError):
         message = error.message or error.code.name
         hint = (error.data or {}).get("hint")
@@ -691,10 +782,11 @@ def main(
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.
     except (Exception, KeyboardInterrupt) as error:
-        if args.debug:
-            _print_trace(error)
         code, message = _failure(error)
-        print(f"evalwright: {_one_line(message)}", file=sys.stderr)
+        with _terminal_may_be_gone() if isinstance(error, _StoppedError) else nullcontext():
+            if args.debug:
+                _print_trace(error)
+            print(f"evalwright: {_one_line(message)}", file=sys.stderr)
         return code
 
 

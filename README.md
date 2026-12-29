@@ -132,7 +132,7 @@ after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
 |---|---|---|
 | `SELFTEST_REQUIRED` | No passed self-test for this version of Claude Code and these settings. Not retried. | Run `evalwright doctor --live`, then add the task again. |
 | `PREFLIGHT_FAILED` | A check before the run failed, such as the login to the host. Not retried. | Do what `fail_reason` says, then add the task again. |
-| `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error in the daemon's terminal and at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
+| `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
 | `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `artifact_unsafe` | A draft file was a link, not a regular file or over 1 MiB, so it wasn't kept. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `timeout` | The run was stopped at the time limit, 45 minutes by default. Not retried. | Add the task again. If that fails too, the change may be too large for one review. |

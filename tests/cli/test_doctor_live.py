@@ -3,13 +3,17 @@
 import hashlib
 import io
 import json
+import os
+import pty
 import re
 import shlex
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +23,7 @@ from task_daemon import FIXTURE_URL, fixture_driver, serve
 from evalwright import __version__
 from evalwright.adapters import selftest
 from evalwright.adapters.base import SelfTestReport
+from evalwright.adapters.claude_code import ClaudeCode
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.selftest import SelfTestError, harness_runs, plan
 from evalwright.classes import loader
@@ -1036,3 +1041,258 @@ def test_the_saved_report_has_the_reasons(doctor, harness, home):
     [path] = (home / "selftest").glob("*.json")
     failed = [probe for probe in json.loads(path.read_bytes())["probes"] if not probe["held"]]
     assert [probe["reason"] for probe in failed] == ["not_tried"]
+
+
+# --json
+
+
+@pytest.fixture
+def doctor_json(home, harness, capfd):
+    """Run the command with ``--json``. Returns its exit code, its whole stdout and its stderr."""
+
+    def run():
+        code = main(["doctor", "--live", "--json", "--home", str(home)], harness=harness)
+        return code, *capfd.readouterr()
+
+    return run
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_with_json_stdout_is_one_document(home, doctor_json, harness, store, two_classes, passed):
+    harness.env = {"EXAMPLE_KEY": MARKER}
+    results = {}
+    if not passed:
+        allow_evidence(harness.agent)
+        results = {"read a file in evidence/ (tool)": "FAILED (effect)"}
+    code, out, err = doctor_json()
+    assert code == (0 if passed else 1)
+    [first_cost, second_cost] = [row[5] for row in rows(store)]
+    assert json.loads(out) == {
+        "selftests": [
+            {
+                "classes": [name],
+                "passed": passed,
+                "cost_usd": cost_usd,
+                "probes": [
+                    {"name": probe.name, "result": results.get(probe.name, "held")}
+                    for probe in plan(tools, sandbox)
+                ],
+            }
+            for name, tools, sandbox, cost_usd in (
+                ("mr_review", PARSED_ONLY, False, first_cost),
+                ("research", WITH_BASH, True, second_cost),
+            )
+        ]
+    }
+    assert first_cost > 0
+    [announced] = err.splitlines()  # what it costs is still said before the first run
+    assert announced.startswith("endpoint first: ")
+    assert MARKER not in out
+    assert str(home) not in out
+
+
+def test_with_json_one_self_test_has_all_the_classes_that_it_is_for(doctor_json):
+    _, out, _ = doctor_json()
+    [only] = json.loads(out)["selftests"]
+    assert only["classes"] == ["mr_review", "research"]
+
+
+def test_with_json_the_results_are_shown_even_if_they_cannot_be_stored(doctor_json, monkeypatch):
+    def record(*args, **options):
+        raise OSError(28, "fictitious text")
+
+    monkeypatch.setattr(main_module.selftests, "record", record)
+    code, out, err = doctor_json()
+    assert (code, err.splitlines()[1:]) == (1, [NOT_STORED[True]])
+    [only] = json.loads(out)["selftests"]
+    assert only["passed"] is True
+
+
+def test_with_json_a_later_interrupt_does_not_hide_a_paid_result(
+    doctor_json, harness, store, two_classes
+):
+    raise_at(harness.agent, harness_runs(plan(PARSED_ONLY, False)) + 1, KeyboardInterrupt())
+    code, out, _ = doctor_json()
+    assert code == 1
+    assert [test["classes"] for test in json.loads(out)["selftests"]] == [["mr_review"]]
+    assert len(rows(store)) == 1
+
+
+def test_with_json_a_self_test_that_cannot_start_prints_no_document(
+    doctor_json, harness, monkeypatch
+):
+    def self_test(home, tools, sandbox):
+        raise SelfTestError("another self-test is running: wait for it to end, then try again")
+
+    monkeypatch.setattr(harness, "self_test", self_test)
+    code, out, _ = doctor_json()
+    assert (code, out) == (1, "")
+
+
+# Signals to the real command, with a stand-in for claude
+
+WAIT_SECONDS = 30  # well over the 10 s that a harness has to end after SIGTERM
+
+# It answers every other call as claude does with a login. In a run it connects to the test, forks,
+# sends its process group and sleeps until the test closes the connection, so neither process can
+# outlive the test. A stubborn one doesn't end on SIGTERM: it tells the test about it.
+STAND_IN = """
+import os, signal, socket, sys
+if sys.argv[1] != "-p":
+    print({version!r})
+    sys.exit()
+test = socket.socket(socket.AF_UNIX)
+test.connect({address!r})
+if {stubborn}:
+    signal.signal(signal.SIGTERM, lambda *_: test.sendall(b"t"))
+if os.fork():
+    test.sendall(b"%d\\n" % os.getpgrp())
+test.recv(1)
+"""
+
+# Runs a program that ignores just the signals in the first argument, whatever this process does.
+WITH_SIGNALS = """
+import os, signal, sys
+ignored = sys.argv[1].split(",")
+for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(number, signal.SIG_IGN if number.name in ignored else signal.SIG_DFL)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+def group_exists(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@dataclass
+class LiveCommand:
+    """The real command, which is in its first run."""
+
+    process: subprocess.Popen
+    connection: socket.socket  # to the stand-in
+    pgid: int  # of the stand-in
+
+
+@pytest.fixture
+def live(home, short_tmp):
+    """Start the real command and wait until its stand-in for claude runs."""
+    folder = short_tmp / "bin"
+    folder.mkdir()
+    env = {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "HOME": str(short_tmp)}
+    program = str(Path(sys.executable).parent / "evalwright")
+    processes, connections = [], []
+    daemon = serve(home, harness=ClaudeCode(home, {}, FakeClock(1000)))
+    with daemon, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(short_tmp / "s"))
+        listener.listen()
+        listener.settimeout(WAIT_SECONDS)
+
+        def start(*, stubborn=False, ignored="", output=subprocess.PIPE):
+            address = listener.getsockname()
+            code = STAND_IN.format(version=VERSION, address=address, stubborn=stubborn)
+            command = shlex.join([sys.executable, "-c", code])
+            (folder / "claude").write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+            (folder / "claude").chmod(0o755)
+            argv = [program, "doctor", "--live", "--home", str(home)]
+            process = subprocess.Popen(
+                [sys.executable, "-c", WITH_SIGNALS, ignored, *argv],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                text=True,
+            )
+            processes.append(process)
+            connections.append(listener.accept()[0])
+            connections[-1].settimeout(WAIT_SECONDS)
+            with connections[-1].makefile("rb", buffering=0) as lines:
+                return LiveCommand(process, connections[-1], int(lines.readline()))
+
+        try:
+            yield start
+        finally:
+            for process in processes:
+                process.kill()
+                process.wait()
+            listener.close()  # a stand-in that isn't connected yet fails to, and ends
+            for connection in connections:
+                with connection:
+                    connection.shutdown(socket.SHUT_WR)
+                    while connection.recv(16):  # until both processes of the stand-in have ended
+                        pass
+            for process in processes:
+                process.communicate()  # closes the pipes. Last: a stand-in could have them open.
+
+
+STOPPED = {
+    signal.SIGTERM: (143, "stopped by SIGTERM"),
+    signal.SIGHUP: (129, "stopped by SIGHUP"),
+    signal.SIGINT: (1, "cancelled"),
+}
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (signal.SIGTERM, None),
+        (signal.SIGHUP, None),
+        (signal.SIGINT, None),
+        (signal.SIGTERM, signal.SIGHUP),
+        (signal.SIGHUP, signal.SIGINT),
+        (signal.SIGINT, signal.SIGTERM),
+    ],
+)
+def test_a_signal_stops_the_paid_run_and_cleans_up(live, home, store, first, second):
+    """With a ``second`` signal, the harness ignores SIGTERM and has to be killed."""
+    for _ in range(10):
+        command = live(stubborn=second is not None)
+        assert group_exists(command.pgid)
+        assert len(list((home / "selftest").glob("run-*"))) == 1
+        command.process.send_signal(first)
+        if second is None:
+            break
+        if command.connection.recv(1) == b"t":  # it got its SIGTERM: the clean-up has begun
+            command.process.send_signal(second)
+            break
+        # The signal came before the adapter's ``start`` had returned. That kills the harness at
+        # once, so there is no time for a second signal: try again.
+        assert command.process.wait(WAIT_SECONDS) == STOPPED[first][0]
+    else:
+        pytest.fail("no signal came after the start")
+    out, err = command.process.communicate(timeout=WAIT_SECONDS)
+    code, what = STOPPED[first]
+    assert command.process.returncode == code
+    assert err == f"evalwright: {what}: run the command again to start over\n"
+    assert len(out.splitlines()) == 1  # the one before the first run
+    assert not group_exists(command.pgid)
+    assert list((home / "selftest").glob("run-*")) == []
+    assert rows(store) == []
+
+
+@pytest.mark.parametrize("ignored", [signal.SIGHUP, signal.SIGINT])
+def test_a_signal_that_was_ignored_at_the_start_stays_ignored(live, ignored):
+    command = live(ignored=ignored.name)
+    command.process.send_signal(ignored)
+    command.process.send_signal(signal.SIGTERM)
+    _, err = command.process.communicate(timeout=WAIT_SECONDS)
+    assert command.process.returncode == 143
+    assert "stopped by SIGTERM" in err
+
+
+def test_a_closed_terminal_does_not_change_the_exit_code(live, store):
+    master, slave = pty.openpty()
+    try:
+        try:
+            command = live(output=slave)
+        finally:
+            os.close(slave)
+    finally:
+        os.close(master)  # from here on, the command can't write
+    command.process.send_signal(signal.SIGHUP)
+    assert command.process.wait(WAIT_SECONDS) == 129
+    assert not group_exists(command.pgid)
+    assert rows(store) == []
