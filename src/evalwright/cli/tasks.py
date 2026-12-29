@@ -1,7 +1,8 @@
 """The task commands: thin clients of the daemon's ``task.*`` methods (FR-7, FR-13).
 
 ``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape``, ``report`` and
-``shown_gate_status`` too, and ``doctor.py`` uses ``report``.
+``shown_gate_status`` too. ``clean.py`` uses the middle three of these, and ``doctor.py`` uses
+``report``.
 
 What a command raises, ``main`` prints as one line and turns into the exit code.
 """
