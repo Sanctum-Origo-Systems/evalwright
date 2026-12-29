@@ -21,6 +21,7 @@ from evalwright.config.load import Config
 from evalwright.core.clock import Clock, SystemClock
 from evalwright.worker.context import read_context
 from evalwright.worker.env import build_env
+from evalwright.worker.grading import grading_hook
 from evalwright.worker.runner import RpcClient, run_attempt
 from evalwright.worker.stopped import Stopped
 
@@ -66,7 +67,8 @@ def main(
     signal.signal(signal.SIGINT, _stop)
     if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
         signal.signal(signal.SIGHUP, _stop)
-    run_attempt(ctx, harness, client, clock, wait)
+    graders = grading_hook(ctx)  # it loads their code, so it comes before the harness starts
+    run_attempt(ctx, harness, client, clock, wait, graders=graders)
 
 
 def _stop(signum: int, frame: FrameType | None) -> NoReturn:

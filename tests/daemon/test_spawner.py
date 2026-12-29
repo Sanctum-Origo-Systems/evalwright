@@ -465,9 +465,9 @@ def test_the_worker_rebuilds_the_context_from_the_captured_bytes(
         received.append(real_read(data))
         return received[-1]
 
-    def run_attempt(ctx, *parts):
+    def run_attempt(ctx, *parts, **graders):
         contexts.append(ctx)
-        real_run(ctx, *parts)
+        real_run(ctx, *parts, **graders)
 
     clock = FakeClock(1_000_000)
     summary = {"schema": 1, "source": "claude_stream", "complete": 1}

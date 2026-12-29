@@ -83,6 +83,10 @@ def _path(name: str, value: object) -> Path:
     return Path(_string(name, value))
 
 
+def _optional_path(name: str, value: object) -> Path | None:
+    return None if value is None else _path(name, value)
+
+
 def _integer(name: str, value: object) -> int:
     if type(value) is not int:  # not isinstance(): in Python True is an int
         raise _invalid(name, "an integer")
@@ -115,6 +119,7 @@ def _run_spec(name: str, value: object) -> RunSpec:
 _READERS: dict[object, Callable[[str, object], object]] = {
     str: _string,
     Path: _path,
+    Path | None: _optional_path,
     int: _integer,
     bool: _boolean,
     tuple[str, ...]: _strings,

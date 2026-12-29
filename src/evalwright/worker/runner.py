@@ -115,6 +115,10 @@ class AttemptContext:
     wall_clock_s: int  # the cap on the run's time, counted from the start of the harness
     lease_ttl_s: int  # how long the lease lasts after a heartbeat
     heartbeat_s: int
+    # What a fixture task is graded with. The harness must never learn either path: the folder
+    # holds the answer key.
+    fixture_dir: Path | None = None
+    graders_file: Path | None = None
 
 
 def run_attempt(

@@ -5,12 +5,15 @@ whose result the daemon would refuse, and for a process rule whose count is unkn
 stops the attempt's other grades or its ``worker.finish``.
 """
 
+import os
 import sys
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Protocol
 
+from evalwright.worker.runner import AttemptContext, GraderHook
 from evalwright.worker.stopped import Stopped
 
 _MODULE = "evalwright_graders"
@@ -35,6 +38,36 @@ class GradeResult(Protocol):
 
 Grader = Callable[[Path, dict, Path], GradeResult]
 """``grade(evidence_dir, trajectory, fixture)`` of SPEC.md#graders."""
+
+
+def grading_hook(ctx: AttemptContext) -> GraderHook | None:
+    """What ``run_attempt`` grades the attempt with, or None for a real task.
+
+    This loads the graders, so it's called before the harness starts: the harness can't influence
+    which code is loaded.
+
+    If the graders or the fixture folder can't be used, it doesn't raise: without a finish, the
+    task would be retried as a lost worker. The hook then returns one failed grade instead.
+    """
+    if not ctx.fixture:
+        return None
+    if ctx.fixture_dir is None:
+        return _not_loaded("the context has no fixture_dir")
+    if ctx.graders_file is None:
+        return _not_loaded("the context has no graders_file")
+    if not os.path.isdir(ctx.fixture_dir):  # False too if it can't be found out
+        return _not_loaded(f"there is no fixture folder {ctx.fixture_dir.name}")
+    try:
+        graders = load_graders(ctx.graders_file)
+    except ValueError:  # without its text, which has the full path and the first error's text
+        return _not_loaded(f"{ctx.graders_file.name} is missing or can't be loaded")
+    if not graders:
+        return _not_loaded(f"{ctx.graders_file.name} has no graders")
+    return partial(grade_attempt, fixture=ctx.fixture_dir, graders=graders)
+
+
+def _not_loaded(detail: str) -> GraderHook:
+    return lambda evidence_dir, trajectory: [_entry("graders_loaded", 1, False, 0.0, detail)]
 
 
 def load_graders(path: Path) -> dict[str, Grader]:

@@ -11,6 +11,7 @@ import json
 import os
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,9 +32,13 @@ from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.cli.client import ClientError
 from evalwright.core.clock import FakeClock, SystemClock
 from evalwright.core.errors import ErrorCode
+from evalwright.daemon.finish_params import parse_finish
+from evalwright.drivers.fixture import FixtureDriver
 from evalwright.worker import __main__ as entry
+from evalwright.worker import grading
 from evalwright.worker.context import write_context
 from evalwright.worker.env import build_env
+from evalwright.worker.grading import load_graders
 from evalwright.worker.runner import AttemptContext
 
 START = 1_000_000
@@ -93,8 +98,8 @@ class FakeClient:
 class SpyHarness(FakeHarness):
     """A fake harness that records the environment it's started in. Its policy is the real one."""
 
-    def __init__(self, clock: FakeClock, duration_s: int = 0) -> None:
-        summary = {"schema": 1, "source": "claude_stream", "complete": 1}
+    def __init__(self, clock: FakeClock, duration_s: int = 0, **counts: object) -> None:
+        summary = {"schema": 1, "source": "claude_stream", "complete": 1, **counts}
         super().__init__(
             FakeScript(
                 clock=clock,
@@ -219,7 +224,7 @@ def test_the_harness_starts_in_exactly_the_allowlisted_environment(ctx, run_main
 def test_the_context_comes_back_with_its_types(ctx, run_main, monkeypatch, fixture):
     ctx = dataclasses.replace(ctx, fixture=fixture)
     received = []
-    monkeypatch.setattr(entry, "run_attempt", lambda *args: received.append(args[0]))
+    monkeypatch.setattr(entry, "run_attempt", lambda *args, graders: received.append(args[0]))
     run_main(ctx)
     [got] = received
     assert got == ctx
@@ -278,7 +283,7 @@ def test_by_default_it_runs_claude_code_and_calls_the_socket_from_stdin(
 ):
     received = []
 
-    def record(ctx, harness, client, clock, wait):
+    def record(ctx, harness, client, clock, wait, graders):
         handlers = [signal.getsignal(signum) for signum in STOP_SIGNALS]
         received.append((harness, clock, wait, handlers, dict(os.environ)))
         assert client.call("worker.heartbeat", {"attempt_id": 41}) == {"ok": True}
@@ -314,6 +319,181 @@ def test_a_call_that_gets_no_answer_ends_at_the_time_limit(short_tmp, monkeypatc
         with pytest.raises(ClientError, match="in time"):
             client.call("worker.heartbeat", {})
         assert time.monotonic() - started >= SHORT_S
+
+
+# Grading
+
+EVALS = Path(__file__).resolve().parents[2] / "evals"
+KNOWN_PASS = Path(__file__).resolve().parents[1] / "evals/cases/mr-none-check/known-pass"
+FIXTURE = "mr-none-check"
+MARKER = "brown-fox"  # stands for the text of an exception
+PRIVATE = "distinctive-evals"  # a folder in both grading paths
+
+
+def graded_with(ctx: AttemptContext, evals: Path) -> AttemptContext:
+    """The context with the grading paths that the daemon puts together for ``evals``."""
+    return dataclasses.replace(
+        ctx, fixture_dir=evals / "fixtures" / FIXTURE, graders_file=evals / "graders.py"
+    )
+
+
+@pytest.fixture
+def evals(tmp_path: Path) -> Path:
+    """A copy of the repo's ``evals/`` that a test may change."""
+    return shutil.copytree(EVALS, tmp_path / PRIVATE)
+
+
+@pytest.fixture
+def review(ctx: AttemptContext) -> AttemptContext:
+    """A review of the fixture, whose source is in the task folder."""
+    work = ctx.run_spec.task_dir / "work"
+    shutil.rmtree(work)
+    FixtureDriver(EVALS / "fixtures").fetch(f"fixture://{FIXTURE}", work)
+    return dataclasses.replace(ctx, class_outputs=("review.md", "review.json"))
+
+
+def finish_of(client: FakeClient) -> dict:
+    """The params of the one ``worker.finish``, which the daemon would take."""
+    [params] = [params for method, params in client.calls if method == "worker.finish"]
+    parse_finish(params)
+    return params
+
+
+def test_a_fixture_task_is_graded_with_the_repos_graders(review, run_main):
+    clock, client = FakeClock(START), FakeClient()
+    harness = SpyHarness(clock, refusals=0, caps_hit=None, loops=0)
+    harness.on_start = lambda run: shutil.copy(
+        KNOWN_PASS / "review.json", run.task_dir / "artifacts"
+    )
+    run_main(graded_with(review, EVALS), client=client, **with_fakes(clock, harness))
+
+    finish = finish_of(client)
+    assert (finish["outcome"], finish["error_code"]) == ("ok", None)
+    names = [grade["grader"] for grade in finish["grades"]]
+    rules = ["no_refusals", "no_caps_hit", "no_loops"]
+    assert names == [*sorted(load_graders(EVALS / "graders.py")), *rules]
+    # They got the right evidence, summary and answer key.
+    assert [grade for grade in finish["grades"] if not grade["passed"]] == []
+    written = (review.run_spec.evidence_dir / "grades.json").read_bytes()
+    assert json.loads(written) == finish["grades"]
+
+
+def test_the_graders_are_loaded_once_and_before_the_harness_starts(
+    ctx, run_main, evals, monkeypatch
+):
+    events = []
+
+    def load(path):
+        graders = load_graders(path)
+        events.append(("loaded", path))
+        return graders
+
+    monkeypatch.setattr(grading, "load_graders", load)
+    clock, client = FakeClock(START), FakeClient()
+    harness = SpyHarness(clock)
+
+    def on_start(run):
+        events.append("started")
+        (evals / "graders.py").write_text("GRADERS = {}\n")
+
+    harness.on_start = on_start
+    run_main(graded_with(ctx, evals), client=client, **with_fakes(clock, harness))
+    assert events == [("loaded", evals / "graders.py"), "started"]
+    assert len(finish_of(client)["grades"]) > 3  # by the graders as they were
+
+
+@pytest.mark.parametrize("with_paths", [False, True])
+def test_a_real_task_loads_no_graders(ctx, run_main, monkeypatch, with_paths):
+    loaded, received = [], []
+    monkeypatch.setattr(grading, "load_graders", loaded.append)
+    monkeypatch.setattr(entry, "run_attempt", lambda *args, graders: received.append(graders))
+    ctx = dataclasses.replace(graded_with(ctx, EVALS) if with_paths else ctx, fixture=False)
+    run_main(ctx)
+    assert loaded == []
+    assert received == [None]
+
+
+def no_fixture_path(ctx: AttemptContext) -> AttemptContext:
+    return dataclasses.replace(ctx, fixture_dir=None)
+
+
+def no_graders_path(ctx: AttemptContext) -> AttemptContext:
+    return dataclasses.replace(ctx, graders_file=None)
+
+
+def no_folder(ctx: AttemptContext) -> AttemptContext:
+    shutil.rmtree(ctx.fixture_dir)
+    return ctx
+
+
+def a_file_for_a_folder(ctx: AttemptContext) -> AttemptContext:
+    shutil.rmtree(ctx.fixture_dir)
+    ctx.fixture_dir.write_text("")
+    return ctx
+
+
+def no_graders_file(ctx: AttemptContext) -> AttemptContext:
+    ctx.graders_file.unlink()
+    return ctx
+
+
+def graders_that_raise(ctx: AttemptContext) -> AttemptContext:
+    ctx.graders_file.write_text(f"raise RuntimeError('{MARKER}')\n")
+    return ctx
+
+
+def no_graders(ctx: AttemptContext) -> AttemptContext:
+    ctx.graders_file.write_text("GRADERS = {}\n")
+    return ctx
+
+
+@pytest.mark.parametrize(
+    ("breaks", "detail"),
+    [
+        (no_fixture_path, "the context has no fixture_dir"),
+        (no_graders_path, "the context has no graders_file"),
+        (no_folder, "there is no fixture folder mr-none-check"),
+        (a_file_for_a_folder, "there is no fixture folder mr-none-check"),
+        (no_graders_file, "graders.py is missing or can't be loaded"),
+        (graders_that_raise, "graders.py is missing or can't be loaded"),
+        (no_graders, "graders.py has no graders"),
+    ],
+)
+def test_graders_that_cannot_be_loaded_are_one_failed_grade(ctx, run_main, evals, breaks, detail):
+    clock, client = FakeClock(START), FakeClient()
+    ctx = breaks(graded_with(ctx, evals))
+    harness = SpyHarness(clock)
+    run_main(ctx, client=client, **with_fakes(clock, harness))
+
+    finish = finish_of(client)
+    assert finish["outcome"] == "ok"
+    expected = {"grader": "graders_loaded", "version": 1, "passed": False, "value": 0.0}
+    assert finish["grades"] == [{**expected, "detail": detail}]
+    assert json.loads((ctx.run_spec.evidence_dir / "grades.json").read_bytes()) == finish["grades"]
+    for private in (MARKER, PRIVATE):
+        assert private not in repr(finish)
+
+
+@pytest.mark.parametrize("breaks", [None, no_folder, no_graders_file, graders_that_raise])
+def test_the_harness_learns_neither_grading_path(ctx, run_main, evals, breaks):
+    ctx = graded_with(ctx, evals)
+    if breaks is not None:
+        ctx = breaks(ctx)
+    assert PRIVATE in str(ctx.fixture_dir) and PRIVATE in str(ctx.graders_file)
+    task_dir = ctx.run_spec.task_dir
+    clock = FakeClock(START)
+    harness = SpyHarness(clock)
+    at_start = []
+    harness.on_start = lambda run: at_start.append(tree(task_dir))
+    run_main(ctx, client=FakeClient(), **with_fakes(clock, harness))
+
+    [run], [env], [files] = harness.runs, harness.envs, at_start
+    values = [getattr(run, field.name) for field in dataclasses.fields(run)]
+    assert "run/mcp.json" in files
+    after = tree(task_dir)
+    assert "artifacts/grades.json" in after
+    for shown in (values, env, files, after):
+        assert PRIVATE not in repr(shown)
 
 
 # A daemon that accepts connections and doesn't answer
