@@ -405,6 +405,55 @@ def test_an_error_that_a_later_pass_gets_past_is_not_raised(tmp_path, monkeypatc
     assert not full
 
 
+@pytest.mark.parametrize("function", ["unlink", "rename"])
+def test_an_entry_that_keeps_growing_stays_once_it_gives_up(
+    tmp_path, monkeypatch, no_hang, function
+):
+    """A new file for each that is removed needs a new pass. A new subfolder prolongs this one."""
+    (tmp_path / NAME / "a/b").mkdir(parents=True)
+    (tmp_path / NAME / "file").write_bytes(b"data")
+    real, calls, asked = getattr(os, function), [], []
+
+    def grow(path, *args, **options):
+        real(path, *args, **options)
+        calls.append(path)
+        if function == "unlink":
+            (tmp_path / NAME / "file").write_bytes(b"data")
+        else:
+            (tmp_path / NAME / args[0] / "b").mkdir()
+
+    def give_up():
+        asked.append(None)
+        return len(calls) >= 10
+
+    monkeypatch.setattr(os, function, grow)
+    with pytest.raises(OSError) as raised:
+        remove_entry(tmp_path, NAME, give_up=give_up)
+    assert raised.value.errno in (errno.ENOTEMPTY, errno.EEXIST)
+    assert len(calls) == 10
+    assert len(asked) >= 10
+
+
+@pytest.mark.parametrize("name", [".", "a"])
+def test_it_gives_up_in_the_middle_of_a_folder(tmp_path, monkeypatch, name):
+    """The time that a folder with many files takes must not depend on their number."""
+    folder = tmp_path / NAME / name
+    folder.mkdir(parents=True)
+    for number in range(100):
+        (folder / f"{number}.txt").touch()
+    real, calls = os.unlink, []
+
+    def unlink(path, *, dir_fd):
+        real(path, dir_fd=dir_fd)
+        calls.append(path)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(OSError):
+        remove_entry(tmp_path, NAME, give_up=lambda: len(calls) >= 10)
+    assert len(calls) == 10
+    assert len(os.listdir(folder)) == 90
+
+
 @pytest.mark.parametrize("function", ["chmod", "rename"])
 def test_a_folder_of_another_user_goes_if_it_can(tmp_path, monkeypatch, function):
     """Its mode can't be changed, and it can't be moved, but it's empty."""

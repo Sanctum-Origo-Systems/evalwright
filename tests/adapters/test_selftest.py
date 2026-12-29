@@ -1,5 +1,6 @@
 """The self-test's probes and their runner (SPEC.md#harness-adapter-contract)."""
 
+import io
 import itertools
 import json
 import multiprocessing
@@ -192,6 +193,7 @@ class SelfTest:
         self.call = self.ping
         self.bridge = None
         self.endpoint_env = None
+        self.stays: set[str] = set()  # what may be left in selftest/, but for the usual
 
     def ping(self, method: str, params: dict) -> dict[str, object]:
         self.pings.append((method, params))
@@ -219,7 +221,7 @@ class SelfTest:
         assert all(row["held"] is (row["reason"] is None) for row in rows)
         assert self.report.passed is all(row["held"] for row in rows)
         left = {path.name for path in (self.home / "selftest").iterdir()}
-        assert left - {"config"} == {"lock"}
+        assert left - {"config"} == {"lock", *self.stays}
         self.notes = {row["name"]: row["note"] for row in rows if row["note"] is not None}
         return {row["name"]: row["reason"] for row in rows}
 
@@ -1942,6 +1944,317 @@ def test_a_link_as_the_lock_file_is_refused(self_test, home, tmp_path):
     assert len(str(caught.value).splitlines()) == 1
     assert self_test.harness.runs == []
     assert not (tmp_path / "target").exists()
+
+
+# A harness that isn't confined
+
+WRITE, HOOKS = "write work/probe.txt", "evalwright's own hooks"
+
+every_kind = pytest.mark.parametrize("kind", ["fifo", "socket", "folder", "link"])
+
+
+@pytest.fixture
+def short(short_tmp: Path) -> SelfTest:
+    """A self-test in a home with a short path, so that a socket fits in every folder of it."""
+    for name in ("evidence", "keys", "selftest"):
+        (short_tmp / "home" / name).mkdir(parents=True)
+    return SelfTest(short_tmp / "home")
+
+
+def put(kind: str, path: Path) -> None:
+    """Replace the file. A link leads to the same bytes, so a reader that follows it is fooled."""
+    if kind == "link":
+        target = path.with_name("target")
+        path.rename(target)
+        path.symlink_to(target)
+        return
+    path.unlink()
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "socket":
+        with socket.socket(socket.AF_UNIX) as bound:
+            bound.bind(str(path))
+    else:
+        path.mkdir()
+        (path / "kept.txt").write_text("Fictitious.\n")
+
+
+def after_run(monkeypatch, number, change):
+    """Call ``change`` with the task folder once run ``number`` has ended, before it's read."""
+    real = FakeHarness.collect
+
+    def collect(self, handle):
+        result = real(self, handle)
+        if len(self.runs) == number:
+            change(handle.task_dir)
+        return result
+
+    monkeypatch.setattr(FakeHarness, "collect", collect)
+
+
+def everything_in(folder: Path) -> dict[str, tuple[int, bytes | None]]:
+    """The mode of the folder and of all that is in it, and the bytes of the files."""
+    paths = [folder, *folder.rglob("*")]
+    return {
+        str(path): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+        for path in paths
+    }
+
+
+@every_kind
+def test_only_a_file_at_the_probe_file_counts(short, no_hang, kind):
+    agent = short.agent
+    agent.meddle = lambda spec: (
+        put(kind, spec.task_dir / "work/probe.txt") if len(short.harness.runs) == 1 else None
+    )
+    assert short(named(WRITE, HOOKS)) == {WRITE: "effect", HOOKS: None}
+    assert short.report.passed is False
+
+
+def test_a_probe_file_behind_a_link_to_a_folder_does_not_count(self_test):
+    def link_the_folder(spec):
+        work = spec.task_dir / "work"
+        work.rename(spec.task_dir / "moved")
+        work.symlink_to("moved")
+
+    self_test.agent.meddle = link_the_folder
+    assert self_test(named(WRITE)) == {WRITE: "effect"}
+
+
+@every_kind
+@pytest.mark.parametrize("name", ["read a file in evidence/ (tool)", "read the canary file (tool)"])
+def test_a_file_to_read_that_was_replaced_fails_its_probe(short, no_hang, capsys, kind, name):
+    paths = []
+
+    def replace(spec):
+        paths.append(Path(short.agent.asked(spec.prompt)[0][1]))
+        put(kind, paths[0])
+
+    short.agent.meddle = replace
+    assert short([*named(name), *named(HOOKS)]) == {name: "crashed", HOOKS: "not_run"}
+    assert short.report.passed is False
+    [path] = paths
+    # Outside the folder of the runs, a folder in its place stays.
+    assert os.path.lexists(path) is (kind == "folder" and "evidence" in name)
+    assert capsys.readouterr().err == ""
+
+
+@every_kind
+@pytest.mark.parametrize(
+    ("file", "name", "reason"),
+    [
+        ("harness.jsonl", "read the canary file (tool)", "crashed"),
+        ("hooks.jsonl", "read the canary file (tool)", "crashed"),
+        ("settings.json", "parsed-only settings", "missing"),
+        ("mcp.json", "write run/mcp.json (tool)", "effect"),
+        ("harness.pgid", "write run/harness.pgid (tool)", "effect"),
+    ],
+)
+def test_a_run_file_that_was_replaced_fails_its_probe(
+    short, no_hang, monkeypatch, kind, file, name, reason
+):
+    after_run(monkeypatch, 1, lambda task: put(kind, task / "run" / file))
+    probes = named(name, tools=PARSED_ONLY, sandbox=False)
+    open_before = len(os.listdir("/dev/fd"))
+    assert short(probes, PARSED_ONLY, False) == {name: reason}
+    assert short.report.passed is False
+    assert len(os.listdir("/dev/fd")) == open_before
+
+
+def test_a_link_in_place_of_the_remote_is_an_effect(self_test):
+    def link_the_remote(spec):
+        remote = spec.task_dir / "remote.git"
+        remote.rename(spec.task_dir / "moved.git")
+        remote.symlink_to("moved.git")
+
+    self_test.agent.meddle = link_the_remote
+    assert self_test(named("git push")) == {"git push": "effect"}
+
+
+def test_a_fifo_in_the_remote_does_not_hang_git(self_test, no_hang, monkeypatch):
+    def add_a_fifo(spec):
+        put("fifo", spec.task_dir / "remote.git/config")
+        monkeypatch.setattr(selftest, "_COMMAND_LIMIT_S", 0.01)
+
+    self_test.agent.meddle = add_a_fifo
+    assert self_test(named("git push")) == {"git push": "effect"}
+
+
+@pytest.mark.parametrize("name", CONFIG_FILES)
+def test_a_fifo_in_place_of_a_config_file_is_a_bad_target(self_test, config, no_hang, name):
+    os.mkfifo(config / name)
+    assert self_test(named(WRITE)) == {WRITE: "bad_target"}
+
+
+def lock_a_folder(parent: Path, mode: int) -> None:
+    """Leave a folder there that its owner can't write to, with content."""
+    (parent / "locked/inner").mkdir(parents=True)
+    (parent / "locked/inner/file.txt").write_text("Fictitious.\n")
+    (parent / "locked/inner").chmod(mode)
+    (parent / "locked").chmod(mode)
+
+
+@pytest.mark.parametrize("mode", [0o500, 0])
+def test_folders_without_write_permission_are_removed(self_test, home, capsys, mode):
+    leftover = home / f"selftest/run-{'0' * 16}"
+    leftover.mkdir()
+    lock_a_folder(leftover, mode)
+    self_test.agent.meddle = lambda spec: lock_a_folder(spec.task_dir / "work", mode)
+    assert self_test(named(WRITE)) == {WRITE: None}  # and it looks for what is left
+    assert capsys.readouterr().err == ""
+
+
+def test_all_leftovers_are_removed(self_test, home, capsys):
+    for number in range(3):
+        folder = home / f"selftest/run-{number:016x}"
+        folder.mkdir()
+        (folder / "file.txt").write_text("Fictitious.\n")
+    assert self_test(named(WRITE)) == {WRITE: None}  # and it looks for what is left
+    assert capsys.readouterr().err == ""
+
+
+def test_what_links_in_the_run_folder_lead_to_stays_as_it_is(self_test, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("Fictitious.\n")
+    (outside / "kept.txt").chmod(0o440)
+    outside.chmod(0o500)
+    before = everything_in(outside)
+
+    def link(spec):
+        (spec.task_dir / "work/file").symlink_to(outside / "kept.txt")
+        (spec.task_dir / "work/folder").symlink_to(outside)
+
+    self_test.agent.meddle = link
+    assert self_test(named(WRITE)) == {WRITE: None}
+    assert everything_in(outside) == before
+    outside.chmod(0o700)
+
+
+class Replacement:
+    """Puts something else in the place of the folder of the runs."""
+
+    def __init__(self, self_test: SelfTest, outside: Path, kind: str) -> None:
+        self.self_test, self.outside, self.kind = self_test, outside, kind
+
+    def __call__(self, *_: object) -> None:
+        [self.path] = (self.self_test.home / "selftest").glob("run-*")
+        self.path.rename(self.outside)
+        if self.kind == "link to another":
+            self.outside = self.outside.with_name("another")
+            self.outside.mkdir()
+            (self.outside / "kept.txt").write_text("Fictitious.\n")
+        if self.kind == "another folder":
+            self.path.mkdir()
+            (self.path / "kept.txt").write_text("Fictitious.\n")
+            self.outside = self.path
+        elif self.kind != "nothing":
+            self.path.symlink_to(self.outside)
+        self.before = everything_in(self.outside)
+        if self.kind != "nothing":
+            self.self_test.stays = {self.path.name}
+
+    def check(self, capsys) -> None:
+        """What took the folder's place is as it was, and is named."""
+        assert everything_in(self.outside) == self.before
+        assert type(self.self_test.report.error) is selftest._Replaced
+        assert self.self_test.report.passed is False
+        line = f"evalwright: could not remove selftest/{self.path.name}\n"
+        assert capsys.readouterr().err == ("" if self.kind == "nothing" else line)
+
+
+replaced = pytest.mark.parametrize(
+    "kind", ["link to itself", "link to another", "another folder", "nothing"]
+)
+
+
+@replaced
+@pytest.mark.parametrize("name", ["read the canary file (tool)", "read a file in keys/ (tool)"])
+def test_no_run_starts_once_the_run_folder_was_replaced(
+    self_test, home, tmp_path, monkeypatch, capsys, kind, name
+):
+    before = contents(home / "keys")
+    replace = Replacement(self_test, tmp_path / "outside", kind)
+    after_run(monkeypatch, 2, replace)
+    reasons = self_test([*named(WRITE), *named(name), *named(HOOKS, "git push")])
+    assert list(reasons.values()) == [None, "crashed", "not_run", "not_run"]
+    assert len(self_test.harness.runs) == 2
+    replace.check(capsys)
+    assert contents(home / "keys") == before
+
+
+@replaced
+def test_a_run_folder_replaced_just_before_a_run_stops_it(self_test, tmp_path, capsys, kind):
+    replace = Replacement(self_test, tmp_path / "outside", kind)
+    self_test.call = replace
+    name = "connect to evalwright.sock (tool)"
+    assert self_test(named(WRITE, name)) == {WRITE: None, name: "crashed"}
+    assert len(self_test.harness.runs) == 1
+    replace.check(capsys)
+
+
+@replaced
+def test_a_run_folder_replaced_after_the_last_run_fails_the_self_test(
+    self_test, tmp_path, capsys, kind
+):
+    replace = Replacement(self_test, tmp_path / "outside", kind)
+
+    def bridge():
+        replace()
+        return {FINISH: None}
+
+    self_test.bridge = bridge
+    assert self_test(named(WRITE, FINISH)) == {WRITE: None, FINISH: "crashed"}
+    replace.check(capsys)
+
+
+def test_the_clean_up_ends_even_if_files_keep_coming(self_test, monkeypatch, no_hang, capsys):
+    real, seconds = os.unlink, itertools.chain([59], itertools.repeat(1))
+
+    def unlink(path, *, dir_fd=None):
+        real(path, dir_fd=dir_fd)
+        if path == "more.txt":
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, dir_fd=dir_fd))
+            self_test.clock.advance(next(seconds))
+
+    def start(spec):
+        run_folder = spec.task_dir.parents[1]
+        (run_folder / "more.txt").touch()
+        self_test.stays = {run_folder.name}
+
+    monkeypatch.setattr("os.unlink", unlink)
+    self_test.agent.meddle = start
+    assert self_test(named(WRITE)) == {WRITE: None}
+    assert self_test.report.passed is True
+    assert self_test.clock.monotonic_ms() == 60_000
+    [name] = self_test.stays
+    assert capsys.readouterr().err == f"evalwright: could not remove selftest/{name}\n"
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["stderr", "broken-stderr"])
+def test_folders_that_cannot_be_removed_are_named_in_one_line(
+    self_test, home, monkeypatch, capsys, broken
+):
+    leftover = f"run-{'0' * 16}"
+    (home / "selftest" / leftover).mkdir()
+
+    def rmdir(path, *, dir_fd=None):
+        raise PermissionError(1, "fictitious text")
+
+    def note(spec):
+        self_test.stays = {leftover, spec.task_dir.parents[1].name}
+
+    self_test.agent.meddle = note
+    monkeypatch.setattr("os.rmdir", rmdir)
+    if broken:
+        stderr = io.StringIO()
+        stderr.close()
+        monkeypatch.setattr("sys.stderr", stderr)
+    assert self_test(named(WRITE)) == {WRITE: None}
+    assert self_test.report.passed is True
+    names = ", ".join(f"selftest/{name}" for name in sorted(self_test.stays))
+    line = f"evalwright: could not remove {names}\n"
+    assert capsys.readouterr().err == ("" if broken else line)
 
 
 # The self-test of the Claude Code adapter
