@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from claude_version import FORMS
 
 from evalwright.classes import loader
 from evalwright.classes.loader import ClassSpec
@@ -69,7 +70,8 @@ def test_harness_installed_follows_the_injected_which(tmp_path):
 
 # harness_version
 
-NAMED_VERSION = b"claude 9.9.9.1234 (Example Build, channel stable)\n"
+PUBLIC_VERSION = FORMS["public"].printed.encode()
+NAMED_VERSION = FORMS["name-first"].printed.encode()
 
 
 def _version(
@@ -91,9 +93,10 @@ def _version(
     return result
 
 
-@pytest.mark.parametrize("output", [b"2.1.358 (Claude Code)\n", b"2.1.358"])
-def test_the_tested_version_passes(tmp_path, output):
-    assert _version(tmp_path, (0, output)) == CheckResult("harness_version", Status.PASS, "")
+@pytest.mark.parametrize(("printed", "version"), [*FORMS.values(), ("2.1.358", "2.1.358")])
+def test_the_tested_version_passes(tmp_path, printed, version):
+    result = _version(tmp_path, (0, printed.encode()), tested=version)
+    assert result == CheckResult("harness_version", Status.PASS, "")
 
 
 @pytest.mark.parametrize("installed", ["2.1.359", "2.1.35", "2.1.3580", "1.0.0", "2.1.358-beta.1"])
@@ -102,11 +105,6 @@ def test_another_version_is_a_warning_that_names_both(tmp_path, installed):
     hint = _not_passed(result, "harness_version", Status.WARN)
     assert f"claude is {installed}, " in hint
     assert "tested version is 2.1.358:" in hint
-
-
-def test_a_version_after_the_name_of_the_program_passes_if_it_was_tested(tmp_path):
-    result = _version(tmp_path, (0, NAMED_VERSION), tested="9.9.9.1234")
-    assert result == CheckResult("harness_version", Status.PASS, "")
 
 
 @pytest.mark.parametrize("tested", ["0.0.0", "9.9.9.1235"])
@@ -121,8 +119,8 @@ def test_a_version_after_the_name_is_named_alone_if_another_was_tested(tmp_path,
 @pytest.mark.parametrize(
     ("answer", "problem"),
     [
-        ((1, b"2.1.358 (Claude Code)\n"), "ended with 1"),
-        ((-9, b"2.1.358 (Claude Code)\n"), "ended with -9"),
+        ((1, PUBLIC_VERSION), "ended with 1"),
+        ((-9, PUBLIC_VERSION), "ended with -9"),
         (FileNotFoundError(2, SECRET), "FileNotFoundError"),
         (PermissionError(13, SECRET), "PermissionError"),
         (OSError(8, SECRET), "OSError"),
