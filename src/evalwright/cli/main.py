@@ -98,7 +98,8 @@ def _cmd_version(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    for line in init_home(args.home, args.platform, args.tty):
+    harness = args.harness or ClaudeCode(args.home, os.environ, SystemClock())
+    for line in init_home(args.home, args.platform, args.tty, harness.version):
         print(_one_line(line))
     return 0
 
@@ -672,9 +673,10 @@ def main(
     real one. ``clock`` is what ``status`` and ``show`` measure ages with, and what dates a signed
     decision and the results that ``doctor`` stores, by default the machine's. ``harness`` is what
     ``doctor --live`` tests and what ``daemon`` asks for its version and policy, by default the one
-    that the config names. ``rand(n)`` returns n random bytes, for a decision's nonce. ``wait`` is
-    how ``doctor --live`` waits, in seconds, for a locked database. ``which`` finds a program for
-    the checks of ``doctor`` and ``run`` runs it, by default ``doctor.run_program``.
+    that the config names, and what ``init`` asks for its version, by default Claude Code.
+    ``rand(n)`` returns n random bytes, for a decision's nonce. ``wait`` is how ``doctor --live``
+    waits, in seconds, for a locked database. ``which`` finds a program for the checks of
+    ``doctor`` and ``run`` runs it, by default ``doctor.run_program``.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform

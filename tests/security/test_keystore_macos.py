@@ -12,6 +12,7 @@ import os
 import shlex
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -280,7 +281,8 @@ def init(fake_security, monkeypatch, short_tmp):
 
     def run(platform: str = "darwin", tty: FakeTty | None = None) -> int:
         argv = ["--home", str(short_tmp / "h"), "init"]
-        return main(argv, platform=platform, tty=tty or FakeTty())
+        harness = SimpleNamespace(version=lambda: "1.2.3")
+        return main(argv, platform=platform, tty=tty or FakeTty(), harness=harness)
 
     return run
 

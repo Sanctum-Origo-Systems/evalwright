@@ -28,19 +28,23 @@ FOLDERS = ("tasks", "evidence", "cache", "logs", "selftest", "evals", "reset-exp
 
 _CREATED = "created"
 _THERE = "already there"
+_NO_VERSION = b'tested_version: "0.0.0"'  # as defaults.yaml has it
 
 
 class InitError(Exception):
     """``init`` can't go on. The message says what failed, then how to fix it."""
 
 
-def init_home(home: Path, platform: str, tty: Tty) -> Iterator[str]:
+def init_home(
+    home: Path, platform: str, tty: Tty, harness_version: Callable[[], str]
+) -> Iterator[str]:
     """Create what is missing in ``home``, an absolute path, and yield a report line per item.
 
     The config and the socket path are checked first, so a refusal by either changes nothing on
     disk. The signing key comes last, so if it can't be made the rest is still set up.
     ``platform`` is a ``sys.platform`` value. A new key needs an interactive ``tty``: on Linux
-    its passphrase is read from there.
+    its passphrase is read from there. ``harness_version`` returns the installed version of Claude
+    Code, or raises ``RuntimeError``. It's called once, and only for a new ``config.yaml``.
     """
     if not os.path.exists(home):
         # With no config yet, the socket is the default one. Checked before load, which gets a
@@ -57,7 +61,7 @@ def init_home(home: Path, platform: str, tty: Tty) -> Iterator[str]:
     yield f"{home}: {_make_home(home)}"
     for name in FOLDERS:
         yield f"{name}/: {_make_folder(home / name)}"
-    yield f"config.yaml: {_write_config(home / 'config.yaml')}"
+    yield f"config.yaml: {_write_config(home / 'config.yaml', harness_version)}"
     path = config.db_path()
     shown = path.relative_to(home) if path.is_relative_to(home) else path
     yield f"{shown}: {_make_database(path)}"
@@ -89,13 +93,25 @@ def _make_folder(path: Path) -> str:
     return _CREATED
 
 
-def _write_config(path: Path) -> str:
+def _write_config(path: Path, harness_version: Callable[[], str]) -> str:
+    """Write the defaults to ``path``, with the version if there is one, unless it exists."""
     if path.exists():
         return _THERE
-    defaults = (files("evalwright.config") / "defaults.yaml").read_bytes()
+    text = (files("evalwright.config") / "defaults.yaml").read_bytes()
+    try:
+        version = harness_version()
+    except RuntimeError:
+        report = (
+            f"{_CREATED}, without a Claude Code version: install it, "
+            "then set harness.claude_code.tested_version"
+        )
+    else:
+        value = json.dumps(version, ensure_ascii=False)  # a JSON string is YAML
+        text = text.replace(_NO_VERSION, f"tested_version: {value}".encode())
+        report = f"{_CREATED}, for Claude Code {version}"
     with path.open("xb") as file:  # x: never overwrites, even a file made since the check
-        file.write(defaults)
-    return _CREATED
+        file.write(text)
+    return report
 
 
 def _make_database(path: Path) -> str:
