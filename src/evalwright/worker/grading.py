@@ -11,6 +11,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Protocol
 
+from evalwright.worker.stopped import Stopped
+
 _MODULE = "evalwright_graders"
 _FIELDS = ("name", "version", "passed", "value", "detail")
 _PROCESS_RULE_VERSION = 1
@@ -47,6 +49,8 @@ def load_graders(path: Path) -> dict[str, Grader]:
     sys.modules[_MODULE] = module  # dataclasses look the module up while it runs
     try:
         exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    except Stopped:
+        raise
     except (Exception, SystemExit) as error:
         raise ValueError(f"{path} can't be imported: {type(error).__name__}: {error}") from error
     finally:
@@ -76,6 +80,8 @@ def grade_attempt(
 def _grade(name: str, grader: Grader, evidence_dir: Path, trajectory: dict, fixture: Path) -> dict:
     try:
         result = grader(evidence_dir, trajectory, fixture)
+    except Stopped:  # a stopped worker sends no finish, so the attempt is retried
+        raise
     except (Exception, SystemExit) as error:  # without its text, which may quote the evidence
         return _failed(name, grader, f"the grader raised {type(error).__name__}")
     fields = {field: getattr(result, field, None) for field in _FIELDS}

@@ -22,6 +22,7 @@ from evalwright.core.clock import Clock, SystemClock
 from evalwright.worker.context import read_context
 from evalwright.worker.env import build_env
 from evalwright.worker.runner import RpcClient, run_attempt
+from evalwright.worker.stopped import Stopped
 
 CALL_SECONDS = 10.0
 """The time limit of one call to the daemon. It's longer than the 5 s that the daemon may wait for
@@ -78,7 +79,7 @@ def _stop(signum: int, frame: FrameType | None) -> NoReturn:
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if signum == signal.SIGINT:
         raise KeyboardInterrupt
-    raise SystemExit(128 + signum)
+    raise Stopped(128 + signum)
 
 
 if __name__ == "__main__":

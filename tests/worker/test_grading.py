@@ -5,12 +5,14 @@ What a whole attempt does with the grades is in ``test_runner.py``.
 
 import json
 import math
+import signal
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from evalwright.worker.__main__ import _stop
 from evalwright.worker.grading import grade_attempt, load_graders
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +28,16 @@ CLEAN = {
     "caps_hit": None,
     "loops": 0,
 }
+
+
+@pytest.fixture
+def worker_signals():
+    """The worker's own handlers, put back at the end."""
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    before = {signum: signal.signal(signum, _stop) for signum in signals}
+    yield
+    for signum, handler in before.items():
+        signal.signal(signum, handler)
 
 
 def result(name="fake", version=3, passed=True, value=1.0, detail="fine") -> SimpleNamespace:
@@ -112,6 +124,16 @@ def test_load_graders_names_the_path_of_a_file_it_cannot_use(tmp_path, source):
     assert set(sys.modules) == modules
 
 
+def test_a_signal_while_the_graders_load_ends_the_worker(worker_signals, tmp_path):
+    path = tmp_path / "graders.py"
+    path.write_text("import signal\nsignal.raise_signal(signal.SIGTERM)\nGRADERS = {}\n")
+    modules = set(sys.modules)
+    with pytest.raises(SystemExit) as stopped:
+        load_graders(path)
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert set(sys.modules) == modules
+
+
 def test_load_graders_loads_the_repos_graders():
     graders = load_graders(GRADERS_PY)
     assert graders.keys() == {"schema", "planted_found", "distractor_not_flagged", "scope"}
@@ -163,6 +185,16 @@ def test_a_grader_that_raises_fails_and_the_others_still_run(error):
 def test_an_interrupt_is_not_a_failed_grade():
     with pytest.raises(KeyboardInterrupt):
         grade_all({"fake": raises(KeyboardInterrupt())})
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_signal_while_grading_ends_the_worker(worker_signals, signum):
+    def grade(evidence_dir, trajectory, fixture):
+        signal.raise_signal(signum)
+
+    with pytest.raises(SystemExit) as stopped:
+        grade_all({"fake": grade})
+    assert stopped.value.code == 128 + signum
 
 
 @pytest.mark.parametrize(
