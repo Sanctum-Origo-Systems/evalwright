@@ -134,6 +134,20 @@ def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
     )
 
 
+def read_version(harness_jsonl: Path) -> str | None:
+    """The version of the harness that wrote the stream, or None if it doesn't say."""
+    return _text(_init(_read_file(harness_jsonl)).get("claude_code_version"))
+
+
+def read_exit_code(harness_jsonl: Path) -> int | None:
+    """The code the harness exited with, going by the final ``result``: 1 for an error, else 0.
+
+    None without a final ``result``: the run was cut off.
+    """
+    result = _final_result(_read_file(harness_jsonl))
+    return None if result is None else int(result.get("is_error") is True)
+
+
 def _read_file(path: Path) -> list[_Line]:
     """The lines of a file. A missing one has none: the first hook to fire creates its file.
 
