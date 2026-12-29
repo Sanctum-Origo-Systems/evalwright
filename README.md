@@ -46,7 +46,8 @@ use that path in step 4.
    ```
 
 3. **Start the daemon** in a terminal of its own, and leave it running. Ctrl-C stops it. A task that
-   is running then is stopped too, and starts over about a minute after the daemon runs again.
+   is running then is stopped too. Once the daemon runs again, the task is retried: after about a
+   minute the first time, and later if it was retried before.
 
    ```sh
    evalwright daemon --foreground
@@ -135,7 +136,7 @@ after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
 | `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `artifact_unsafe` | A draft file was a link, not a regular file or over 1 MiB, so it wasn't kept. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `timeout` | The run was stopped at the time limit, 45 minutes by default. Not retried. | Add the task again. If that fails too, the change may be too large for one review. |
-| `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look in `~/evalwright/logs/daemon.log`. |
+| `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look for an error in the daemon's terminal. `~/evalwright/logs/daemon.log` has the times when the daemon started and stopped. |
 
 All codes are in [Error codes](SPEC.md#error-codes), and the rules for a retry in
 [Leases, retries and caps](SPEC.md#leases-retries-and-caps). `evalwright doctor` without `--live`
