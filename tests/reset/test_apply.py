@@ -18,6 +18,7 @@ from evalwright.reset import apply as apply_module
 from evalwright.reset.apply import apply_plan
 from evalwright.reset.plan import ResetFlags, ResetPlan, plan
 from evalwright.reset.snapshot import read_snapshots
+from evalwright.retention.remove import remove_entry
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
@@ -89,7 +90,7 @@ def fail_at(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     """Make the removal of the entry with this name raise."""
     real = apply_module.remove_entry
 
-    def remove(parent: Path, entry: str) -> None:
+    def remove(parent: int, entry: str) -> None:
         if entry == name:
             raise OSError("made to fail")
         real(parent, entry)
@@ -106,11 +107,17 @@ def test_exactly_the_planned_paths_are_removed_in_plan_order(home, db_path, monk
     expected = [path for path in FOLDERS if flags != KEEP or path not in FIXTURE_FOLDERS]
     assert sorted(planned.paths) == sorted([*expected, *(HOME_FILES if flags.all else [])])
     before = tree(home)
+    folders = {name: (home / name).stat() for name in ("", "tasks", "evidence", "evals", "keys")}
     removed = []
     real = apply_module.remove_entry
 
-    def record(parent: Path, name: str) -> None:
-        removed.append(str((parent / name).relative_to(home)))
+    def record(parent: int, name: str) -> None:
+        opened = os.fstat(parent)
+        [folder] = [key for key, status in folders.items() if os.path.samestat(opened, status)]
+        path = os.path.join(folder, name)
+        if path == HOME_FILES[0]:  # the new database is in place by now
+            assert query(db_path, "SELECT * FROM audit") == []
+        removed.append(path)
         real(parent, name)
 
     monkeypatch.setattr(apply_module, "remove_entry", record)
@@ -173,12 +180,62 @@ def test_a_link_to_an_outside_folder_goes_and_the_folder_stays(home, db_path, sh
     assert tree(outside) == before
 
 
-def test_a_home_that_is_a_link_works(home, db_path, short_tmp):
+def test_a_home_that_is_a_link_raises_and_nothing_changes(home, short_tmp):
     link = short_tmp / "link"
     link.symlink_to(home)
-    apply_plan(make_plan(link, ALL), link, link / "evalwright.db")
-    assert make_plan(home, ALL).empty
+    before, planned = tree(home), make_plan(link, ALL)
+    assert planned.paths and planned.rows
+    with pytest.raises(OSError):
+        apply_plan(planned, link, link / "evalwright.db")
+    assert tree(home) == before
     assert link.is_symlink()
+
+
+def test_a_home_whose_path_is_not_utf8_works(home, db_path, short_tmp):
+    odd = short_tmp / os.fsdecode(b"caf\xe9")
+    try:
+        home.rename(odd)
+    except OSError:  # macOS has only UTF-8 names
+        odd = short_tmp / "caf\N{LATIN SMALL LETTER E WITH ACUTE}"
+        home.rename(odd)
+    apply_plan(make_plan(odd), odd, odd / "evalwright.db")
+    assert make_plan(odd).empty
+
+
+@pytest.mark.parametrize("step", ["remove_entry", "_copy_kept_rows"])
+@pytest.mark.parametrize("databases", [("evalwright.db", "-wal", ".new"), ()], ids=["db", "no_db"])
+def test_nothing_changes_in_what_takes_the_place_of_the_home(
+    home, db_path, short_tmp, monkeypatch, step, databases
+):
+    outside, moved = short_tmp / "outside", short_tmp / "moved"
+    (outside / "tasks/2").mkdir(parents=True)
+    for name in ("tasks/2/file", *databases):
+        path = outside / (f"evalwright.db{name}" if name[0] in "-." else name)
+        path.write_text(f"Other bytes in {name}\n", encoding="utf-8")
+    before, rows, planned = tree(outside), read_rows(db_path), make_plan(home, ALL)
+    real = getattr(apply_module, step)
+
+    def then_move(*args: object) -> None:
+        real(*args)
+        if not moved.exists():
+            home.rename(moved)
+            home.symlink_to(outside)
+
+    monkeypatch.setattr(apply_module, step, then_move)
+    with pytest.raises(OSError):
+        apply_plan(planned, home, db_path)
+    assert tree(outside) == before
+    assert rows["audit"] and read_rows(moved / "evalwright.db") == rows
+    assert database_files(moved) == ["evalwright.db"]
+    assert all((moved / name).exists() for name in HOME_FILES)
+
+
+def test_a_folder_that_is_gone_has_nothing_to_delete(home, db_path):
+    planned = make_plan(home, ALL)
+    shutil.rmtree(home / "evals")
+    shutil.rmtree(home / "keys")
+    apply_plan(planned, home, db_path)
+    assert make_plan(home, ALL).empty
 
 
 def test_without_a_database_only_the_paths_go_and_none_is_made(home, db_path):
@@ -188,6 +245,13 @@ def test_without_a_database_only_the_paths_go_and_none_is_made(home, db_path):
     apply_plan(planned, home, db_path)
     assert make_plan(home).empty
     assert database_files(home) == []
+
+
+def test_a_configured_database_in_a_missing_folder_is_no_database(home):
+    (home / "evalwright.db").unlink()
+    apply_plan(make_plan(home, ALL), home, home / "store/my.db")
+    assert make_plan(home, ALL).empty
+    assert not (home / "store").exists()
 
 
 # The rows
@@ -291,6 +355,39 @@ def test_a_linked_database_is_replaced_where_it_is_and_keeps_its_mode(home, db_p
     assert database_files(real.parent) == ["evalwright.db"]
 
 
+def test_a_link_that_is_turned_meanwhile_does_not_change_which_database_goes(
+    home, db_path, short_tmp, monkeypatch
+):
+    real, other = home / "store/real.db", short_tmp / "other.db"
+    real.parent.mkdir()
+    shutil.copy(db_path, other)
+    db_path.rename(real)
+    db_path.symlink_to(real)
+    before, planned = other.read_bytes(), make_plan(home)
+
+    def then_turn(parent: int, name: str) -> None:
+        remove_entry(parent, name)
+        db_path.unlink()
+        db_path.symlink_to(other)
+
+    monkeypatch.setattr(apply_module, "remove_entry", then_turn)
+    apply_plan(planned, home, db_path)
+    assert other.read_bytes() == before
+    assert query(real, "SELECT * FROM audit") == []
+
+
+def test_the_old_database_stays_in_wal_mode(home, db_path, monkeypatch):
+    """Leaving it writes a -journal. After a kill, the next reset couldn't read the database."""
+
+    def fail(*args: object, **options: object) -> None:
+        raise OSError("made to fail")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="made to fail"):
+        apply_plan(make_plan(home), home, db_path)
+    assert db_path.read_bytes()[18:20] == b"\x02\x02"  # what the file format has for WAL
+
+
 def test_what_a_killed_reset_left_is_cleared(home, db_path):
     for suffix in ("", "-wal", "-shm", "-journal"):
         (home / f"evalwright.db.new{suffix}").write_bytes(b"left over" * 1000)
@@ -332,22 +429,31 @@ def test_the_config_goes_only_after_the_database_is_rebuilt(home, db_path, monke
     assert list(left.paths) == HOME_FILES
 
 
-@pytest.mark.parametrize("step", ["copymode", "replace"])
+@pytest.mark.parametrize("step", ["fsync", "replace"])
 def test_a_rebuild_that_fails_keeps_every_old_row(home, db_path, step):
-    def fail(*args: object) -> None:
+    def fail(*args: object, **options: object) -> None:
         raise OSError("made to fail")
 
-    before = read_rows(db_path)
+    named = home / "store/evalwright.db"
+    named.parent.mkdir()
+    db_path.rename(named)
+    (home / "config.yaml").write_text(f"db: {named}\n", encoding="utf-8")
+    before, files = read_rows(named), [(home / name).read_bytes() for name in HOME_FILES]
+    planned = make_plan(home, ALL)
+    assert planned.rows
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(shutil if step == "copymode" else os, step, fail)
+        patch.setattr(os, step, fail)
         with pytest.raises(OSError, match="made to fail"):
-            apply_plan(make_plan(home, ALL), home, db_path)
-    assert read_rows(db_path) == before
-    assert database_files(home) == ["evalwright.db"]
-    assert (home / "config.yaml").exists()
+            apply_plan(planned, home, named)
+    assert read_rows(named) == before
+    assert database_files(named.parent) == ["evalwright.db"]
+    assert [(home / name).read_bytes() for name in HOME_FILES] == files
 
-    apply_plan(make_plan(home, ALL), home, db_path)
+    again = make_plan(home, ALL)
+    assert again.rows == planned.rows
+    apply_plan(again, home, named)
     assert make_plan(home, ALL).empty
+    assert read_rows(named) == without(before, planned) | {"audit": []}
 
 
 def test_a_database_that_is_still_open_elsewhere_is_not_replaced(home, db_path):

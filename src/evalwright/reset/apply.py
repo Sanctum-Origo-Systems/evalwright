@@ -5,14 +5,14 @@ that stay, and puts that in the place of the old one.
 """
 
 import os
-import shutil
 import sqlite3
-from contextlib import closing
+import stat
+from contextlib import closing, suppress
 from pathlib import Path
 
-from evalwright.reset.export import _sync_folder
 from evalwright.reset.plan import HOME_FILES, ResetPlan
-from evalwright.retention.remove import remove_entry
+from evalwright.retention.remove import _open, _open_folder, remove_entry
+from evalwright.retention.sweep import _is_at, _open_inside
 from evalwright.store import db
 from evalwright.store.repo import transaction
 
@@ -24,48 +24,83 @@ def apply_plan(planned: ResetPlan, home: Path, db_path: Path) -> None:
     """Delete the planned paths and rows. Without a database, only the paths, and none is made.
 
     The caller has stopped the daemon, checked the plan, the leases and that the paths are in the
-    home, and verified the audit export.
+    home, and verified the audit export. ``home`` is its real path: a link is an ``OSError``.
 
     The paths go in plan order, a symlink as itself. The database is replaced after the last folder
     and before the first of ``HOME_FILES``: the config may name it. Any error ends the reset and is
     raised. Until the database is replaced, it keeps all its rows. A new plan then does the rest.
+
+    The home is opened once, and the paths are deleted from there. If something else takes its place
+    meanwhile, nothing in that is deleted. The database is replaced only if the open home is still
+    the folder at its path, otherwise that is an ``OSError``.
     """
-    home = Path(os.path.realpath(home))  # remove_entry refuses a parent that is a link
-    for path in planned.paths:
-        if path not in HOME_FILES:
-            _remove(home, path)
-    _rebuild(planned, Path(os.path.realpath(db_path)))  # a link to the database stays
-    for path in planned.paths:
-        if path in HOME_FILES:
-            _remove(home, path)
+    # A link to the database stays. If it is turned to another file meanwhile, so does that file.
+    database = Path(os.path.realpath(db_path))
+    with _open_folder(home) as opened:
+        for path in planned.paths:
+            if path not in HOME_FILES:
+                _remove(opened, path)
+        _rebuild(planned, opened, home, database)
+        for path in planned.paths:
+            if path in HOME_FILES:
+                _remove(opened, path)
 
 
-def _remove(home: Path, path: str) -> None:
+def _remove(home: int, path: str) -> None:
     folder, _, name = path.rpartition("/")
-    remove_entry(home / folder, name)
+    if not folder:
+        remove_entry(home, name)
+        return
+    with suppress(FileNotFoundError):  # its folder has gone, and the path with it
+        with _open_inside(home, folder) as parent:
+            remove_entry(parent, name)
 
 
-def _rebuild(planned: ResetPlan, database: Path) -> None:
+def _rebuild(planned: ResetPlan, opened: int, home: Path, database: Path) -> None:
     """Replace the database, if there is one, with a new one that has only the rows that stay."""
     try:
-        database.stat()
+        folder = _open(database.parent)
+    except FileNotFoundError:
+        folder = None
+    try:
+        # After the folder is opened, so that it isn't one in what took the home's place. Before
+        # the database is looked for: that it's missing there would say nothing about this home.
+        _check_home(opened, home)
+        if folder is not None:
+            _replace(planned, opened, home, folder, database)
+    finally:
+        if folder is not None:
+            os.close(folder)
+
+
+def _check_home(opened: int, home: Path) -> None:
+    if not _is_at(opened, home):
+        raise OSError(f"{home} is no longer the folder that the reset has opened")
+
+
+def _replace(planned: ResetPlan, opened: int, home: Path, folder: int, database: Path) -> None:
+    """``_rebuild`` in the open ``folder`` of the database. Only SQLite itself needs the paths."""
+    name = database.name
+    try:
+        mode = stat.S_IMODE(os.stat(name, dir_fd=folder).st_mode)
     except FileNotFoundError:
         return
     # Always the same name, so that a reset clears what a killed one left.
-    new = database.with_name(f"{database.name}.new")
-    _unlink_database(new)
+    new = f"{name}.new"
+    _unlink_database(folder, new)
     try:
-        os.close(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        _copy_kept_rows(planned, database, new)
-        shutil.copymode(database, new)
+        os.close(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
+        _copy_kept_rows(planned, database, database.with_name(new))
+        _check_home(opened, home)  # otherwise SQLite may have read another database
+        os.chmod(new, mode, dir_fd=folder)
         # SQLite would apply an old -wal to the new database. What was in it is in the file by now.
-        _unlink_logs(database)
-        _sync_folder(database.parent)
-        os.replace(new, database)
+        _unlink_logs(folder, name)
+        os.fsync(folder)
+        os.replace(new, name, src_dir_fd=folder, dst_dir_fd=folder)
     except BaseException:
-        _unlink_database(new)
+        _unlink_database(folder, new)
         raise
-    _sync_folder(database.parent)
+    os.fsync(folder)
 
 
 def _copy_kept_rows(planned: ResetPlan, old: Path, new: Path) -> None:
@@ -74,9 +109,13 @@ def _copy_kept_rows(planned: ResetPlan, old: Path, new: Path) -> None:
     with closing(db.connect(new)) as conn:
         db.migrate(conn)
         conn.create_function("is_planned", -1, lambda table, *key: (table, key) in gone)
-        conn.execute("ATTACH DATABASE ? AS old", (str(old),))
-        # Moves what is in the -wal to the file. Fails if another connection has the database open.
-        conn.execute("PRAGMA old.journal_mode = DELETE")
+        # For the old database too: fails if another connection has it open, and keeps others out.
+        conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+        conn.execute("ATTACH DATABASE ? AS old", (os.fsencode(old),))
+        # Moves what is in the -wal to the file. Closing does too, but doesn't raise an error.
+        # The old database stays in WAL mode: leaving it writes a -journal, and after a kill the
+        # next reset couldn't read the database.
+        conn.execute("PRAGMA old.wal_checkpoint(TRUNCATE)")
         with transaction(conn):
             # The tables refer to each other, so the foreign keys are checked at the commit.
             conn.execute("PRAGMA defer_foreign_keys = ON")
@@ -104,11 +143,16 @@ def _copy_table(conn: sqlite3.Connection, table: str) -> None:
     )
 
 
-def _unlink_database(database: Path) -> None:
-    database.unlink(missing_ok=True)
-    _unlink_logs(database)
+def _unlink_database(folder: int, name: str) -> None:
+    _unlink(folder, name)
+    _unlink_logs(folder, name)
 
 
-def _unlink_logs(database: Path) -> None:
+def _unlink_logs(folder: int, name: str) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
-        Path(f"{database}{suffix}").unlink(missing_ok=True)
+        _unlink(folder, f"{name}{suffix}")
+
+
+def _unlink(folder: int, name: str) -> None:
+    with suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=folder)
