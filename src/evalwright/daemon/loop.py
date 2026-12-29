@@ -15,6 +15,7 @@ from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
+from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Task
 from evalwright.daemon.leases import Spawner
 from evalwright.daemon.listener import _lock
@@ -27,6 +28,12 @@ from evalwright.drivers.registry import DRIVERS
 from evalwright.security.endpoints import Endpoint, allows, choose, endpoints
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
+
+_HARNESS_INSTALLED = "harness_installed"  # data.check if the harness can't be started
+_HARNESS_HINT = (
+    "the daemon can't start claude: install it, or put it on the PATH that the daemon is "
+    "started with"
+)
 
 
 class SchedulerLoop:
@@ -124,7 +131,10 @@ class EndpointChooser:
         self._selftest_id: int | None = None
 
     def choose_endpoint(self, task: Task) -> str:
-        """The ID of the endpoint for the task. Raises what ``choose`` does."""
+        """The ID of the endpoint for the task.
+
+        Raises what ``choose`` does, and ``PREFLIGHT_FAILED`` if the harness can't be started.
+        """
         passed = partial(self._passed, task.class_)
         return choose(self._endpoints, task.label, task.class_, passed).id
 
@@ -150,7 +160,15 @@ class EndpointChooser:
         """Whether the newest self-test passed for what a task of the class would run with."""
         tools = class_spec(class_).allowed_tools
         policy_hash = self._harness.policy_hash(tools, needs_sandbox(tools))
-        version = self._tested_version = self._harness.version()
+        try:
+            version = self._harness.version()
+        except RuntimeError:  # its message is dropped, as it may hold a path
+            raise EvalwrightError(
+                ErrorCode.PREFLIGHT_FAILED,
+                "the harness can't be started",
+                {"check": _HARNESS_INSTALLED, "hint": _HARNESS_HINT},
+            ) from None
+        self._tested_version = version
         settings = endpoint_sha256(endpoint.harness, endpoint.env)
         key = SelfTestKey(endpoint.id, version, policy_hash, endpoint.auth, settings)
         self._selftest_id = passing_id(self._store, key)
