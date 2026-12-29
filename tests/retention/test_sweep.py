@@ -298,6 +298,17 @@ def test_missing_folders_are_empty(home):
     assert home.run() == SweepResult(swept=())
 
 
+def test_a_missing_home_is_empty(home, tmp_path, monkeypatch):
+    home.add()
+    home.path.rename(tmp_path / "moved")
+    monkeypatch.chdir(tmp_path / "moved")  # so that names looked up from here would be found
+
+    (task,) = read_snapshot(home.conn, home.path).tasks
+    assert (task.folder, task.entries, task.evidence) == (False, frozenset(), ())
+    assert home.sweep.planned(home.conn) == SweepResult(swept=())
+    assert home.run() == SweepResult(swept=())
+
+
 @pytest.mark.parametrize("name", ["tasks", "evidence"])
 @pytest.mark.parametrize("kind", ["link", "file"])
 def test_a_top_folder_that_is_no_real_folder_stops_the_sweep(home, name, kind):
@@ -573,6 +584,59 @@ def test_nothing_is_deleted_through_a_link_that_comes_after_the_plan(
     assert tree(outside) == kept
     log = capsys.readouterr().err
     assert log.count(f"evalwright: {swept.deletion.kind} of task 1 failed: ") == sum(failed)
+
+
+def test_a_home_that_is_a_link_from_the_start_is_swept(home, tmp_path):
+    home.add()
+    home.path.rename(tmp_path / "moved")
+    home.path.symlink_to(tmp_path / "moved")
+
+    (swept,) = home.run().swept
+
+    assert swept.failed == (False,) * 3
+    assert home.files() == {}
+
+
+@pytest.mark.parametrize("kind", ["link", "folder"])
+@pytest.mark.parametrize("days", [4, 31])
+@pytest.mark.parametrize("moment", [before_the_transaction, before_the_deletion])
+def test_a_home_that_is_replaced_after_the_plan_loses_nothing(
+    home, tmp_path, monkeypatch, moment, days, kind
+):
+    task_id = home.add(days=days)
+    other, moved = tmp_path / "other", tmp_path / "moved"
+    for name in TASK_FILES:
+        write(other / "tasks" / str(task_id) / name)
+    for n in (1, 2):
+        write(other / "evidence" / uid(task_id, n) / "run.json")
+    kept = tree(other)
+
+    def replace_the_home() -> None:
+        home.path.rename(moved)
+        if kind == "link":
+            home.path.symlink_to(other)
+        else:
+            other.rename(home.path)
+
+    moment(monkeypatch, replace_the_home)
+    (swept,) = home.run().swept
+
+    assert tree(home.path) == kept
+    # The sweep has gone on in the home that it planned for.
+    assert swept.failed == (False,) * 3
+    assert not any(os.path.lexists(moved / path) for path in swept.deletion.paths)
+
+
+def test_planned_measures_the_home_that_it_has_read(home, tmp_path, monkeypatch):
+    home.add()
+    expected = home.sweep.planned(home.conn)
+
+    def replace_the_home() -> None:
+        home.path.rename(tmp_path / "moved")
+        home.path.mkdir()
+
+    before_the_transaction(monkeypatch, replace_the_home)
+    assert home.sweep.planned(home.conn) == expected
 
 
 def test_nothing_is_measured_through_a_link(home, tmp_path, monkeypatch):

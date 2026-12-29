@@ -52,6 +52,12 @@ def read_snapshot(conn: sqlite3.Connection, home: Path) -> Snapshot:
     can't be read. A task folder that can't be read has no entries. Fails if a transaction is
     already open on ``conn``.
     """
+    with _open_home(home) as folder:
+        return _snapshot(conn, folder)
+
+
+def _snapshot(conn: sqlite3.Connection, home: int | None) -> Snapshot:
+    """``read_snapshot`` of a home that ``_open_home`` has opened."""
     with _reading(conn):
         statuses = [_status(row) for row in conn.execute(_STATUS)]
         attempts = conn.execute("SELECT task_id, uid FROM attempts").fetchall()
@@ -81,6 +87,9 @@ class Sweep:
     """Deletes what is due in the home of ``config``.
 
     ``stopping`` is asked before each task whether to end the sweep early.
+
+    Each call opens the home once and reads, measures and deletes from there. If the home is moved
+    meanwhile, that one is still swept, and not what has taken its place.
     """
 
     def __init__(
@@ -95,13 +104,14 @@ class Sweep:
     def planned(self, conn: sqlite3.Connection) -> SweepResult:
         """What ``run`` would do now. Changes nothing, and doesn't wait for a ``run``."""
         now = self._clock.now()
-        deletions = plan(read_snapshot(conn, self._home), self._retention, now)
-        return SweepResult(
-            swept=tuple(
-                Swept(deletion, self._sizes(deletion), (False,) * len(deletion.paths))
-                for deletion in deletions
+        with _open_home(self._home) as home:
+            deletions = plan(_snapshot(conn, home), self._retention, now)
+            return SweepResult(
+                swept=tuple(
+                    Swept(deletion, self._sizes(home, deletion), (False,) * len(deletion.paths))
+                    for deletion in deletions
+                )
             )
-        )
 
     def run(self, conn: sqlite3.Connection) -> SweepResult:
         """Delete what is due now. A task that is no longer due when its turn comes is left out.
@@ -110,18 +120,20 @@ class Sweep:
         the sweep goes on. Raises ``sqlite3.Error``, which ends the sweep: nothing is deleted
         without its audit row. Raises ``OSError`` as ``read_snapshot`` does, deleting nothing.
         """
-        with self._turn:
+        with self._turn, _open_home(self._home) as home:
             # The only reading, so that a clock that is set meanwhile makes nothing else due.
             now = self._clock.now()
-            snapshot = read_snapshot(conn, self._home)
+            snapshot = _snapshot(conn, home)
             tasks = {task.id: task for task in snapshot.tasks}
             swept = []
             for deletion in plan(snapshot, self._retention, now):
                 if self._stopping():
                     break
-                sizes = self._sizes(deletion)
+                sizes = self._sizes(home, deletion)
                 if self._record(conn, tasks[deletion.task_id], deletion.kind, sum(sizes), now):
-                    failed = tuple(not self._remove(deletion, path) for path in deletion.paths)
+                    failed = tuple(
+                        not self._remove(home, deletion, path) for path in deletion.paths
+                    )
                     swept.append(Swept(deletion, sizes, failed))
             return SweepResult(swept=tuple(swept))
 
@@ -154,22 +166,22 @@ class Sweep:
             )
         return True
 
-    def _sizes(self, deletion: Deletion) -> tuple[int, ...]:
-        return tuple(self._size(path) for path in deletion.paths)
+    def _sizes(self, home: int | None, deletion: Deletion) -> tuple[int, ...]:
+        return tuple(self._size(home, path) for path in deletion.paths)
 
-    def _size(self, path: str) -> int:
+    def _size(self, home: int | None, path: str) -> int:
         folder, name = os.path.split(path)
         try:
-            with _open_inside(self._home, folder) as parent:
+            with _open_inside(home, folder) as parent:
                 return size_of(parent, name)
         except OSError:  # its folder has just gone or been replaced
             return 0
 
-    def _remove(self, deletion: Deletion, path: str) -> bool:
+    def _remove(self, home: int | None, deletion: Deletion, path: str) -> bool:
         """Remove one path. If that fails, log it and return False."""
         folder, name = os.path.split(path)
         try:
-            with _open_inside(self._home, folder) as parent:
+            with _open_inside(home, folder) as parent:
                 remove_entry(parent, name)
         except FileNotFoundError:  # its folder has gone, and the path with it
             return True
@@ -207,12 +219,29 @@ def _status(row: tuple) -> dict[str, object]:
 
 
 @contextmanager
-def _open_inside(home: Path, path: str) -> Iterator[int]:
-    """The open folder at ``path``, such as "tasks/7", under ``home``.
+def _open_home(path: Path) -> Iterator[int | None]:
+    """The open home, None if it's missing. The path itself may be a symlink."""
+    try:
+        home = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        home = None
+    try:
+        yield home
+    finally:
+        if home is not None:
+            os.close(home)
 
-    Opens one folder after the other, so a symlink anywhere below the home is an ``OSError``.
+
+@contextmanager
+def _open_inside(home: int | None, path: str) -> Iterator[int]:
+    """The open folder at ``path``, such as "tasks/7", under the open ``home``.
+
+    Opens one folder after the other, so a symlink anywhere below the home is an ``OSError``. In a
+    missing home, every path is missing.
     """
-    folder = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    if home is None:  # as a ``dir_fd`` it would mean the working directory
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    folder = os.dup(home)
     try:
         for name in path.split("/"):
             inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
@@ -223,7 +252,7 @@ def _open_inside(home: Path, path: str) -> Iterator[int]:
         os.close(folder)
 
 
-def _names(home: Path, path: str) -> frozenset[str]:
+def _names(home: int | None, path: str) -> frozenset[str]:
     """The names in a folder, none if it's missing. ``OSError`` if it isn't a real folder."""
     try:
         with _open_inside(home, path) as folder:
@@ -232,7 +261,7 @@ def _names(home: Path, path: str) -> frozenset[str]:
         return frozenset()
 
 
-def _task_entries(home: Path, name: str) -> frozenset[str]:
+def _task_entries(home: int | None, name: str) -> frozenset[str]:
     try:
         return _names(home, f"tasks/{name}")
     except OSError:  # a link, a file or a folder without permissions
