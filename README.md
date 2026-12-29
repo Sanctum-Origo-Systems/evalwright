@@ -2,8 +2,10 @@
 
 A local agent runtime with built-in evals.
 
-> **Status: pre-alpha, in design.** There is no code yet. The interfaces are being settled
-> first; nothing here is ready to install.
+> **Status: pre-alpha.** It installs from a checkout, reviews a merge request with Claude Code and
+> takes your signed decision on the draft: see [First run](#first-run). Interfaces may still change.
+> Not there yet: GitHub pull requests, research and plan tasks, the eval command, and the automatic
+> deletion of old files.
 
 ## What it is
 
@@ -21,6 +23,124 @@ posts, pushes or sends anything on its own.
 - **Evals from day one.** Fixture tasks with planted issues are graded by deterministic graders
   outside the harness, with a trajectory recorded for every attempt. CI replays recorded runs,
   so it never calls a model and needs no secrets.
+
+## First run
+
+The order matters: the self-test needs the daemon, and a task needs a passed self-test. The home
+folder is `~/evalwright`. For another one, add `--home <path>` to every `evalwright` command, and
+use that path in step 4.
+
+1. **Install.** You need Python 3.13 or later, [uv](https://docs.astral.sh/uv/), and Claude Code as
+   `claude` on your PATH, signed in as usual: tasks run with that login. In a checkout of this
+   repository, run the command below. The path of a wheel works in place of the dot.
+
+   ```sh
+   uv tool install --python 3.13 .
+   ```
+
+2. **Set up the home folder.** Run this in a terminal: on Linux it asks for a new passphrase for the
+   key that signs your decisions. On macOS the key goes into the login keychain.
+
+   ```sh
+   evalwright init
+   ```
+
+3. **Start the daemon** in a terminal of its own, and leave it running. Ctrl-C stops it. A task that
+   is running then is stopped too. Once the daemon runs again, the task is retried: after about a
+   minute the first time, and later if it was retried before.
+
+   ```sh
+   evalwright daemon --foreground
+   ```
+
+4. **Sign in for the self-test,** in another terminal. It has a Claude Code config folder of its own,
+   so it doesn't use your usual login. You do this once.
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/evalwright/selftest/config claude auth login
+   ```
+
+5. **Run the self-test.** It checks that Claude Code stays confined, in up to 18 short runs that cost
+   money or use your quota. Repeat it after each update of Claude Code. It has passed if every
+   check says `held`.
+
+   ```sh
+   evalwright doctor --live
+   ```
+
+6. **Add a task and follow it.** `fixture://mr-none-check` is a small made-up merge request that comes
+   with evalwright. `add mr` prints the task's ID, which is 1 for the first task.
+
+   ```sh
+   evalwright add mr fixture://mr-none-check
+   evalwright status
+   evalwright show 1
+   ```
+
+   `evalwright cancel 1` cancels a task. If it is running, Claude Code may take about a minute to
+   stop.
+
+7. **Decide.** `gates` lists the tasks that wait for you. Read the draft in
+   `~/evalwright/tasks/1/artifacts/review.md`, then approve or reject it. Both ask for the
+   passphrase, or on macOS for access to the keychain, and neither posts anything.
+
+   ```sh
+   evalwright gates
+   evalwright approve 1
+   ```
+
+   To reject the draft instead, run `evalwright reject 1`. If you changed its files yourself, approve
+   it with `evalwright approve 1 --edited`.
+
+### Your own merge requests
+
+Besides the made-up one, only merge requests on a GitLab host work today. They are read with git over
+SSH, so `ssh -T git@<host>` has to work without a question. Name the host in
+`~/evalwright/config.local.yaml`, then restart the daemon:
+
+```yaml
+drivers:
+  gitlab: { hosts: [gitlab.example.com] }
+labels:
+  rules:
+    - { id: my-gitlab, match: { host: gitlab.example.com }, label: work_confidential }
+endpoints:
+  - { id: claude-max, harness: claude_code, auth: subscription_login,
+      labels: [public, work_confidential] }
+```
+
+The last two parts are your decision that code from this host may go to the model behind that login.
+Without them, a merge request is `private` and fails with `LABEL_BLOCKED`. A list in this file
+replaces the whole list in `config.yaml`.
+
+```sh
+evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/1
+```
+
+The change is compared with the project's default branch. For another target, add
+`?target=<branch>` to the URL and put it in quotes. More is in SPEC.md, under
+[Config](SPEC.md#config), [Labels and endpoints](SPEC.md#labels-and-endpoints) and
+[GitLab driver](SPEC.md#gitlab-driver).
+
+### If a task fails
+
+`evalwright show <id>` has these words in `fail_code`, `fail_reason`, `error_code` or
+`terminal_reason`. "Retried" means that the task goes back to `queued` by itself, up to three times,
+after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
+
+| It says | What it means | What to do |
+|---|---|---|
+| `SELFTEST_REQUIRED` | No passed self-test for this version of Claude Code and these settings. Not retried. | Run `evalwright doctor --live`, then add the task again. |
+| `PREFLIGHT_FAILED` | A check before the run failed, such as the login to the host. Not retried. | Do what `fail_reason` says, then add the task again. |
+| `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error in the daemon's terminal and at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
+| `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
+| `artifact_unsafe` | A draft file was a link, not a regular file or over 1 MiB, so it wasn't kept. Retried. | Wait for the retry. If all of them fail, add the task again. |
+| `timeout` | The run was stopped at the time limit, 45 minutes by default. Not retried. | Add the task again. If that fails too, the change may be too large for one review. |
+| `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look for an error in the daemon's terminal. `~/evalwright/logs/daemon.log` has the times when the daemon started and stopped. |
+
+All codes are in [Error codes](SPEC.md#error-codes), and the rules for a retry in
+[Leases, retries and caps](SPEC.md#leases-retries-and-caps). `evalwright doctor` without `--live`
+checks the setup and costs nothing.
 
 ## Planned platforms
 
