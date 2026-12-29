@@ -1,6 +1,7 @@
 """The reset's safety checks: what each refuses, what it lets pass, and that it changes nothing."""
 
 import os
+import sqlite3
 import stat
 from collections.abc import Callable
 from contextlib import closing
@@ -267,6 +268,16 @@ def test_a_question_that_cannot_be_answered_blocks(leases, processes, add_lease,
     assert "can't tell" in message
     assert f"task {TASK} " in message
     assert str(RUNNER if question == "process_alive" else GROUP) in message
+
+
+def test_a_lease_without_its_attempt_is_refused(leases, processes, add_lease, db_path):
+    add_lease()
+    with closing(sqlite3.connect(db_path)) as conn, conn:  # enforces no foreign key
+        conn.execute("DELETE FROM attempts")
+    message = leases()
+    assert "can't tell" in message
+    assert f"task {TASK} " in message
+    assert str(GROUP) in message
 
 
 def test_a_group_that_was_seen_gone_is_not_looked_at(leases, processes, add_lease, home):

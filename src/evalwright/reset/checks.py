@@ -45,7 +45,7 @@ def check_leases(rows: StoreSnapshot, home: Path, processes: ProcessCheck | None
         # The runner comes first, so a harness it started just before it died is still seen.
         _check_runner(lease, processes)
         if lease.harness_gone_at is None:
-            _check_harness(lease, started[lease.attempt_id], home, processes)
+            _check_harness(lease, started.get(lease.attempt_id), home, processes)
 
 
 def check_containment(config: Config, paths: Iterable[str]) -> None:
@@ -77,7 +77,7 @@ def _check_runner(lease: Lease, processes: ProcessCheck) -> None:
 
 
 def _check_harness(
-    lease: Lease, attempt_started_at: int, home: Path, processes: ProcessCheck
+    lease: Lease, attempt_started_at: int | None, home: Path, processes: ProcessCheck
 ) -> None:
     task_dir = home / "tasks" / str(lease.task_id)
     group = _recorded_group(lease, task_dir / "run" / "harness.pgid")
@@ -86,6 +86,8 @@ def _check_harness(
     pgid, started_at = group
     harness = f"the harness of task {lease.task_id} (process group {pgid})"
     try:
+        if attempt_started_at is None:  # only a damaged database has no attempt for a lease
+            raise LookupError
         gone = _group_gone(
             pgid, started_at, attempt_started_at, task_dir / "work" / "tmp", processes
         )

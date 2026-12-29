@@ -671,6 +671,30 @@ def test_a_group_has_the_tmpdir_of_its_processes(looker, leaderless_group):
     assert looker.group_has_tmpdir(other, TMPDIR) is False
 
 
+def test_a_tmpdir_is_known_by_another_path_to_the_same_home(looker, leaderless_group, tmp_path):
+    """``--home`` may be a link for the daemon and not for a reset, or the other way round."""
+    home, link = tmp_path / "own", tmp_path / "link"
+    for task_id in (7, 8):
+        (home / f"tasks/{task_id}/work/tmp").mkdir(parents=True)
+    link.symlink_to(home)
+    for started_in, asked_for in ((home, link), (link, home), (link / "../own", home)):
+        own = str(started_in / "tasks/7/work/tmp")
+        pgid = leaderless_group(leaving(READY_SLEEPER), TMPDIR=own)
+        assert looker.group_has_tmpdir(pgid, asked_for / "tasks/7/work/tmp") is True
+        assert looker.group_has_tmpdir(pgid, asked_for / "tasks/8/work/tmp") is False
+
+
+def test_a_link_that_the_harness_made_is_not_followed(looker, leaderless_group, tmp_path):
+    """The harness can replace ``work/tmp``, and another group may use the folder it points at."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    own = tmp_path / "own/tasks/7/work/tmp"
+    own.parent.mkdir(parents=True)
+    own.symlink_to(shared)
+    pgid = leaderless_group(leaving(READY_SLEEPER), TMPDIR=str(shared))
+    assert looker.group_has_tmpdir(pgid, own) is False
+
+
 def test_one_process_with_the_tmpdir_is_enough(looker, leaderless_group):
     env = "env=dict(os.environ, TMPDIR='/example/other')"
     child = f"subprocess.Popen([sys.executable, '-c', {SLEEPER!r}], {env})"

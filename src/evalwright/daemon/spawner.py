@@ -119,8 +119,7 @@ class ProcessSpawner:
         One that has ended or whose environment can't be read doesn't count. Raises ``OSError`` or
         ``subprocess.SubprocessError`` if the processes can't be listed.
         """
-        wanted = b"TMPDIR=" + os.fsencode(tmpdir)
-        return any(_tmpdir_entry(pid) == wanted for pid in _pids() if _is_in_group(pid, pgid))
+        return any(_has_tmpdir(pid, tmpdir) for pid in _pids() if _is_in_group(pid, pgid))
 
     def restarted_since(self, at: int) -> bool:
         """Whether the computer was started after ``at``, in Unix seconds.
@@ -157,6 +156,23 @@ def _is_in_group(pid: int, pgid: int) -> bool:
     try:
         return os.getpgid(pid) == pgid
     except ProcessLookupError:  # it has just ended
+        return False
+
+
+def _has_tmpdir(pid: int, tmpdir: Path) -> bool:
+    """Whether the process has ``tmpdir`` as its ``TMPDIR``, by this or another path to its home.
+
+    Only the folder that holds it is resolved: the harness can put a link in place of ``tmpdir``.
+    """
+    entry = _tmpdir_entry(pid)
+    if entry is None:
+        return False
+    found = Path(os.fsdecode(entry.removeprefix(b"TMPDIR=")))
+    if found == tmpdir:
+        return True
+    try:
+        return found.name == tmpdir.name and os.path.samefile(found.parent, tmpdir.parent)
+    except OSError:  # one of them isn't there
         return False
 
 
