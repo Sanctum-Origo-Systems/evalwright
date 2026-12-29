@@ -6,10 +6,12 @@ SPEC.md#task-lifecycle and SPEC.md#leases-retries-and-caps.
 import contextlib
 import signal
 import sqlite3
+import unicodedata
 from collections.abc import Callable
 from dataclasses import fields, replace
 from typing import NamedTuple
 
+from evalwright.adapters.redact import redact_args
 from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
@@ -49,6 +51,7 @@ class _Failure(NamedTuple):
 
     code: ErrorCode
     check: str | None  # None if the error doesn't name its check
+    hint: str | None = None  # what to do about it, as the error has it; None without one
 
 
 class _Ready(NamedTuple):
@@ -65,6 +68,24 @@ def _bug(error: Exception) -> _Failure:
     Its message is dropped, because it may hold a path.
     """
     return _Failure(ErrorCode.PREFLIGHT_FAILED, type(error).__name__)
+
+
+def _fail_reason(failure: _Failure) -> str | None:
+    """The task's ``fail_reason``: the check, then ``: `` and the hint, or the one there is.
+
+    It is one line without control characters, redacted and cut to 200 characters.
+    """
+    lines = [_one_line(text) for text in (failure.check, failure.hint) if text]
+    # Redacted only now: an invisible character inside a token would hide it from the scanner.
+    return redact_args(": ".join(line for line in lines if line)) or None
+
+
+def _one_line(text: str) -> str:
+    """``text`` with one space for each run of whitespace, and without Unicode's C categories."""
+    visible = (
+        char for char in text if char.isspace() or not unicodedata.category(char).startswith("C")
+    )
+    return " ".join("".join(visible).split())
 
 
 class Scheduler:
@@ -220,8 +241,13 @@ class Scheduler:
             tested_version = self._tested_version()
             self._preflight.run(task, self._home / "tasks" / str(task.id))
         except EvalwrightError as error:
-            check = (error.data or {}).get("check")
-            return _Failure(error.code, check if isinstance(check, str) else None)
+            data = error.data or {}
+            check, hint = data.get("check"), data.get("hint")
+            return _Failure(
+                error.code,
+                check if isinstance(check, str) else None,
+                hint if isinstance(hint, str) and hint else None,
+            )
         except Exception as error:
             return _bug(error)
         try:
@@ -262,7 +288,7 @@ class Scheduler:
         )
         self._conn.execute(
             "UPDATE tasks SET fail_code = ?, fail_reason = ? WHERE id = ?",
-            (failure.code.name, failure.check, task_id),
+            (failure.code.name, _fail_reason(failure), task_id),
         )
 
     def _start_attempt(self, task_id: int, ready: _Ready) -> bool:

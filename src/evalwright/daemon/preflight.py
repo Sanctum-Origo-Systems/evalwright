@@ -51,8 +51,9 @@ class Preflight:
 def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DRIVERS) -> Check:
     """Empty ``work/`` in the task folder ``path``, and fetch the task's source into it.
 
-    If the driver's error names a check, the result has that name. The name is stored, so any
-    other text there is not used. A hint never holds an error's text, because it may name a path.
+    If the driver's error names a check, the result has that name, and the error's hint if it has
+    one. Both are stored, so if any other text is in place of the name, neither is used. An
+    error's message is never used, because it may name a path.
     A task without a source fails, as no driver handles it.
     """
     source = task.source
@@ -66,10 +67,12 @@ def fetch_source(task: Task, path: Path, *, drivers: Sequence[SourceDriver] = DR
     try:
         driver.fetch(source, path / "work")
     except EvalwrightError as error:
-        check = (error.data or {}).get("check")
-        named = isinstance(check, str) and _CHECK_NAME.fullmatch(check)
-        name = check if named else _FETCH_SOURCE
-        return Check(False, name, "the driver can't serve the task's source")
+        data = error.data or {}
+        check, hint = data.get("check"), data.get("hint")
+        own_hint = "the driver can't serve the task's source"
+        if not (isinstance(check, str) and _CHECK_NAME.fullmatch(check)):
+            return Check(False, _FETCH_SOURCE, own_hint)
+        return Check(False, check, hint if isinstance(hint, str) and hint else own_hint)
     except OSError:
         return Check(False, _FETCH_SOURCE, "the task's source can't be read or written")
     return Check(True, _FETCH_SOURCE, "")
