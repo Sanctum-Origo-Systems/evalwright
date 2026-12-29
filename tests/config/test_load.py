@@ -132,6 +132,16 @@ def test_a_host_that_can_never_match_is_refused(tmp_path, name, text, named):
 
 
 @pytest.mark.parametrize("name", FILES)
+def test_a_cloud_endpoint_without_a_provider_is_refused(tmp_path, name):
+    (tmp_path / name).write_text(
+        "endpoints: [{id: cloud, harness: claude_code, auth: cloud_profile, labels: [public]}]",
+        encoding="utf-8",
+    )
+    named = "endpoints[0].env (id 'cloud') must turn on a cloud provider: "
+    assert _error(tmp_path).startswith(f"config: {named}")
+
+
+@pytest.mark.parametrize("name", FILES)
 @pytest.mark.parametrize("text", ["- 1", "[]", "false", "version"])
 def test_a_file_that_is_not_a_mapping_is_refused(tmp_path, name, text):
     (tmp_path / name).write_text(text, encoding="utf-8")
@@ -204,7 +214,8 @@ def test_a_key_next_to_a_merge_overrides_the_merged_one(tmp_path, second):
     _write(
         tmp_path,
         "endpoints:\n"
-        "  - &one {id: one, harness: claude_code, auth: cloud_profile, labels: [public]}\n"
+        "  - &one {id: one, harness: claude_code, auth: cloud_profile, labels: [public],\n"
+        "          env: {CLAUDE_CODE_USE_BEDROCK: '1'}}\n"
         f"  - {second}",
     )
     one, two = _plain(load(tmp_path).data["endpoints"])
@@ -214,10 +225,11 @@ def test_a_key_next_to_a_merge_overrides_the_merged_one(tmp_path, second):
 
 def test_a_mapping_with_a_merge_can_be_merged_before_it_is_built(tmp_path):
     # PyYAML builds the outer mappings first, so `notes` flattens the second env before its turn.
+    # `notes` allows no key but `enabled`, so the env can't have a cloud provider's switch.
     _write(
         tmp_path,
         "endpoints:\n"
-        "  - &one {id: one, harness: claude_code, auth: cloud_profile, labels: [public],\n"
+        "  - &one {id: one, harness: claude_code, auth: subscription_login, labels: [public],\n"
         "          env: &env {enabled: a}}\n"
         "  - {<<: *one, id: two, env: &both {<<: *env, enabled: b}}\n"
         "notes: {<<: *both}",

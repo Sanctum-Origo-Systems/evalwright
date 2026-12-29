@@ -330,7 +330,8 @@ def make_home(tmp_path, no_hang):
 
 def test_a_task_is_dispatched_with_the_first_endpoint_and_the_harness(make_home):
     entry = "{ id: %s, harness: claude_code, auth: %s, labels: [public] }"
-    entries = (entry % ("one", "cloud_profile"), entry % ("two", "subscription_login"))
+    cloud = "cloud_profile, env: { CLAUDE_CODE_USE_BEDROCK: '1' }"
+    entries = (entry % ("one", cloud), entry % ("two", "subscription_login"))
     home = make_home(f"endpoints: [{', '.join(entries)}]")
     task_id = home.add_task()
     home.run()

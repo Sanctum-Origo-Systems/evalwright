@@ -15,6 +15,17 @@ class ConfigError(Exception):
     """A config document that breaks the schema. The message is one line."""
 
 
+# The variables that each turn on a cloud model provider (SPEC.md#provider-switches), in
+# alphabetical order. A new provider is one more line here.
+PROVIDER_SWITCHES = (
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+)
+
 # Raises ConfigError if the value, found at the dotted path, is wrong.
 type Check = Callable[[object, str], None]
 
@@ -248,6 +259,23 @@ def _refuse_unsafe(doc: dict) -> None:
         raise _refuse("harness.claude_code.sandbox", "must be auto")
 
 
+def _refuse_no_provider(endpoints: list[dict]) -> None:
+    """Refuse a ``cloud_profile`` endpoint whose ``env`` turns no cloud provider on.
+
+    The harness would silently use whatever login it finds, maybe that of another account.
+    """
+    for index, endpoint in enumerate(endpoints):
+        if endpoint["auth"] != "cloud_profile":
+            continue
+        env = endpoint.get("env", {})
+        values = [env.get(name, "").lower() for name in PROVIDER_SWITCHES]
+        if not any(value in ("1", "true", "yes", "on") for value in values):
+            raise _refuse(
+                f"endpoints[{index}].env (id '{_one_line(endpoint['id'])}')",
+                f'must turn on a cloud provider: set one of {", ".join(PROVIDER_SWITCHES)} to "1"',
+            )
+
+
 def _refuse_repeated_ids(items: list[dict], path: str) -> None:
     first: dict[str, int] = {}
     for index, item in enumerate(items):
@@ -295,4 +323,5 @@ def validate(doc: dict) -> None:
     """
     _document(doc, "")
     _refuse_unsafe(doc)
+    _refuse_no_provider(doc["endpoints"])
     _refuse_contradictions(doc)
