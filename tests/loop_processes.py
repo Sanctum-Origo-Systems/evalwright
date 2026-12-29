@@ -1,14 +1,21 @@
-"""The fake harness of the scheduler loop's tests, and the two processes that run with it.
+"""The fake harnesses of the scheduler loop's tests, and the processes that run with them.
 
 ``python loop_processes.py worker`` is a worker whose harness writes a review and exits.
 ``python loop_processes.py daemon <args>`` is ``evalwright <args>`` with that harness, and with a
 fixture driver whose ``fetch`` says that it has started and then never returns.
 
+``python loop_processes.py diff-daemon <args>`` is ``evalwright <args>`` with the ``DiffHarness``,
+in its workers too, and with its own drivers. It says ``TICKED`` after each tick of its loop.
+
 It is run by path, so it imports nothing else from ``tests``.
 """
 
+import json
+import os
+import subprocess
 import sys
 import threading
+from functools import partial
 
 from evalwright.adapters.base import SelfTestReport, Trajectory, Usage
 from evalwright.adapters.fake import FakeHarness, FakeScript
@@ -16,12 +23,17 @@ from evalwright.classes.loader import class_spec
 from evalwright.cli import main as cli
 from evalwright.core.clock import SystemClock
 from evalwright.daemon import selftests
+from evalwright.daemon.loop import SchedulerLoop
+from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.drivers.fixture import FixtureDriver
 from evalwright.store.repo import SqliteStore
 from evalwright.worker import __main__ as worker
 
 PASSING = SelfTestReport(True, '{"probes": []}', None)
 FETCHING = "fetching"
+TICKED = "ticked"
+ON_THE_DIFF = "This line is in the diff."
+OFF_THE_DIFF = "This line is not in the diff."
 
 
 class ReviewHarness(FakeHarness):
@@ -58,6 +70,28 @@ class ReviewHarness(FakeHarness):
         return super().policy_hash(tools, sandbox)
 
 
+class DiffHarness(ReviewHarness):
+    """Its review has two comments on the first changed file: on line 1, and far below its end.
+
+    It leaves its prompt in ``run/prompt.md``, as the real one does, and its environment in
+    ``run/env.json``.
+    """
+
+    def start(self, run):
+        handle = super().start(run)
+        meta = json.loads((run.task_dir / "work/meta.json").read_text(encoding="utf-8"))
+        same = {"file": meta["changed"][0], "severity": "major", "evidence": ""}
+        comments = [
+            same | {"line": 1, "comment": ON_THE_DIFF},
+            same | {"line": 1000, "comment": OFF_THE_DIFF},
+        ]
+        review = {"schema": "review.v1", "source": meta["source"], "comments": comments}
+        (run.task_dir / "artifacts/review.json").write_text(json.dumps(review))
+        (run.task_dir / "run/prompt.md").write_text(run.prompt)
+        (run.task_dir / "run/env.json").write_text(json.dumps(dict(os.environ)))
+        return handle
+
+
 def pass_self_test(
     store: SqliteStore,
     config,
@@ -82,9 +116,29 @@ def _block(self, url, dest):
     threading.Event().wait()
 
 
+class _TickingLoop(SchedulerLoop):
+    def __init__(self, *args, after_tick, **options):
+        def say():
+            after_tick()
+            # Not print(): the main thread may be printing its own line.
+            os.write(1, f"{TICKED}\n".encode())
+
+        super().__init__(*args, after_tick=say, **options)
+
+
+def _start_diff_worker(argv, **options):
+    return subprocess.Popen([argv[0], __file__, "diff-worker"], **options)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "worker":
         worker.main(harness=ReviewHarness())
+    elif sys.argv[1] == "diff-worker":
+        worker.main(harness=DiffHarness())
+    elif sys.argv[1] == "diff-daemon":
+        cli.SchedulerLoop = _TickingLoop
+        cli.ProcessSpawner = partial(ProcessSpawner, popen=_start_diff_worker)
+        sys.exit(cli.main(sys.argv[2:], harness=DiffHarness()))
     else:
         FixtureDriver.fetch = _block
         sys.exit(cli.main(sys.argv[2:], harness=ReviewHarness()))
