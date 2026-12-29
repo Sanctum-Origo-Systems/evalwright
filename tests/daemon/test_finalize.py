@@ -128,6 +128,7 @@ class Queue:
         self.clock = FakeClock(NOW)
         self.spawner = FakeSpawner(self.clock)
         self.rng = _rng()
+        self.installation_changed = False
         self.restart(conn)
 
     def restart(self, conn, config=None):
@@ -147,6 +148,7 @@ class Queue:
             endpoint_allows=lambda endpoint, task: True,
             harness="fake",
             harness_version=lambda: "1.2.3",
+            installation_changed=lambda: self.installation_changed,
             rng=self.rng,
         )
 
@@ -353,6 +355,21 @@ def test_a_real_ok_finish_opens_one_gate(queue):
     assert stored["attempt_id"] == run.id
     assert stored["idempotency_key"] == run.params()["idempotency_key"]
     assert stored["at"] == NOW + 60
+
+
+def test_a_finish_opens_its_gate_after_an_update_of_the_installation(queue):
+    run = queue.run()
+    waiting = queue.add_task()
+    queue.installation_changed = True
+    queue.scheduler.tick()
+
+    assert queue.finish(run)["state"] == "waiting_gate"
+    [gate] = queue.rows("gates")
+    assert (gate["attempt_id"], gate["status"]) == (run.id, "open")
+
+    queue.scheduler.tick()  # the slot is free now
+    assert queue.store.get_task(waiting).state == "queued"
+    assert len(queue.spawner.spawns) == 1
 
 
 @pytest.mark.parametrize("fixture", [False, True], ids=["real", "fixture"])

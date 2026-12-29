@@ -19,7 +19,7 @@ from pathlib import Path
 
 import loop_processes
 import pytest
-from loop_processes import FETCHING, ReviewHarness, pass_self_test
+from loop_processes import FETCHING, TICKED, ReviewHarness, pass_self_test
 
 import evalwright
 from evalwright.adapters.claude_code import policy_hash
@@ -609,6 +609,58 @@ def test_sigterm_during_a_fetch_ends_the_daemon_and_the_next_one_resets_the_task
     finally:
         for process in processes:
             process.kill()
+            process.communicate()
+
+
+def test_a_daemon_whose_installation_was_updated_starts_no_task_until_a_restart(
+    short_tmp, monkeypatch, capsys
+):
+    home, lib = short_tmp / "h", short_tmp / "lib"
+    (home / "tasks").mkdir(parents=True)
+    (home / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
+    package = Path(evalwright.__file__).parent
+    shutil.copytree(package, lib / "evalwright", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setenv("PYTHONPATH", str(lib))  # so the daemon runs from the copy
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    processes = []
+
+    def start(mode, *lines):
+        command = [sys.executable, loop_processes.__file__, mode, *FOREGROUND, "--home", home]
+        process = subprocess.Popen(command, start_new_session=True, **pipes)
+        processes.append(process)
+        _expect(process, "evalwright daemon ready", *lines)
+        return process
+
+    try:
+        with closing(db.connect(home / "evalwright.db")) as conn:
+            db.migrate(conn)
+            pass_self_test(SqliteStore(conn, SystemClock()), load(home))
+            first = start("diff-daemon", TICKED)
+            with open(lib / "evalwright/worker/runner.py", "a") as file:
+                file.write("# updated\n")
+            params = {"class": "mr_review", "template": "mr", "source": "fixture://mr-none-check"}
+            tasks = []
+            for _ in range(2):
+                tasks.append(call("task.add", params, home=home)["task_id"])
+                _expect(first, TICKED)
+
+            assert main(["status", "--home", str(home)]) == 0
+            assert capsys.readouterr().out.count("queued") == 2
+            query = "SELECT task_id FROM audit WHERE action = 'preflight_started'"
+            assert conn.execute(query).fetchall() == []
+
+            first.send_signal(signal.SIGTERM)
+            line = "evalwright: evalwright was updated: restart the daemon to run more tasks\n"
+            assert first.communicate(timeout=WAIT_SECONDS) == ("", line)
+            assert first.returncode == 0
+
+            start("daemon", FETCHING)
+            assert conn.execute(query).fetchall() == [(tasks[0],)]
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                # With a worker that it shouldn't have started, which would keep the pipes open.
+                os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
 
 

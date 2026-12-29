@@ -51,6 +51,7 @@ from evalwright.core.errors import EvalwrightError, exit_code
 from evalwright.daemon import selftests
 from evalwright.daemon.context import build_context
 from evalwright.daemon.finalize_guards import revoke_finished_attempts
+from evalwright.daemon.installation import InstallationWatch
 from evalwright.daemon.listener import DaemonStartError
 from evalwright.daemon.loop import SchedulerLoop, open_scheduler
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
@@ -103,6 +104,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
     """Serve the API and run the scheduler until SIGINT, SIGTERM or SIGHUP."""
+    installation = InstallationWatch()  # first: an update from here on is noticed
     config = load_config(args.home)
     endpoint = _endpoint_for_tasks(config)
     harness = args.harness or _harness(args.home, endpoint, "endpoints[0]")
@@ -125,7 +127,15 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             partial(build_context, config=config, harness=harness), config.socket_path()
         )
         loop = SchedulerLoop(
-            partial(open_scheduler, config, clock, harness, spawner, drivers=drivers),
+            partial(
+                open_scheduler,
+                config,
+                clock,
+                harness,
+                spawner,
+                drivers=drivers,
+                installation_changed=installation.changed,
+            ),
             config.data["scheduler"]["tick_seconds"],
             db_path=config.db_path(),
             after_tick=daemon.drop_ended_statuses,
