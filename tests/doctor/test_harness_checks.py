@@ -15,6 +15,7 @@ from evalwright.doctor.checks import CHECKS, CheckResult, DoctorContext, Status
 
 SECRET = "fictitious secret text"
 CLAUDE = "/opt/example/bin/claude"
+LAUNCHER = 'claude is a launcher or another build, see "Launchers" in SECURITY.md'
 HARNESS_CHECKS = ["harness_installed", "harness_version", "sandbox_prereqs", "selftest"]
 
 # Not one of the shipped classes: they are all parsed-only.
@@ -68,6 +69,38 @@ def test_harness_installed_follows_the_injected_which(tmp_path):
     assert "claude" in _not_passed(missing, "harness_installed", Status.FAIL)
 
 
+def _installed(home: Path, claude: Path) -> CheckResult:
+    return checks.harness_installed(_ctx(home, which={"claude": str(claude)}.get))
+
+
+@pytest.mark.parametrize("links", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("content", "status", "hint"),
+    [
+        (b"#!/bin/sh\nexec /opt/example/claude\n", Status.WARN, LAUNCHER),
+        (b"#!", Status.WARN, LAUNCHER),
+        (b"\x7fELF #!/bin/sh\n", Status.PASS, ""),
+        (b"#", Status.PASS, ""),
+        (b"", Status.PASS, ""),
+    ],
+    ids=["script", "only the mark", "program", "one byte", "empty"],
+)
+def test_a_script_is_a_warning_and_a_link_alone_is_none(tmp_path, links, content, status, hint):
+    claude = tmp_path / "program"
+    claude.write_bytes(content)
+    for number in range(links):
+        link = tmp_path / f"link{number}"
+        link.symlink_to(claude)
+        claude = link
+    assert _installed(tmp_path, claude) == CheckResult("harness_installed", status, hint)
+
+
+def test_a_claude_that_cannot_be_read_passes(tmp_path):
+    # Not a file without the permission: root could read it.
+    for claude in (tmp_path, tmp_path / "none"):
+        assert _installed(tmp_path, claude) == CheckResult("harness_installed", Status.PASS, "")
+
+
 # harness_version
 
 PUBLIC_VERSION = FORMS["public"].printed.encode()
@@ -93,10 +126,24 @@ def _version(
     return result
 
 
-@pytest.mark.parametrize(("printed", "version"), [*FORMS.values(), ("2.1.358", "2.1.358")])
+@pytest.mark.parametrize(("printed", "version"), [FORMS["public"], ("2.1.358", "2.1.358")])
 def test_the_tested_version_passes(tmp_path, printed, version):
     result = _version(tmp_path, (0, printed.encode()), tested=version)
     assert result == CheckResult("harness_version", Status.PASS, "")
+
+
+@pytest.mark.parametrize(
+    ("printed", "version"),
+    [
+        FORMS["name-first"],
+        ("claude 2.1.358\n", "2.1.358"),
+        ("2.1.358 (Example Build)\n", "2.1.358"),
+        ("2.1.358 (Claude Code)\nExample Build\n", "2.1.358"),
+    ],
+)
+def test_the_tested_version_in_another_form_is_a_warning(tmp_path, printed, version):
+    result = _version(tmp_path, (0, printed.encode()), tested=version)
+    assert result == CheckResult("harness_version", Status.WARN, LAUNCHER)
 
 
 @pytest.mark.parametrize("installed", ["2.1.359", "2.1.35", "2.1.3580", "1.0.0", "2.1.358-beta.1"])
