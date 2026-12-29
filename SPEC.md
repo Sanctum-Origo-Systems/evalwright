@@ -1345,6 +1345,11 @@ drivers](#source-drivers) has the exact rule). What is deleted, and when, is in
 [Retention](#retention). A task is active when it isn't terminal or holds a lease row (a stuck lease
 keeps its task's folders whatever the task's state).
 
+`evalwright reset` deletes nothing in a folder that has neither a `config.yaml` nor the database,
+since `--home` can name an ordinary folder by mistake. It also refuses while a lease's runner or
+harness is alive, and while `run/harness.pgid` of a task folder that has no row names a harness that
+is: the database can be lost while a worker still runs.
+
 ## Retention
 
 FR-7. What evalwright deletes by itself. Only the daemon does it, in a sweep: after its first tick,
@@ -1433,7 +1438,8 @@ notes: { enabled: false }
 
 The home is `~/evalwright`, or `--home <path>`. `init` writes no `socket:` or `db:`, so they
 default to `<home>/evalwright.sock` and `<home>/evalwright.db` and move with `--home`; a config
-may set either to another path.
+may set either to another path. `evalwright reset` refuses a database that is really outside the
+home, or in its `tasks/`, `evidence/` or `evals/`, which it empties.
 
 An endpoint's `auth` is `subscription_login` (the harness's own login) or `cloud_profile` (a
 cloud model provider, through the variables in its `env`); the self-test's auth path uses the
