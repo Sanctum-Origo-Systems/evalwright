@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from drivers.git_host import HOST, GitHost
+from drivers.git_host import GIT_HOST, HOST, GitHost
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
@@ -463,6 +463,14 @@ def test_a_failure_of_ssh_says_how_to_check_the_login(host, refused, code):
     host.exit_with(code)
     refused(UNREADABLE)
     assert len(host.calls) == 1  # nothing is retried
+
+
+def test_a_website_that_does_not_serve_git_can_not_be_read(host, refused, work):
+    _merge_request(host)
+    host.serve_as(GIT_HOST)
+    refused(UNREADABLE)
+    assert [call.host for call in host.calls] == [HOST]  # no retry, and no other name
+    assert list(work.iterdir()) == []
 
 
 def test_a_listing_that_is_too_long_can_not_be_read(host, refused, monkeypatch):

@@ -3,6 +3,8 @@
 ``GitHost`` puts a small ``ssh`` script first on ``PATH``. It never opens a connection: it
 serves bare repositories from a temporary folder. What it does is set through files, because
 the environment of the commands under test holds nothing a test could add.
+
+It answers for one host name. Asked for any other, it fails as ``ssh`` does when nothing answers.
 """
 
 import os
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HOST = "gitlab.example.test"
+GIT_HOST = "ssh.gitlab.example.test"  # where git is, if the website's host doesn't serve it
 
 # The last argument is `git-upload-pack '/<project>.git'`, or `git@<host>` for a login. `alive`
 # is open for writing for as long as the script or its child lives. Nothing opens `gate`, so
@@ -25,6 +28,14 @@ n=1
 while ! mkdir "calls/$n" 2>/dev/null; do n=$((n + 1)); done
 printf '%s\\n' "$@" >"calls/$n/args"
 env >"calls/$n/env"
+for arg; do
+  case $arg in
+    "git@$(cat serves)") ;;
+    git@*)
+      printf 'ssh: connect to host %s port 22: Connection timed out\\n' "${{arg#git@}}" >&2
+      exit 255 ;;
+  esac
+done
 if [ -e stderr ]; then cat stderr >&2; fi
 if [ -e child ] || [ -e wait ]; then
   exec 3>alive
@@ -61,6 +72,12 @@ class Call:
     args: list[str]
     env: dict[str, str]
 
+    @property
+    def host(self) -> str:
+        """The host that was asked for."""
+        (host,) = (arg.removeprefix("git@") for arg in self.args if arg.startswith("git@"))
+        return host
+
 
 class GitHost:
     """The stand-in, its repositories and the environment that finds it."""
@@ -77,6 +94,7 @@ class GitHost:
         ssh = self.bin / "ssh"
         ssh.write_text(_SCRIPT.format(folder=shlex.quote(str(folder))), encoding="utf-8")
         ssh.chmod(0o755)
+        self.serve_as(HOST)
         self.environ = {
             "PATH": f"{self.bin}:{os.environ.get('PATH', os.defpath)}",
             "HOME": str(self.home),
@@ -125,7 +143,11 @@ class GitHost:
         assert done.returncode == 0, done.stderr
         return done.stdout.decode().strip()
 
-    # What the stand-in does
+    # What the stand-in does. All but ``serve_as`` is only for the host that is served.
+
+    def serve_as(self, name: str) -> None:
+        """Answer for the host ``name`` only, instead of ``HOST``."""
+        (self._folder / "serves").write_text(name, encoding="ascii")
 
     def exit_with(self, code: int) -> None:
         """Exit with ``code`` instead of serving."""
