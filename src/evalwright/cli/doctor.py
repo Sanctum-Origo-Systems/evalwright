@@ -5,8 +5,11 @@
 
 import argparse
 import os
+import select
+import selectors
 import signal
 import subprocess
+import time
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import asdict, replace
@@ -17,7 +20,6 @@ from evalwright.adapters.redact import redact
 from evalwright.cli import tasks
 from evalwright.cli.text import MAX_COLUMNS, columns, fitting, one_line
 from evalwright.config.load import Config, load
-from evalwright.config.schema import ConfigError
 from evalwright.doctor.checks import CHECKS, CheckResult, DoctorContext, Status
 from evalwright.security.keystore import KeyStore
 from evalwright.security.keystore_linux import LinuxFileKeyStore
@@ -25,6 +27,9 @@ from evalwright.security.keystore_macos import MacKeychainKeyStore, Runner
 
 PROGRAM_SECONDS = 10.0
 """How long a program that a check runs may take."""
+
+MAX_OUTPUT = 1024 * 1024
+"""How many bytes a program that a check runs may print, on stdout and stderr together."""
 
 _CUT = "..."
 _SHORTEST_PATH = 12  # columns. With them, a line still has room for what is wrong with the path.
@@ -47,7 +52,7 @@ def run_checks(args: argparse.Namespace) -> int:
 def _context(args: argparse.Namespace) -> DoctorContext:
     try:
         config = load(args.home)
-    except ConfigError:
+    except Exception:  # not only ConfigError: deep nesting is a RecursionError
         config = None  # the ``config`` check says why
     run = args.run
     if run is None:
@@ -79,7 +84,8 @@ def run_program(
     """Run a program with ``env`` as its whole environment. Nothing it started outlives the call.
 
     Raises ``subprocess.TimeoutExpired`` if it, or a child that has its output, takes longer than
-    ``seconds``. A process that leaves the program's process group isn't followed.
+    ``seconds``, and another ``subprocess.SubprocessError`` if they print more than ``MAX_OUTPUT``.
+    A process that leaves the program's process group isn't followed.
     """
     process = subprocess.Popen(
         argv,
@@ -92,12 +98,52 @@ def run_program(
     )
     with process:  # closes the pipes and waits for the program
         try:
-            stdout, stderr = process.communicate(stdin, timeout=seconds)
+            stdout, stderr = _communicate(process, stdin, seconds)
         finally:  # after a Ctrl-C too, which doesn't reach another session
             # macOS refuses to signal a group whose processes have all ended but aren't reaped.
             with suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGKILL)
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _communicate(
+    process: subprocess.Popen[bytes], stdin: bytes, seconds: float
+) -> tuple[bytes, bytes]:
+    """As ``process.communicate``, which has no limit on what it keeps in memory."""
+    deadline = time.monotonic() + seconds
+    output = {process.stdout: bytearray(), process.stderr: bytearray()}
+    unsent = memoryview(stdin)
+    with selectors.DefaultSelector() as selector:
+        for pipe in output:
+            selector.register(pipe, selectors.EVENT_READ)
+        if stdin:
+            selector.register(process.stdin, selectors.EVENT_WRITE)
+        else:
+            process.stdin.close()
+        while selector.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(process.args, seconds)
+            for key, _ in selector.select(left):
+                pipe = key.fileobj
+                if pipe is process.stdin:
+                    try:
+                        # A pipe that is ready takes this much without blocking.
+                        unsent = unsent[os.write(key.fd, unsent[: select.PIPE_BUF]) :]
+                    except BrokenPipeError:  # the program doesn't read the rest
+                        unsent = unsent[:0]
+                    ended = not unsent
+                else:
+                    piece = os.read(key.fd, 65536)
+                    if sum(map(len, output.values())) + len(piece) > MAX_OUTPUT:
+                        raise subprocess.SubprocessError(f"it printed more than {MAX_OUTPUT} bytes")
+                    output[pipe] += piece
+                    ended = not piece
+                if ended:
+                    selector.unregister(pipe)
+                    pipe.close()
+    process.wait(max(deadline - time.monotonic(), 0))  # it may have closed its output and go on
+    return bytes(output[process.stdout]), bytes(output[process.stderr])
 
 
 def _without_secrets(result: CheckResult) -> CheckResult:

@@ -245,6 +245,19 @@ def test_a_path_is_shortened_in_its_middle_and_only_as_far_as_needed():
     assert line.endswith("ppp/end")
 
 
+def test_a_config_that_is_nested_too_deeply_fails_its_check_and_not_the_command(home, run):
+    (home / "config.yaml").write_text("a: " + "{a: " * 5000)
+    code, lines = run()
+    assert code == 1
+    assert _parsed(lines)["config"][0] == "FAIL"
+    code, [text] = run("--json")
+    assert code == 1
+    results = {result["name"]: result for result in json.loads(text)["results"]}
+    assert list(results) == BASE + HARNESS
+    assert results["config"]["status"] == "fail"
+    assert "RecursionError" in results["config"]["hint"]
+
+
 def test_json_lists_every_check_wherever_the_flag_is(home, capsys, run):
     text_code, lines = run()
     outputs = []
@@ -430,6 +443,38 @@ def test_a_program_has_a_session_of_its_own_and_only_the_given_input_and_variabl
     assert (done.stdout, done.stderr) == (b"True value False text\n", b"problem\n")
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_program_that_prints_far_too_much_is_an_error(stream):
+    # Not without end: if the limit were gone, that would fill the memory.
+    script = f"import sys\nfor _ in range(64): sys.{stream}.buffer.write(bytes(1_000_000))"
+    with pytest.raises(subprocess.SubprocessError) as raised:
+        _run_python(script)
+    assert not isinstance(raised.value, subprocess.TimeoutExpired)
+
+
+def test_the_limit_is_for_stdout_and_stderr_together():
+    half = doctor.MAX_OUTPUT // 2
+    script = "import sys; sys.stdout.write('o' * {}); sys.stderr.write('e' * {})"
+    done = _run_python(script.format(half, half))
+    assert (done.stdout, done.stderr) == (b"o" * half, b"e" * half)
+    with pytest.raises(subprocess.SubprocessError):
+        _run_python(script.format(half, half + 1))
+
+
+def test_a_program_gets_a_long_input_whole_but_need_not_read_it():
+    text = bytes(range(256)) * 2000  # more than a pipe holds
+    script = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+    assert _run_python(script, text).stdout == text
+    assert _run_python("print('done')", text).stdout == b"done\n"
+
+
+def test_a_program_that_closes_its_output_and_goes_on_is_out_of_time_too():
+    with pytest.raises(subprocess.TimeoutExpired):
+        doctor.run_program(
+            ["/bin/sh", "-c", "exec /bin/sleep 60 > /dev/null 2>&1"], b"", env={}, seconds=0.5
+        )
+
+
 def test_what_a_program_leaves_behind_is_ended_too(held):
     done = doctor.run_program(
         ["/bin/sh", "-c", f"exec 3> '{held.path}'; /bin/sleep 60 > /dev/null 2>&1 & echo done"],
@@ -448,7 +493,7 @@ def test_an_interrupt_ends_the_program(monkeypatch):
         started.append(process)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    monkeypatch.setattr(doctor, "_communicate", interrupted)
     with pytest.raises(KeyboardInterrupt):
         doctor.run_program(["/bin/sleep", "60"], b"", env={}, seconds=WAIT_SECONDS)
     [process] = started
