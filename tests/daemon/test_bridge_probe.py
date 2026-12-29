@@ -528,9 +528,13 @@ def probe_in_time():
     return results[0]
 
 
-def end_the_stuck_thread():
-    """Wait for the thread that the probe left behind, which must be there and may end now."""
+def the_stuck_thread():
+    """The thread that the probe left behind. Look for it while it's stuck: later it may be gone."""
     [thread] = [t for t in threading.enumerate() if t.name == "evalwright-bridge-probe"]
+    return thread
+
+
+def wait_for_the_end(thread):
     thread.join(WAIT_SECONDS)
     assert not thread.is_alive()
 
@@ -562,9 +566,10 @@ def test_a_bind_that_never_returns_does_not_block_the_end(watched, folders, monk
     try:
         assert probe_in_time() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
         assert [folder.exists() for folder in folders] == [False]
+        thread = the_stuck_thread()
     finally:
         release.set()
-    end_the_stuck_thread()
+    wait_for_the_end(thread)
 
 
 def test_a_daemon_that_is_made_after_the_end_is_shut_down(watched, folders, monkeypatch):
@@ -583,10 +588,11 @@ def test_a_daemon_that_is_made_after_the_end_is_shut_down(watched, folders, monk
     try:
         assert probe_in_time() == {FINISH: "daemon_down", HEARTBEAT: "daemon_down"}
         assert [folder.exists() for folder in folders] == [False]
+        thread = the_stuck_thread()
         assert stopped == []
     finally:
         release.set()
-    end_the_stuck_thread()
+    wait_for_the_end(thread)
     assert stopped == ["evalwright-bridge-probe"]
 
 
@@ -598,10 +604,11 @@ def test_a_daemon_that_does_not_stop_keeps_the_results(watched, folders, monkeyp
     try:
         assert probe_in_time() == {FINISH: None, HEARTBEAT: None}
         assert [folder.exists() for folder in folders] == [False]
+        thread = the_stuck_thread()
     finally:
         for daemon in daemons:
             real_shutdown(daemon)
-    end_the_stuck_thread()
+    wait_for_the_end(thread)
 
 
 def test_a_daemon_that_stops_answering_is_down(watched):
