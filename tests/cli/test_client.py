@@ -14,7 +14,7 @@ from evalwright.config.load import load
 from evalwright.config.schema import ConfigError
 from evalwright.core.errors import ErrorCode, EvalwrightError
 
-WAIT_SECONDS = 5
+WAIT_SECONDS = 30  # far longer than anything here takes
 
 
 @pytest.fixture

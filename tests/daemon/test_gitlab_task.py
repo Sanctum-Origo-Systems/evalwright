@@ -18,7 +18,7 @@ from pathlib import Path
 import loop_processes
 import pytest
 from drivers.git_host import HOST, GitHost
-from loop_processes import OFF_THE_DIFF, ON_THE_DIFF, TICKED, pass_self_test
+from loop_processes import OFF_THE_DIFF, ON_THE_DIFF, TICKED, WORKED, pass_self_test
 
 from evalwright import __version__
 from evalwright.cli.client import call
@@ -143,8 +143,9 @@ def start(host):
 
     yield run
     for daemon in daemons:
-        daemon.process.kill()
-        daemon.process.communicate()
+        # Without waiting for the end of its output: a worker that it has left may hold that.
+        with daemon.process:
+            daemon.process.kill()
 
 
 def _merge_request(host: GitHost, project: str = "fox-team/brown-fox") -> tuple[str, str]:
@@ -186,7 +187,8 @@ def test_a_merge_request_is_reviewed_up_to_its_gate(short_tmp, host, start, caps
 
     assert daemon.run("add", "mr", f"{url}/diffs#note_1") == 0
     assert capsys.readouterr() == ("task 1 added, label work_confidential\n", "")
-    daemon.expect(TICKED, TICKED)  # after the start of its attempt, and after the end of that
+    # A tick after the start of its attempt, and one after the end of that.
+    daemon.expect(TICKED, WORKED, TICKED)
 
     task = daemon.call("task.show", task_id=1)
     assert (task["state"], task["gate_status"], task["source"]) == ("waiting_gate", "open", url)
@@ -240,11 +242,11 @@ def test_a_failure_of_ssh_fails_the_task_before_the_harness(short_tmp, host, sta
 
 
 @pytest.mark.parametrize(
-    ("code", "ticks", "state"),
-    [(None, 2, "waiting_gate"), (255, 1, "failed")],
+    ("code", "lines", "state"),
+    [(None, (TICKED, WORKED, TICKED), "waiting_gate"), (255, (TICKED,), "failed")],
     ids=["reviewed", "failed"],
 )
-def test_nothing_of_the_merge_request_gets_out(short_tmp, host, start, capsys, code, ticks, state):
+def test_nothing_of_the_merge_request_gets_out(short_tmp, host, start, capsys, code, lines, state):
     home = Home(short_tmp)
     url, _ = _merge_request(host)
     host.print_to_stderr(f"{MARKER}\n")
@@ -253,7 +255,7 @@ def test_nothing_of_the_merge_request_gets_out(short_tmp, host, start, capsys, c
     daemon = start(home)
 
     responses = [daemon.call("task.add", **{"class": "mr_review", "template": "mr", "source": url})]
-    daemon.expect(*[TICKED] * ticks)
+    daemon.expect(*lines)
     responses += [
         daemon.call("task.list"),
         daemon.call("task.show", task_id=1),
@@ -288,7 +290,7 @@ def test_only_the_commands_of_the_daemon_get_the_agent(short_tmp, host, start):
     url, _ = _merge_request(host)
     daemon = start(home)
     _add(daemon, url)
-    daemon.expect(TICKED, TICKED)
+    daemon.expect(TICKED, WORKED, TICKED)
     daemon.end()
 
     assert host.calls != []
@@ -367,7 +369,7 @@ def test_sigterm_ends_a_fetch_and_the_next_daemon_starts_it_again(short_tmp, hos
     assert calls == 1
 
     (host.gate.parent / "wait").unlink()  # from now on the stand-in serves
-    daemon = start(home, TICKED)
+    daemon = start(home, WORKED, TICKED)
     assert len(host.calls) > calls
     assert daemon.call("task.show", task_id=task_id)["state"] == "waiting_gate"
     assert not (short_tmp / "tasks" / str(task_id) / "source.git").exists()

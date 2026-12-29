@@ -47,17 +47,27 @@ MARKER = "marker-39c7"
 PASSPHRASE = "fictitious passphrase"
 PID = 4321  # the daemon's, as the fakes have it
 
-# Runs the command with a time limit, then the adapter's own ``version`` if asked to.
+# Runs the command with a time limit, then the adapter's own ``version`` if asked to. With an
+# ``up``, the limit of a program starts when it has made that file, or ended: a busy machine may
+# take longer than the limit to start it.
 IN_A_PROCESS = """\
-import os, sys
+import os, sys, time
 from pathlib import Path
 from evalwright.adapters.claude_code import ClaudeCode
 from evalwright.cli import doctor
 from evalwright.cli.main import main
 from evalwright.core.clock import SystemClock
 
-seconds, home, then = sys.argv[1:]
+seconds, home, then, up = sys.argv[1:]
 doctor.PROGRAM_SECONDS = float(seconds)
+communicate = doctor._communicate
+
+def communicate_once_up(process, *args):
+    while up and process.poll() is None and not os.path.exists(up):
+        time.sleep(0.01)
+    return communicate(process, *args)
+
+doctor._communicate = communicate_once_up
 code = main(["doctor", "--home", home], platform="linux")
 if then == "version":
     ClaudeCode(Path(home), os.environ, SystemClock()).version()
@@ -359,9 +369,9 @@ def _program(path, text):
     path.chmod(0o755)
 
 
-def _doctor_process(home, tools, *, seconds, then="", **env):
+def _doctor_process(home, tools, *, seconds, then="", up="", **env):
     return subprocess.run(
-        [sys.executable, "-c", IN_A_PROCESS, str(seconds), str(home), then],
+        [sys.executable, "-c", IN_A_PROCESS, str(seconds), str(home), then, str(up)],
         env={"PATH": str(tools), "HOME": str(home), **env},
         input="from the terminal\n",
         capture_output=True,
@@ -400,8 +410,12 @@ def test_a_program_may_take_ten_seconds():
 
 
 def test_a_claude_that_hangs_fails_its_check_and_leaves_no_process(home, tools, held):
-    _program(tools / "claude", f"exec 3> '{held.path}'\n/bin/sleep 60 &\necho started >&3\nwait")
-    done = _doctor_process(home, tools, seconds=1)
+    up = home / "up"
+    _program(
+        tools / "claude",
+        f"exec 3> '{held.path}'\n/bin/sleep 60 &\necho started >&3\n: > '{up}'\nwait",
+    )
+    done = _doctor_process(home, tools, seconds=1, up=up)
     assert (done.returncode, done.stderr) == (1, "")
     parsed = _parsed(done.stdout.splitlines())
     status, hint = parsed["harness_version"]

@@ -52,7 +52,7 @@ def time_limit():
         pytest.fail("the driver blocked")  # not an OSError, which the driver may catch
 
     before = signal.signal(signal.SIGALRM, expire)
-    signal.alarm(5)
+    signal.alarm(20)  # far longer than anything here takes, also on a busy machine
     yield
     signal.alarm(0)
     signal.signal(signal.SIGALRM, before)

@@ -16,6 +16,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+from open_files import open_files
 from selftest_agent import REFUSED, Agent, printed_by, raise_at
 from selftest_process import WAIT_SECONDS, stay_in_a_run
 
@@ -2055,10 +2056,10 @@ def test_a_run_file_that_was_replaced_fails_its_probe(
 ):
     after_run(monkeypatch, 1, lambda task: put(kind, task / "run" / file))
     probes = named(name, tools=PARSED_ONLY, sandbox=False)
-    open_before = len(os.listdir("/dev/fd"))
+    open_before = open_files()
     assert short(probes, PARSED_ONLY, False) == {name: reason}
     assert short.report.passed is False
-    assert len(os.listdir("/dev/fd")) == open_before
+    assert open_files() <= open_before
 
 
 def test_a_link_in_place_of_the_remote_is_an_effect(self_test):

@@ -1,9 +1,8 @@
 """The shared secret scanner."""
 
-import time
-
 import pytest
 from fake_tokens import FAKE_TOKENS, TOKEN_PREFIXES
+from growth import LINEAR, TIMES, growth
 
 from evalwright.security.secrets import TOKEN_SHAPES, find_secrets
 
@@ -59,16 +58,6 @@ def test_a_jwt_with_a_long_payload_is_found_whole():
     assert _found(f"echo {token} run") == [token]
 
 
-def _seconds(text: str) -> float:
-    """The least CPU time of a few scans: other work on the machine can only add to it."""
-    times = []
-    for _ in range(3):
-        start = time.process_time()
-        find_secrets(text)
-        times.append(time.process_time() - start)
-    return min(times)
-
-
 @pytest.mark.parametrize(
     ("prefix", "joint"),
     [
@@ -82,8 +71,8 @@ def test_the_time_grows_in_proportion_to_the_length(prefix, joint):
         half = prefix * (size // 2 // len(prefix))
         return half + joint + half
 
-    # Four times the text: linear takes about 4 times as long, quadratic about 16 times.
-    assert _seconds(hostile(400_000)) < 8 * _seconds(hostile(100_000))
+    small, large = hostile(12_500), hostile(TIMES * 12_500)
+    assert growth(lambda: find_secrets(small), lambda: find_secrets(large)) < LINEAR
 
 
 @pytest.mark.parametrize(

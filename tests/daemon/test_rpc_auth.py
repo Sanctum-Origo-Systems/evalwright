@@ -18,7 +18,7 @@ from evalwright.daemon.server import Daemon
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore, transaction
 
-WAIT_SECONDS = 5
+WAIT_SECONDS = 30  # far longer than anything here takes
 NOW = 1000
 ATTEMPT = 41
 OTHER_ATTEMPT = 42

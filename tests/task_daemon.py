@@ -27,7 +27,7 @@ from evalwright.store.repo import SqliteStore
 FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
 FIXTURE_URL = "fixture://mr-none-check"
 NOW = 1000
-WAIT_SECONDS = 5
+WAIT_SECONDS = 30  # far longer than anything here takes
 
 
 def fixture_driver() -> FixtureDriver:

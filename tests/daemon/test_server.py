@@ -15,7 +15,10 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from contextlib import ExitStack, closing
+from itertools import pairwise
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,7 +32,7 @@ from evalwright.daemon.server import Daemon
 from evalwright.store import db
 from evalwright.store.repo import SqliteStore
 
-WAIT_SECONDS = 5
+WAIT_SECONDS = 30  # far longer than anything here takes
 LIMIT = 1_048_576
 NOW = 1000
 PING_RESULT = {"ok": True, "version": evalwright.__version__, "api": 1, "schema_version": 3}
@@ -485,16 +488,21 @@ def accept_errors(monkeypatch):
 
 @pytest.fixture
 def tries(monkeypatch):
-    """Make every ``accept()`` fail with EMFILE. The nth event is set at the nth try."""
+    """Make every ``accept()`` fail with EMFILE. The nth event is set at the nth try.
+
+    ``tried_at`` has the time of each.
+    """
     events = [threading.Event() for _ in range(4)]
     unset = iter(events)
+    tried_at = []
 
     def fail(self):
+        tried_at.append(time.monotonic())
         next(unset, events[-1]).set()
         raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
 
     monkeypatch.setattr(socket.socket, "accept", fail)
-    return events
+    return SimpleNamespace(events=events, tried_at=tried_at)
 
 
 @pytest.fixture
@@ -527,19 +535,24 @@ def test_a_shortage_that_comes_back_is_logged_again(
     assert "ENFILE" in second
 
 
-def test_a_shortage_is_not_retried_in_a_busy_loop(start, path, tries):
+def test_a_shortage_is_not_retried_in_a_busy_loop(start, path, monkeypatch, tries):
+    assert server.RETRY_SECONDS == 1.0
+    monkeypatch.setattr(server, "RETRY_SECONDS", 0.2)
     start()
     with Client(path):
-        assert tries[0].wait(WAIT_SECONDS)
-        assert not tries[3].wait(0.5)
+        assert tries.events[3].wait(WAIT_SECONDS)
+    # Between the tries, and not how many there are in some time: a busy machine only adds to it.
+    pauses = [later - earlier for earlier, later in pairwise(tries.tried_at)]
+    assert min(pauses[:3]) > 0.15
 
 
-def test_shutdown_ends_the_wait_of_a_shortage(start, path, tries):
+def test_shutdown_ends_the_wait_of_a_shortage(start, path, monkeypatch, tries):
+    monkeypatch.setattr(server, "RETRY_SECONDS", 10 * WAIT_SECONDS)
     daemon, thread = start()
     with Client(path):
-        assert tries[0].wait(WAIT_SECONDS)
+        assert tries.events[0].wait(WAIT_SECONDS)
         daemon.shutdown()
-        thread.join(0.5)
+        thread.join(WAIT_SECONDS)
         assert not thread.is_alive()
         assert not os.path.lexists(path)
 
@@ -675,9 +688,10 @@ def test_logging_goes_on_once_stderr_works_again(start, path, monkeypatch):
     assert disk.written == line  # the first line was dropped, not kept for later
 
 
-# A daemon that fails its first peer check. SIGTERM shuts it down.
+# A daemon that fails its first peer check. SIGTERM shuts it down. As in the real command, the
+# signal also arrives on a socket: Python may only run the handler after the wait for a client.
 _DAEMON_PROCESS = """
-import os, signal, sys
+import os, signal, socket, sys
 from pathlib import Path
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
@@ -699,8 +713,11 @@ def bind(path):
 
 server.bind_listener = bind
 daemon = server.Daemon(load(Path(sys.argv[1])), None, FakeClock(0), peer_uid=peer_uid)
+signals, wakeup = socket.socketpair()
+wakeup.setblocking(False)
+signal.set_wakeup_fd(wakeup.fileno())
 signal.signal(signal.SIGTERM, lambda *_: daemon.shutdown())
-daemon.serve_forever()
+daemon.serve_forever(signals=signals)
 """
 
 

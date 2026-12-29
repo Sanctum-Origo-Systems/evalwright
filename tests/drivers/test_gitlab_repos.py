@@ -245,7 +245,7 @@ def test_a_fetch_that_was_left_behind_never_reaches_the_new_one(
     host.wait()
     with host.once_up(up.set):
         fetching.start()
-        assert up.wait(4)
+        assert up.wait(15)  # less than ``no_hang``
         with scratch(task_dir, commands, budget):
             before = _found(task_dir)
             assert "source.git/files/HEAD" in before

@@ -67,6 +67,8 @@ def run(short_tmp, monkeypatch, capsys):
         lines = [m if isinstance(m, bytes) else json.dumps(m).encode() for m in messages]
         stdin = io.BytesIO(b"".join(line + b"\n" for line in lines))
         monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stdin))
+        # This stdin has ended before the first call is made, which may take a busy machine longer.
+        monkeypatch.setattr(worker_server, "DRAIN_SECONDS", WAIT_SECONDS)
         code = main(["mcp", "worker", "--home", str(home), *flags])
         out, err = capsys.readouterr()
         if token:
@@ -93,11 +95,12 @@ def calls(monkeypatch):
 
 
 @pytest.fixture
-def daemon(short_tmp):
+def daemon(short_tmp, monkeypatch):
     """The real daemon, serving in a thread, with the bridge token of a running attempt.
 
     ``revoke()`` revokes that token.
     """
+    monkeypatch.setattr(worker_server, "CALL_SECONDS", WAIT_SECONDS)
     config, clock = load(short_tmp), FakeClock(1000)
     with closing(db.connect(config.db_path())) as conn:
         db.migrate(conn)
@@ -452,9 +455,11 @@ def serving(short_tmp):
 
 def test_a_full_queue_sees_the_end_of_stdin_when_the_call_has_ended(monkeypatch, serving):
     made = []
+    closed = threading.Event()
 
     def call(*args, **kwargs):  # to a daemon that never answers
         made.append(args)
+        closed.wait(WAIT_SECONDS)  # however long a busy machine takes to fill the pipe
         threading.Event().wait(0.5)
         raise ClientError("out of time")
 
@@ -465,7 +470,8 @@ def test_a_full_queue_sees_the_end_of_stdin_when_the_call_has_ended(monkeypatch,
     assert sent < len(data)
     # Each of the dozens of requests that the pipe still holds would take a call of its own.
     serving.stdin.close()
-    serving.thread.join(WAIT_SECONDS)
+    closed.set()
+    serving.thread.join(2 * WAIT_SECONDS)
     assert not serving.thread.is_alive(), "the end of stdin was not seen"
     assert len(serving.stdout.getvalue().splitlines()) == len(data[:sent].splitlines())
     assert len(made) < 10
@@ -554,13 +560,13 @@ def test_the_process_answers_each_request_at_once_and_exits_0_when_stdin_closes(
 
 
 def test_the_process_exits_0_soon_after_stdin_closes_during_a_call(short_tmp, process):
-    ids = [1, 2, 3]  # one after the other, their calls would take 15 seconds
+    ids = list(range(12))  # one after the other, their calls would take a minute
     with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
         for id_ in ids:
             process.stdin.write(json.dumps(report(id_, "x")).encode() + b"\n")
         process.stdin.flush()
         assert daemon.asked.wait(WAIT_SECONDS), "the call was not made"
-        out, err = process.communicate(timeout=10)  # it closes stdin
+        out, err = process.communicate(timeout=WAIT_SECONDS)  # it closes stdin
     assert (process.returncode, err) == (0, b"")
     responses = [json.loads(line) for line in out.splitlines()]
     assert [response["id"] for response in responses] == ids

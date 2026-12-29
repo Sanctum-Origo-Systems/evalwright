@@ -25,6 +25,7 @@ URL = f"ssh://git@{HOST}/{PROJECT}.git"
 MARKER = "the-lazy-dog-said-this"
 SECONDS = 30
 POLL_S = 0.01
+WAIT_S = 15  # far longer than anything here takes, but ``no_hang`` waits longer
 
 SSH_OPTIONS = [
     *("-o", "BatchMode=yes"),
@@ -65,7 +66,7 @@ def _group_exists(pgid: int) -> bool:
 
 
 def _eventually(condition: Callable[[], bool]) -> bool:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + WAIT_S
     while not condition():
         if time.monotonic() > deadline:
             return False
@@ -93,13 +94,14 @@ def started(monkeypatch) -> Iterator[list[Started]]:
             too_late.append(pgid)
         real_killpg(pgid, number)
 
-    threads = threading.active_count()
+    threads = set(threading.enumerate())
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", Popen)
         patch.setattr(os, "killpg", killpg)
         yield processes
     assert too_late == []
-    assert threading.active_count() == threads
+    # Not how many: one that an earlier test has left may end meanwhile.
+    assert set(threading.enumerate()) <= threads
     for process in processes:
         # init may take a moment to reap a killed grandchild.
         assert _eventually(lambda pid=process.pid: not _group_exists(pid))
@@ -282,11 +284,12 @@ def test_a_failed_login_raises(host, commands, budget):
 
 @every_way
 def test_a_killed_program_has_failed(host, commands, budget, started, no_hang, run):
+    def kill():
+        assert _eventually(lambda: started)  # it may be up before Popen() has returned
+        os.kill(started[-1].pid, signal.SIGKILL)
+
     host.wait()
-    with (
-        host.once_up(lambda: os.kill(started[-1].pid, signal.SIGKILL)),
-        _raises("exit", -signal.SIGKILL),
-    ):
+    with host.once_up(kill), _raises("exit", -signal.SIGKILL):
         run(commands, budget)
 
 
@@ -316,7 +319,7 @@ def test_a_command_that_ignores_sigterm_ends_at_the_time_limit(
     code = """import signal, threading
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 print("up", flush=True)
-threading.Event().wait(8)"""
+threading.Event().wait(60)"""
     _stand_in_for_git(host, code)
     with _raises("timeout"), commands.git_stream([], budget) as stream:
         assert stream.readline() == b"up\n"
@@ -525,7 +528,7 @@ def test_a_command_under_the_memory_limit_ends_normally(
         _raises("exit", code) if code else contextlib.nullcontext(),
         commands.git_stream([], small, stdin=stdin) as stream,
     ):
-        assert looked.wait(4)
+        assert looked.wait(WAIT_S)
         hold.close()
         assert stream.read() == b"done\n"
     pgid, env, size = looks[0]
@@ -573,8 +576,8 @@ def test_a_command_that_ends_while_its_memory_is_read_has_not_failed(
 
     monkeypatch.setattr(commands_module, "_group_memory", group_memory)
     with open(read_end, "rb") as stdin, commands.git_stream([], small, stdin=stdin) as stream:
-        assert looked.wait(4)
-        watchers[0].join(4)  # its verdict comes before the end of the stream is read
+        assert looked.wait(WAIT_S)
+        watchers[0].join(WAIT_S)  # its verdict comes before the end of the stream is read
         assert not watchers[0].is_alive()
         assert stream.read() == b"done\n"
 
@@ -721,7 +724,7 @@ printf '   10   300\\n   12 90000\\n   10      4\\n  110  7000\\n   10     0\\n'
     ids=["failed", "unlisted", "nonsense", "hangs"],
 )
 def test_a_ps_that_does_not_tell_raises(host, tmp_path, monkeypatch, no_hang, script, error):
-    monkeypatch.setattr(commands_module, "_PS_TIMEOUT_S", 5 if "echo" in script else 0.01)
+    monkeypatch.setattr(commands_module, "_PS_TIMEOUT_S", WAIT_S if "echo" in script else 0.01)
     _stand_in_for_ps(tmp_path, monkeypatch, script.format(gate=shlex.quote(str(host.gate))))
     with pytest.raises(error):
         commands_module._group_memory(10, {})
