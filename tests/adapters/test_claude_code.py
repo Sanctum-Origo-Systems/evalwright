@@ -822,6 +822,11 @@ def test_the_version_is_the_bare_one_and_collect_reports_it(run, launched, print
     assert adapter.collect(adapter.start(run)).usage == NO_USAGE
 
 
+def test_the_version_is_read_after_the_name_of_the_program(printed):
+    printed[0][0] = (0, b"claude 9.9.9.1234 (Example Build, channel stable)\n")
+    assert ClaudeCode(HOME, PARENT_ENV, FakeClock(1000)).version() == "9.9.9.1234"
+
+
 VERSION_FAILURES = [
     pytest.param(answer, message, id=name)
     for name, answer, message in [
