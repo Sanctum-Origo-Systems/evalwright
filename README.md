@@ -4,8 +4,8 @@ A local agent runtime that drafts code reviews and leaves every decision to you.
 
 > **Status: 0.1, the first version.** It installs from a checkout, reviews a GitLab merge request or
 > a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
-> [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, and
-> the commands `eval` and `reset`.
+> [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, live
+> eval runs, and the command `reset`.
 
 ## What it is
 
@@ -294,6 +294,19 @@ own error, run `evalwright --debug doctor --live`, which stops there too. What t
 
 If `claude` on your PATH is a launcher and not Claude Code itself, read
 [Launchers](SECURITY.md#launchers) before you review confidential code.
+
+### Grade the recorded runs
+
+`evalwright eval --replay` replays a recorded review of the made-up merge request three times, through
+the daemon, its workers and the graders. It uses no model and no login, and exits 0 if every grader
+passed each time. The recordings are only in a checkout of this repository, so start both commands
+there, the first one in a terminal of its own. A daemon that is already running on the same home has
+to be stopped first.
+
+```sh
+uv run evalwright daemon --foreground
+uv run evalwright eval --replay
+```
 
 ### If a task fails
 

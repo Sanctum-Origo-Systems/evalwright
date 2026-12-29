@@ -17,6 +17,7 @@ import loop_processes
 import pytest
 from daemon.test_earlier import Home as DecidedHome
 from daemon.test_earlier import Signer, review
+from daemon.test_evals import NoHarness
 from loop_processes import PASSING, ReviewHarness, pass_self_test
 from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
 
@@ -31,8 +32,10 @@ from evalwright.daemon import earlier, selftests, server
 from evalwright.daemon.context import build_context
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import EndpointChooser, SchedulerLoop, open_scheduler
+from evalwright.daemon.replays import REPLAY_DIR
 from evalwright.daemon.server import Daemon
 from evalwright.daemon.spawner import ProcessSpawner
+from evalwright.daemon.tasks import add_task
 from evalwright.drivers.fake import FakeDriver, FakeSource
 from evalwright.drivers.fixture import FixtureDriver
 from evalwright.store import db
@@ -343,7 +346,7 @@ class Home:
         if passed:
             pass_self_test(self.store, self.config)
 
-    def add_task(self, source=FIXTURE_URL, label=TaskLabel.PUBLIC):
+    def add_task(self, source=FIXTURE_URL, label=TaskLabel.PUBLIC, eval_run_id=None):
         task_id = self.store.insert_task(
             owner="user",
             class_="mr_review",
@@ -353,13 +356,22 @@ class Home:
             label=label,
             source=source,
             source_key=source,
+            eval_run_id=eval_run_id,
         )
         (self.config.home / "tasks" / str(task_id)).mkdir(parents=True)
         return task_id
 
-    def run(self, *steps, **options):
+    def add_eval_task(self, mode, **options):
+        """A task of a new eval run with this mode."""
+        self.write(
+            "INSERT INTO eval_runs (id, mode, suite, k, endpoint, harness_version, started_at) "
+            f"VALUES (3, '{mode}', 'mvp-v1', 1, 'claude-max', '1', 0)"
+        )
+        return self.add_task(eval_run_id=3, **options)
+
+    def run(self, *steps, replay_dir=REPLAY_DIR, **options):
         parts = (self.config, self.clock, self.harness, self.spawner)
-        opener = partial(open_scheduler, *parts, drivers=(self.driver,))
+        opener = partial(open_scheduler, *parts, drivers=(self.driver,), replay_dir=replay_dir)
         return run_steps(opener, *steps, db_path=self.config.db_path(), **options)
 
     def write(self, sql):
@@ -696,6 +708,65 @@ def test_the_slots_and_the_lease_time_are_those_of_the_config(make_home):
     home.run()  # one tick
     leases = home.rows("SELECT task_id, heartbeat_at, expires_at FROM leases ORDER BY task_id")
     assert leases == [(task_id, NOW, NOW + 1800) for task_id in tasks]
+
+
+def test_a_replay_asks_the_harness_nothing_and_has_no_endpoint_or_self_test(make_home):
+    home = make_home(passed=False)
+    home.harness = NoHarness()
+    # No endpoint in the config allows that label.
+    task_id = home.add_eval_task("replay", label=TaskLabel.PRIVATE)
+    home.run()
+    columns = "task_id, endpoint, harness, harness_version, selftest_id"
+    attempts = home.rows(f"SELECT {columns} FROM attempts")
+    assert attempts == [(task_id, "replay", "replay", "2.1.358", None)]
+    assert home.driver.fetched == [FIXTURE_URL]
+    [spawned] = home.spawner.spawns
+    ctx = build_context(*spawned, config=home.config, harness=home.harness)
+    assert ctx.recording is not None
+
+
+def test_a_replay_without_a_recording_fails_for_good(make_home, tmp_path):
+    home = make_home()
+    task_id = home.add_eval_task("replay")
+    home.run(replay_dir=tmp_path / "missing")
+    assert_refused(home, task_id, "PREFLIGHT_FAILED")
+    assert home.store.get_task(task_id).fail_reason.startswith("recording: there is no usable")
+
+
+@pytest.mark.parametrize("case", ["added", "text", "live"])
+def test_no_other_task_replays(make_home, case):
+    home = make_home(passed=False)
+    if case == "live":
+        task_id = home.add_eval_task("live")
+    else:
+        (home.config.home / "tasks").mkdir()
+        params = {"class": "mr_review", "template": "mr", "source": FIXTURE_URL}
+        params |= {"text": "replay"} if case == "text" else {}
+        parts = (home.conn, home.clock, home.config.home, params)
+        task_id = add_task(*parts, owner="user", rules=())["task_id"]
+    home.run()
+    assert_refused(home, task_id, "SELFTEST_REQUIRED")
+
+
+def test_an_endpoint_with_the_id_replay_runs_the_real_harness(make_home):
+    home = make_home(endpoints_config(("replay", ["public"], "region-1")))
+    task_id = home.add_task()
+    home.run()
+    columns = "task_id, endpoint, harness, harness_version, selftest_id"
+    assert home.rows(f"SELECT {columns} FROM attempts") == [(task_id, "replay", "fake", "1.2.3", 1)]
+    [spawned] = home.spawner.spawns
+    ctx = build_context(*spawned, config=home.config, harness=home.harness)
+    assert (ctx.recording, ctx.auth_path) == (None, "cloud_profile")
+
+
+def test_the_label_is_checked_again_on_an_endpoint_with_the_id_replay(make_home):
+    home = make_home(endpoints_config(("replay", ["public"], "region-1")))
+    home.driver = RecordingDriver(lambda: home.write("UPDATE tasks SET label = 'private'"))
+    task_id = home.add_task()
+    home.run()
+    task = home.store.get_task(task_id)
+    assert (task.state, task.fail_code) == ("failed", "LABEL_BLOCKED")
+    assert home.spawner.spawns == []
 
 
 def test_an_empty_queue_calls_no_method_of_the_harness(make_home):

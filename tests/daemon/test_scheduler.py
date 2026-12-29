@@ -63,6 +63,8 @@ class Daemon:
         self.check = lambda task, path: Check(True, "fake", "")
         self.version_calls = 0
         self.version = lambda: "1.2.3"
+        self.replayed = []  # the task of each question whether it replays
+        self.replayed_version = lambda task: None
         self.installation_changed = lambda: False
         self.configure("")
 
@@ -80,6 +82,7 @@ class Daemon:
             harness="fake-harness",
             harness_version=self._read_version,
             tested_version=lambda: self.tested_version(),
+            replayed_version=self._read_replayed_version,
             installation_changed=self._ask_installation,
             rng=_rng(),
         )
@@ -97,6 +100,11 @@ class Daemon:
         assert not self.conn.in_transaction  # it starts a process
         self.version_calls += 1
         return self.version()
+
+    def _read_replayed_version(self, task):
+        assert not self.conn.in_transaction  # it reads the recording
+        self.replayed.append(task)
+        return self.replayed_version(task)
 
     def _ask_installation(self):
         assert not self.conn.in_transaction  # it reads every file of the package
@@ -189,6 +197,63 @@ def _raiser(error):
         raise error
 
     return check
+
+
+# A replay
+
+
+def _unexpected(*args):
+    raise AssertionError("a replay has no endpoint, no self-test and no harness")
+
+
+def test_a_replay_is_only_checked_and_then_started(daemon):
+    daemon.choose = daemon.allows = daemon.version = daemon.tested_version = _unexpected
+    daemon.replayed_version = lambda task: "7.8.9"
+    task_id = daemon.add_task()
+    daemon.tick()
+    assert [task.id for task in daemon.replayed] == [task_id]
+    assert [task.id for task, _ in daemon.checked] == [task_id]
+    [attempt] = daemon.attempts()
+    assert (attempt.endpoint, attempt.harness) == ("replay", "replay")
+    assert (attempt.harness_version, attempt.selftest_id) == ("7.8.9", None)
+    assert daemon.states(task_id) == ["running"]
+
+
+def test_a_replay_whose_check_fails_is_not_started(daemon):
+    daemon.replayed_version = lambda task: "7.8.9"
+    daemon.check = lambda task, path: Check(False, "fake", HINT)
+    task_id = daemon.add_task()
+    daemon.tick()
+    assert daemon.states(task_id) == ["failed"]
+    daemon.assert_nothing_started()
+
+
+def test_a_recording_that_can_not_be_read_fails_its_task_before_any_check(daemon):
+    data = {"check": "recording", "hint": HINT}
+    daemon.replayed_version = _raiser_of(ErrorCode.PREFLIGHT_FAILED, data)
+    task_id = daemon.add_task()
+    daemon.tick()
+    task = daemon.store.get_task(task_id)
+    assert (task.state, task.fail_code) == ("failed", "PREFLIGHT_FAILED")
+    assert task.fail_reason == f"recording: {HINT}"
+    assert (daemon.chosen, daemon.checked, daemon.version_calls) == ([], [], 0)
+    daemon.assert_nothing_started()
+
+
+def _raiser_of(code, data):
+    def replayed_version(task):
+        raise EvalwrightError(code, MARKER, data)
+
+    return replayed_version
+
+
+def test_a_task_that_does_not_replay_is_asked_about_once(daemon):
+    task_id = daemon.add_task()
+    daemon.tick()
+    asked = [task.id for task in daemon.replayed], [task.id for task in daemon.chosen]
+    assert asked == ([task_id], [task_id])
+    [attempt] = daemon.attempts()
+    assert (attempt.endpoint, attempt.harness) == ("fake-endpoint", "fake-harness")
 
 
 # Selection

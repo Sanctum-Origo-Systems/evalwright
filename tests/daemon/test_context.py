@@ -13,6 +13,7 @@ from loop_processes import TICKED, WORKED
 
 from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
 from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.adapters.replay import ReplayHarness
 from evalwright.classes import loader
 from evalwright.classes.loader import ClassSpec, class_spec
 from evalwright.config.load import Config, load
@@ -238,6 +239,43 @@ def test_a_task_that_a_user_added_is_no_fixture_and_has_no_grading_paths(home, t
 def test_a_task_of_an_eval_run_without_a_fixture_source_raises(home, source):
     with pytest.raises(ValueError, match="fixture://<name>"):
         build(configure(home), dataclasses.replace(EVAL_TASK, source=source))
+
+
+REPLAYED = dataclasses.replace(ATTEMPT, endpoint="replay", harness="replay")
+
+
+def test_a_replay_gets_its_recording_and_nothing_of_an_endpoint(home, tmp_path):
+    # An endpoint with that ID is another one: the attempt has none.
+    config = configure(home, endpoints=[CLOUD | {"id": "replay"}])
+    ctx = build(config, EVAL_TASK, REPLAYED, replay_dir=tmp_path / "missing")
+    assert ctx.recording == tmp_path / "missing/mr-none-check/pass"
+    assert (ctx.endpoint, ctx.auth_path, ctx.run_spec.endpoint_env) == ("replay", "none", {})
+    assert ctx.policy_hash == ReplayHarness(ctx.recording).policy_hash(FILE_TOOLS, False)
+    assert ctx.policy_hash != HARNESS.policy_hash(FILE_TOOLS, False)
+    assert ctx.harness_version == "1.2.4"
+    assert ctx.fixture is True
+    # Without endpoints in the config, it is the same.
+    assert build(configure(home), EVAL_TASK, REPLAYED, replay_dir=tmp_path / "missing") == ctx
+    socket_path = home / "evalwright.sock"
+    assert read_context(write_context(ctx, socket_path)) == (ctx, socket_path)
+
+    recordings = REPO / "tests/fixtures/replay"
+    assert build(config, EVAL_TASK, REPLAYED).recording == recordings / "mr-none-check/pass"
+
+
+def test_only_an_attempt_with_the_harness_replay_gets_a_recording(home):
+    config = configure(home, endpoints=[CLOUD | {"id": "replay"}])
+    attempt = dataclasses.replace(REPLAYED, harness="claude_code")
+    for task in (TASK, EVAL_TASK):
+        ctx = build(config, task, attempt)
+        assert ctx.recording is None
+        assert (ctx.endpoint, ctx.auth_path) == ("replay", "cloud_profile")
+        assert ctx.run_spec.endpoint_env == CLOUD["env"]
+
+
+def test_a_replay_of_a_task_that_a_user_added_raises(home):
+    with pytest.raises(ValueError, match="only a task of an eval run"):
+        build(configure(home), TASK, REPLAYED)
 
 
 def test_the_run_spec_has_neither_grading_path(home, tmp_path):

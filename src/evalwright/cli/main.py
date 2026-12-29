@@ -34,7 +34,7 @@ from evalwright.adapters.selftest import (
     plan,
 )
 from evalwright.classes.loader import class_names, class_spec
-from evalwright.cli import clean, doctor, gates, tasks
+from evalwright.cli import clean, doctor, evals, gates, tasks
 from evalwright.cli.client import (
     DEFAULT_HOME,
     HOME_VARIABLE,
@@ -73,7 +73,7 @@ from evalwright.store.repo import SqliteStore
 from evalwright.worker.env import build_env
 
 # The calls after which a task may be ready to start: a new one, or one that waited for a slot.
-_WAKING_METHODS = frozenset({"task.add", "worker.finish"})
+_WAKING_METHODS = frozenset({"eval.run", "task.add", "worker.finish"})
 
 # What follows the :// of a URL in a usage error. The URL ends at a space, or at the quote that
 # argparse puts around it. A quote with more behind it is still part of the URL.
@@ -770,6 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
     tasks.add_commands(commands, partial(_global_flags, top=False))
     gates.add_commands(commands, partial(_global_flags, top=False))
     clean.add_commands(commands, partial(_global_flags, top=False))
+    evals.add_commands(commands, partial(_global_flags, top=False))
     doctor_command = commands.add_parser(
         "doctor", help="check the setup, or with --live that the harness is confined"
     )
@@ -830,8 +831,8 @@ def main(
     ``doctor --live`` tests and what ``daemon`` asks for its version and policy, by default the one
     that the config names, and what ``init`` asks for its version, by default Claude Code.
     ``rand(n)`` returns n random bytes, for a decision's nonce. ``wait`` is how ``doctor --live``
-    waits, in seconds, for a locked database. ``which`` finds a program for the checks of
-    ``doctor`` and ``run`` runs it, by default ``doctor.run_program``.
+    waits, in seconds, for a locked database, and ``eval`` for its result. ``which`` finds a
+    program for the checks of ``doctor`` and ``run`` runs it, by default ``doctor.run_program``.
     """
     args = build_parser().parse_args(argv)
     args.platform = platform
