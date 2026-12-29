@@ -3,6 +3,7 @@
 A small script stands for the daemon. Its PID comes from the real reader of the platform.
 """
 
+import errno
 import fcntl
 import os
 import signal
@@ -193,6 +194,48 @@ def test_without_a_socket_file_there_is_no_daemon(config):
     assert stop_daemon(config, pid_of=never) is None
 
 
+def test_without_a_home_there_is_no_daemon(short_tmp):
+    assert stop_daemon(load(short_tmp / "missing"), pid_of=never) is None
+    assert names(short_tmp) == set()
+
+
+def test_a_home_that_cannot_be_opened_is_refused(short_tmp):
+    home = short_tmp / "file"
+    home.touch()
+    message = refusal(lambda: stop_daemon(Config(home=home, data={}), pid_of=never))
+    assert f"cannot open the home {home}: " in message
+
+
+def test_a_home_that_cannot_be_locked_is_refused(config, monkeypatch):
+    def fail(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", fail)
+    message = refusal(lambda: stop_daemon(config, pid_of=never))
+    assert f"cannot lock the home {config.home}: No locks available" in message
+
+
+def test_another_reset_is_not_taken_for_the_daemon(config):
+    """It listens on the socket too, so its PID is the one that the system gives."""
+    with keep_daemons_out(config):
+        message = refusal(lambda: stop_daemon(config, pid_of=never))
+        assert str(config.home) in message
+        assert str(config.home) in refusal(keep_daemons_out(config).__enter__)
+        assert config.socket_path().is_socket()
+    assert stop_daemon(config, pid_of=never) is None
+
+
+def test_no_other_reset_starts_while_one_stops_the_daemon(config):
+    def pid_of(sock):
+        message = refusal(keep_daemons_out(config).__enter__)
+        assert f"another reset works on the home {config.home}" in message
+        raise LookupError
+
+    with child(config, "stays") as process:
+        assert "(LookupError)" in refusal(lambda: stop_daemon(config, pid_of=pid_of))
+        assert signals_of(process) == []
+
+
 def test_with_a_socket_that_nothing_listens_on_there_is_no_daemon(config):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.bind(str(config.socket_path()))
@@ -265,7 +308,25 @@ def test_the_socket_file_goes_first_and_the_lock_of_the_database_last(config, mo
             monkeypatch.setattr(os, "unlink", unlink)
             monkeypatch.setattr(os, "close", close)
         monkeypatch.undo()
-    assert events == [("unlink", True), ("release", False)]
+    # The last one is the lock of the home.
+    assert events == [("unlink", True), ("release", False), ("release", False)]
+
+
+def test_the_socket_of_another_home_stays_if_the_home_is_a_link_that_is_turned(home, short_tmp):
+    other, link = short_tmp / "other", short_tmp / "link"
+    other.mkdir()
+    link.symlink_to(home)
+    with bind_listener(other / "evalwright.sock"):
+        with keep_daemons_out(load(link)):
+            link.unlink()
+            link.symlink_to(other)
+        assert (other / "evalwright.sock").is_socket()
+
+
+def test_a_socket_file_that_is_already_gone_is_fine(config):
+    with keep_daemons_out(config):
+        config.socket_path().unlink()
+    assert not config.socket_path().exists()
 
 
 def test_a_daemon_that_has_started_since_keeps_its_socket(config):

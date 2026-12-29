@@ -1,7 +1,7 @@
 """No daemon on the home during a reset: end the running one, then keep every other one out.
 
 ``stop_daemon`` comes first, ``keep_daemons_out`` second. A daemon may start in between, and the
-second then refuses. Neither starts a daemon.
+second then refuses. Neither starts a daemon. Both refuse while another reset is in one of them.
 """
 
 import fcntl
@@ -37,55 +37,114 @@ def stop_daemon(
 
     Returns at once if there is none. ``pid_of`` reads the daemon's PID from a socket that is
     connected to it. The daemon gets one SIGTERM and never a SIGKILL. Raises ``ResetRefused`` if its
-    PID can't be found, and then signals nothing, or if it hasn't ended after ``timeout_s``.
+    PID can't be found or another reset works on the home, and then signals nothing, or if it hasn't
+    ended after ``timeout_s``.
     """
     path = config.socket_path()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        try:
-            _connect(sock, path, time.monotonic() + _CONNECT_SECONDS)
-        except (FileNotFoundError, ConnectionRefusedError):
+    with _only_reset(config) as home_exists:
+        if not home_exists:
             return
-        except OSError as error:
-            # A timeout has no strerror, and the one of ``_connect`` no text at all.
-            reason = error.strerror or str(error) or "timed out"
-            raise _refusal(f"cannot connect to the socket {path}: {reason}", _BY_HAND) from error
-        pid = _daemon_pid(sock, path, pid_of)
-    try:
-        started_at = unless_gone(process_start_time, pid)
-    except _LOOK_ERRORS as error:
-        raise _refusal(
-            f"can't tell when the daemon on {path} (PID {pid}) started ({type(error).__name__})",
-            _BY_HAND,
-        ) from error
-    if started_at is not None:  # else it has just ended
-        _end(pid, started_at, timeout_s)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            try:
+                _connect(sock, path, time.monotonic() + _CONNECT_SECONDS)
+            except (FileNotFoundError, ConnectionRefusedError):
+                return
+            except OSError as error:
+                # A timeout has no strerror, and the one of ``_connect`` no text at all.
+                reason = error.strerror or str(error) or "timed out"
+                raise _refusal(
+                    f"cannot connect to the socket {path}: {reason}", _BY_HAND
+                ) from error
+            pid = _daemon_pid(sock, path, pid_of)
+        try:
+            started_at = unless_gone(process_start_time, pid)
+        except _LOOK_ERRORS as error:
+            raise _refusal(
+                f"can't tell when the daemon on {path} (PID {pid}) started "
+                f"({type(error).__name__})",
+                _BY_HAND,
+            ) from error
+        if started_at is not None:  # else it has just ended
+            _end(pid, started_at, timeout_s)
 
 
 @contextmanager
 def keep_daemons_out(config: Config) -> Iterator[None]:
     """Hold the home's socket and the lock of its database, so that no daemon works on the home.
 
-    Raises ``ResetRefused`` if the database is really outside the home or a daemon still has its
-    lock, and what ``bind_listener`` does if the socket can't be had. At the end the socket file is
-    gone. The two lock files stay: deleting one would let two daemons run.
+    Raises ``ResetRefused`` if the database is really outside the home, another reset works on the
+    home or a daemon still has the database's lock, and what ``bind_listener`` does if the socket
+    can't be had. At the end the socket file is gone. The two lock files stay: deleting one would
+    let two daemons run.
     """
     check_containment(config, ())  # first: the lock file is made next to the database
     path = config.socket_path()
-    # The socket itself, not just its lock: a daemon opens the database before it waits for that
-    # lock, and would go on with the deleted one. With the socket taken, it exits.
-    listener = bind_listener(path)
-    lock = None
-    try:
-        lock = _lock_database(config.db_path())
-        yield
-    finally:
+    with _only_reset(config):  # without a home, ``bind_listener`` raises
+        # The socket itself, not just its lock: a daemon opens the database before it waits for
+        # that lock, and would go on with the deleted one. With the socket taken, it exits.
+        listener = bind_listener(path)
+        bound = lock = None
         try:
-            # Before the listener closes: after that, the file could be a daemon's.
-            path.unlink(missing_ok=True)
+            bound = path.lstat()
+            lock = _lock_database(config.db_path())
+            yield
         finally:
-            listener.close()
-            if lock is not None:
-                os.close(lock)
+            try:
+                # Before the listener closes: after that, the file could be a daemon's.
+                _remove_socket(path, bound)
+            finally:
+                listener.close()
+                if lock is not None:
+                    os.close(lock)
+
+
+@contextmanager
+def _only_reset(config: Config) -> Iterator[bool]:
+    """Lock the home's folder. Refuses if another reset has it. Yields False if there is no folder.
+
+    A reset listens on the socket too, so without this the next one would take it for the daemon
+    and end it. Locked before the socket is looked at, and no file is made.
+    """
+    try:
+        fd = os.open(config.home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        fd = None
+    except OSError as error:
+        raise _refusal(
+            f"cannot open the home {config.home}: {error.strerror}",
+            "check it and its permissions",
+        ) from error
+    if fd is None:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise _refusal(
+                f"another reset works on the home {config.home}",
+                "wait until it has ended, then try again",
+            ) from error
+        except OSError as error:
+            raise _refusal(
+                f"cannot lock the home {config.home}: {error.strerror}",
+                "check that its file system supports locks",
+            ) from error
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _remove_socket(path: Path, bound: os.stat_result | None) -> None:
+    """Remove the socket file, unless the one at ``path`` is no longer ``bound``.
+
+    If the home is a link that was turned to another home, it is the socket of that one's daemon.
+    """
+    try:
+        if bound is None or os.path.samestat(path.lstat(), bound):
+            path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _daemon_pid(sock: socket.socket, path: Path, pid_of: Callable[[socket.socket], int]) -> int:
