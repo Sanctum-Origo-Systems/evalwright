@@ -22,7 +22,7 @@ BIG_FILE = ["-c", "core.bigFileThreshold=1024g"]
 OPTIONS = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
 EMPTY = (
     "diff_empty",
-    "the merge request changes nothing against its target branch: name another one with --target",
+    "nothing changes against the target branch: name another one with ?target=<branch> in the URL",
 )
 TOO_MANY_FILES = ("diff_too_large", "over 1,000 changed files: is the target branch right?")
 TOO_MANY_BYTES = ("diff_too_large", "over 5 MiB of changes: is the target branch right?")

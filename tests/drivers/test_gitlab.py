@@ -34,7 +34,9 @@ NO_ANSWER = Check(False, "source_probe", "the host didn't answer in 30 s")
 NO_HEAD = Check(
     False, "source_probe", "no such merge request, or it was closed or merged over 14 days ago"
 )
-NO_TARGET = Check(False, "source_probe", "no such target branch: name it with --target")
+NO_TARGET = Check(
+    False, "source_probe", "no such target branch: name it with ?target=<branch> in the URL"
+)
 
 SHA = "ab" * 20
 OTHER_SHA = "cd" * 20

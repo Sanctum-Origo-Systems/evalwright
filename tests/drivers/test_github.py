@@ -27,7 +27,7 @@ UNREADABLE = (
     "no public repository there: it may be private or misspelled, or github.com can't be reached"
 )
 NO_HEAD = "no such pull request"
-NO_TARGET = "no such target branch: name it with --target"
+NO_TARGET = "no such target branch: name it with ?target=<branch> in the URL"
 NO_ANSWER = "github.com didn't answer in 20 s"
 BAD_BRANCH = "the name of the target branch can't be used here"
 
@@ -360,7 +360,11 @@ def test_after_a_merge_commit_there_is_no_change(host, fetch, work):
     host.commit(PROJECT, {"a.txt": b"two\n"}, parents=(target, head))
     with pytest.raises(EvalwrightError) as caught:
         fetch()
-    assert caught.value.data["check"] == "diff_empty"
+    assert caught.value.data == {
+        "check": "diff_empty",
+        "hint": "nothing changes against the target branch: "
+        "name another one with ?target=<branch> in the URL",
+    }
     assert list(work.iterdir()) == []
 
 

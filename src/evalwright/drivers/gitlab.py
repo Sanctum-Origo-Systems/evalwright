@@ -125,7 +125,7 @@ def _find(listing: bytes, form: re.Pattern[bytes], name: str) -> bytes | None:
 def _missing_hint(error: MissingRef) -> str:
     if error.what == "head":
         return "no such merge request, or it was closed or merged over 14 days ago"
-    return "no such target branch: name it with --target"
+    return "no such target branch: name it with ?target=<branch> in the URL"
 
 
 def fetch_failure(error: CommandError, unreadable: str) -> tuple[str, str]:

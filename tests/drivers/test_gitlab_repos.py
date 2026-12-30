@@ -30,8 +30,8 @@ REF = MergeRequestRef("gitlab.example.test", PROJECT, 7, None)
 SECONDS = 300
 NO_MERGE_BASE = {
     "check": "no_merge_base",
-    "hint": "the merge request and its target branch share no commit: "
-    "name the right one with --target",
+    "hint": "no shared commit with the target branch: "
+    "name the right one with ?target=<branch> in the URL",
 }
 
 
