@@ -55,7 +55,7 @@ from evalwright.daemon.context import build_context
 from evalwright.daemon.finalize_guards import revoke_finished_attempts
 from evalwright.daemon.installation import InstallationWatch
 from evalwright.daemon.listener import DaemonStartError
-from evalwright.daemon.log import close_log, log, open_log
+from evalwright.daemon.log import close_log, flush, log, open_log, print_line
 from evalwright.daemon.loop import SchedulerLoop, open_scheduler
 from evalwright.daemon.server import STOP_SIGNALS, Daemon
 from evalwright.daemon.spawner import ProcessSpawner
@@ -184,7 +184,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             log(f"daemon started: version {__version__}")
             revoke_finished_attempts(conn, clock)
             thread.start()
-            print("evalwright daemon ready", flush=True)
+            print_line("evalwright daemon ready", sys.stdout)
 
         with _on_stop_signals(daemon.shutdown) as signals, ExitStack() as at_stop:
             try:
@@ -521,9 +521,14 @@ def _print_no_answer(report: NoAnswerReport, *, debug: bool) -> None:
 
 
 def _print_trace(error: BaseException) -> None:
+    for line in _trace(error):
+        print(line, file=sys.stderr)
+
+
+def _trace(error: BaseException) -> list[str]:
     # Escaped line by line: an error's message may hold any text from the daemon.
-    for line in "".join(traceback.format_exception(error)).removesuffix("\n").split("\n"):
-        print(_one_line(line), file=sys.stderr)
+    trace = "".join(traceback.format_exception(error)).removesuffix("\n")
+    return [_one_line(line) for line in trace.split("\n")]
 
 
 def _open_database(path: Path) -> sqlite3.Connection:
@@ -821,6 +826,14 @@ def main(
     # Every failure is one line; --debug adds the stack trace.
     except (Exception, KeyboardInterrupt) as error:
         code, message = _failure(error)
+        if args.func is _cmd_daemon:
+            # Its scheduler keeps the lock until the process ends, which a blocked terminal must
+            # not prevent.
+            for line in _trace(error) if args.debug else ():
+                print_line(line, sys.stderr)
+            print_line(f"evalwright: {_one_line(message)}", sys.stderr)
+            flush()
+            return code
         with _terminal_may_be_gone() if isinstance(error, _StoppedError) else nullcontext():
             if args.debug:
                 _print_trace(error)

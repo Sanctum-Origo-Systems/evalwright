@@ -14,6 +14,7 @@ import pytest
 from guard import no_live_calls
 
 from evalwright.adapters.base import RunSpec
+from evalwright.daemon import log as log_module
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +30,15 @@ def _own_command_on_path() -> Iterator[None]:
     # removed, and what a test has patched in ``os`` would break that.
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", f"{folder}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _own_log_writer() -> Iterator[None]:
+    """A daemon that ran in this process leaves the log writing directly in the next test."""
+    # Not the ``monkeypatch`` fixture, as above.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(log_module, "_writer", None)
         yield
 
 

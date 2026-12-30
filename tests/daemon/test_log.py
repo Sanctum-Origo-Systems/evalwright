@@ -6,13 +6,15 @@ import os
 import stat
 import sys
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 from fake_tokens import FAKE_TOKENS
 
 from evalwright.core.clock import FakeClock
 from evalwright.daemon import log as log_module
-from evalwright.daemon.log import close_log, log, open_log
+from evalwright.daemon.log import close_log, log, open_log, print_line
 
 NOW = 1_000_000_000  # 2001-09-09, 01:46:40 in UTC
 AT = "2001-09-09T01:46:40Z"
@@ -41,6 +43,60 @@ def _closed():
     """The log file isn't open in the next test."""
     yield
     close_log("the test ended")
+
+
+def _wait_for_the_writer() -> None:
+    """Return once every line is written. ``flush`` would give up sooner."""
+    if log_module._writer is not None:
+        log_module._writer.wait(WAIT_SECONDS)
+
+
+@pytest.fixture
+def capsys(capsys, monkeypatch):
+    """pytest's, but what it returns has every line that was logged before."""
+    read = capsys.readouterr
+
+    def readouterr():
+        _wait_for_the_writer()
+        return read()
+
+    monkeypatch.setattr(capsys, "readouterr", readouterr)
+    return capsys
+
+
+def fill_pipe(writer: int) -> int:
+    """Write to a pipe until the next byte would block. Returns how many bytes it took."""
+    taken = 0
+    os.set_blocking(writer, False)
+    for size in (4096, 1):
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                taken += os.write(writer, b"x" * size)
+    os.set_blocking(writer, True)
+    return taken
+
+
+@pytest.fixture
+def block_stderr(monkeypatch, no_hang):
+    """Make stderr a full pipe. What this returns makes room in it, and returns its other end."""
+    reader, writer = os.pipe()
+    size = fill_pipe(writer)
+    with open(reader, "rb") as read_end, open(writer, "w") as stderr:
+
+        def make_room():
+            read_end.read(size)
+            return read_end
+
+        def block():  # called by the test: pytest sets stderr again after the fixtures
+            monkeypatch.setattr(sys, "stderr", stderr)
+            return make_room
+
+        yield block
+        # So that the thread doesn't stay in a write to a descriptor that is closed meanwhile.
+        os.set_blocking(reader, False)
+        while log_module._writer is not None and log_module._writer._pending():
+            read_end.read()
+            log_module._writer.wait(0.01)
 
 
 def _report(number: int) -> str:
@@ -324,3 +380,150 @@ def test_a_line_about_a_lack_of_file_descriptors_is_in_the_file(
 def test_a_child_process_does_not_get_the_file(home, clock):
     open_log(home, clock)
     assert not os.get_inheritable(log_module._file._fd)
+
+
+# The thread that writes to stderr and stdout
+
+
+def test_a_blocked_stderr_gets_1000_lines_later_and_the_number_of_the_others(
+    home, path, clock, block_stderr
+):
+    make_room = block_stderr()
+    open_log(home, clock)
+    lines = [f"evalwright: line {number}\n" for number in range(1007)]
+    for number in range(1007):
+        log(f"line {number}")
+    assert path.read_text() == "".join(f"{AT} {line}" for line in lines)
+
+    stderr = make_room()
+    assert [stderr.readline().decode() for _ in range(1000)] == lines[:1000]
+    dropped = "lines dropped while the output was blocked: 7: see logs/daemon.log"
+    assert stderr.readline().decode() == f"evalwright: {dropped}\n"
+    log("later")
+    assert stderr.readline() == b"evalwright: later\n"
+
+
+def test_a_line_for_stdout_waits_for_the_ones_before_it(home, clock, block_stderr, capsys):
+    make_room = block_stderr()
+    open_log(home, clock)
+    log("one")
+    print_line("ready", sys.stdout)
+    log("two")
+    log_module._writer.wait(0.05)
+    assert sys.stdout.getvalue() == ""
+    stderr = make_room()
+    assert [stderr.readline(), stderr.readline()] == [b"evalwright: one\n", b"evalwright: two\n"]
+    assert capsys.readouterr().out == "ready\n"
+
+
+def test_the_close_waits_one_second_for_a_blocked_stderr(home, path, clock, block_stderr):
+    block_stderr()
+    open_log(home, clock)
+    start = time.monotonic()
+    close_log("last")
+    assert 0.9 < time.monotonic() - start < 10
+    assert path.read_text() == f"{AT} evalwright: last\n"
+
+
+class SlowStream:
+    """A stream whose writes wait until ``go`` is set."""
+
+    def __init__(self):
+        self.go = threading.Event()
+        self.text = ""
+
+    def write(self, text):
+        assert self.go.wait(WAIT_SECONDS)
+        self.text += text
+
+    def flush(self):
+        pass
+
+
+def test_the_close_returns_only_when_a_slow_stderr_has_every_line(home, clock, monkeypatch):
+    stderr = SlowStream()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(log_module, "FLUSH_SECONDS", WAIT_SECONDS)
+    open_log(home, clock)
+    log("one")
+    thread = threading.Thread(target=close_log, args=("last",), daemon=True)
+    thread.start()
+    thread.join(0.1)
+    assert thread.is_alive()
+    stderr.go.set()
+    thread.join(WAIT_SECONDS)
+    assert not thread.is_alive()
+    assert stderr.text == "evalwright: one\nevalwright: last\n"
+
+
+def test_the_thread_starts_with_the_first_line_of_a_daemon(home, clock, capsys):
+    before = set(threading.enumerate())
+    log("from a process that is not a daemon")
+    assert sys.stderr.getvalue() == "evalwright: from a process that is not a daemon\n"
+    open_log(home, clock)
+    assert set(threading.enumerate()) <= before
+    log("one")
+    log("two")
+    [thread] = set(threading.enumerate()) - before
+    assert thread.daemon
+
+
+def test_a_thread_that_cannot_start_is_tried_again_at_the_next_line(
+    home, path, clock, monkeypatch, capsys
+):
+    def fail(self):
+        raise RuntimeError("can't start new thread")
+
+    open_log(home, clock)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail)
+        log("one")
+    log("two")
+    assert capsys.readouterr().err == "evalwright: one\nevalwright: two\n"
+    assert path.read_text() == f"{AT} evalwright: one\n{AT} evalwright: two\n"
+
+
+def test_a_write_that_fails_drops_only_its_line(home, clock, monkeypatch):
+    errors = [OSError(errno.EIO, os.strerror(errno.EIO)), ValueError("closed")]
+    stderr = SlowStream()
+    stderr.go.set()
+    write = stderr.write
+
+    def fail_first(text):
+        if errors:
+            raise errors.pop()
+        write(text)
+
+    stderr.write = fail_first
+    monkeypatch.setattr(sys, "stderr", stderr)
+    open_log(home, clock)
+    for line in ("one", "two", "three"):
+        log(line)
+    _wait_for_the_writer()
+    assert stderr.text == "evalwright: three\n"
+
+
+def test_a_line_that_is_written_in_parts_is_whole(home, clock, monkeypatch):
+    written = []
+
+    def write(data):
+        if data == b"evalwright: two\n":
+            return None  # as if it would block
+        written.append(data[:5])
+        return len(data[:5])
+
+    raw = SimpleNamespace(write=write)
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(buffer=SimpleNamespace(raw=raw)))
+    open_log(home, clock)
+    for line in ("one", "two", "three"):
+        log(line)
+    _wait_for_the_writer()
+    assert b"".join(written) == b"evalwright: one\nevalwright: three\n"
+
+
+def test_a_closed_stderr_is_left_out(home, path, clock, monkeypatch):
+    monkeypatch.setattr(sys, "stderr", None)
+    log("before")
+    open_log(home, clock)
+    log("one")
+    assert path.read_text() == f"{AT} evalwright: one\n"
