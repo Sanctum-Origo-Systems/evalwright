@@ -942,6 +942,57 @@ def test_only_an_http_status_is_shown(status, shown):
     assert unanswered([INIT, _retry(status)]) == f"{prefix}overloaded"
 
 
+# Whether the provider refused the call
+
+NO_STATUS = {**RESULT, "is_error": True}
+
+
+@pytest.mark.parametrize(
+    ("events", "code"),
+    [
+        ([INIT, _failed("invalid_request"), _ended(400)], "provider_error_400"),
+        ([INIT, ANSWER, _ended(100)], "provider_error_100"),
+        ([INIT, _ended(599)], "provider_error_599"),
+        ([INIT, _failed("cloud_credential_error"), _ended()], "provider_error"),
+        ([INIT, _failed("cloud_credential_error"), NO_STATUS], "provider_error"),
+        ([INIT, _failed("Jordan Example"), NO_STATUS], "provider_error"),
+        ([INIT, _ended(500), ANSWER, _failed(), _ended(529)], "provider_error_529"),
+    ],
+)
+def test_a_run_that_the_provider_ended_has_its_status_at_most(build, events, code):
+    assert build(*events).provider_error == code
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [],
+        [INIT, ANSWER, RESULT],
+        [INIT, ANSWER, _ended()],
+        [INIT, ANSWER, NO_STATUS],
+        [INIT, {**ANSWER, "error": None}, _ended()],
+        [INIT, _failed(), ANSWER, _ended()],  # it went on after the error
+        [INIT, _retry(529), _ended()],
+        [INIT, ANSWER, CAPPED],
+        # Not an error.
+        [INIT, _failed(), RESULT],
+        [INIT, _failed(), {**_ended(400), "is_error": False}],
+        [INIT, _failed(), {**_ended(400), "is_error": "true"}],
+        # Not the end of the run.
+        [INIT, _failed()],
+        [INIT, _failed(), _ended(400), ANSWER],
+    ],
+)
+def test_a_run_that_ended_in_another_way_has_no_provider_error(build, events):
+    assert build(*events).provider_error is None
+
+
+@pytest.mark.parametrize("answer", [ANSWER, _failed()], ids=["answered", "failed"])
+@pytest.mark.parametrize("status", [True, 99, 600, 99999, -400, 400.0, "400", [400]])
+def test_a_status_that_is_none_gives_no_provider_error(build, status, answer):
+    assert build(INIT, answer, _ended(status)).provider_error is None
+
+
 # What never gets into the trajectory
 
 

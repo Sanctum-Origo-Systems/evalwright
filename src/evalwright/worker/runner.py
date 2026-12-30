@@ -215,8 +215,9 @@ def run_attempt(
             raise
         # Without its sandbox, the harness can have replaced the files that these are read from.
         exit_code, usage, trajectory = None, _no_usage(version), _no_trajectory()
+    provider_error = getattr(trajectory, "provider_error", None)  # not every adapter gives one
     trajectory = _sendable(trajectory, timed_out=end.timed_out)
-    outcome, error_code = _classify(end, trajectory.summary, exit_code)
+    outcome, error_code = _classify(end, trajectory.summary, exit_code, provider_error)
     review = None
     if source is not None and outcome is TerminalReason.OK:
         try:
@@ -324,13 +325,18 @@ def _sendable(trajectory: Trajectory, *, timed_out: bool) -> Trajectory:
 
 
 def _classify(
-    end: _End, summary: Mapping[str, object], exit_code: int | None
+    end: _End,
+    summary: Mapping[str, object],
+    exit_code: int | None,
+    provider_error: str | None,
 ) -> tuple[TerminalReason, str | None]:
     """The outcome and ``error_code`` of a run that is over, before its evidence is staged.
 
     A run that had no confirmed sandbox, was cancelled or timed out is judged by that alone, even
     if its trajectory is incomplete. ``SANDBOX_OFF`` comes first: it was found before the cancel,
     and the daemon has to record it. A cancelled task stays cancelled all the same.
+
+    ``provider_error`` is the code of an error that has no other, unless the harness was killed.
     """
     if end.sandbox_off:
         return TerminalReason.ERROR, ErrorCode.SANDBOX_OFF.name
@@ -342,7 +348,7 @@ def _classify(
     if type(complete) is not int or complete != 1:  # as the daemon reads it: True isn't 1
         return TerminalReason.ERROR, ErrorCode.TRAJECTORY_INCOMPLETE.name
     if summary.get("caps_hit") is not None or exit_code != 0:  # None: it was killed
-        return TerminalReason.ERROR, None
+        return TerminalReason.ERROR, None if exit_code is None else provider_error
     return TerminalReason.OK, None
 
 
