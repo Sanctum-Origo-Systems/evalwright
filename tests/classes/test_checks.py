@@ -399,8 +399,12 @@ Major:
     a.py:6
     The dog is lazy.
 
+Major:
+
     b.py:1
     The fox is late.
+
+Major:
 
     b.py:2
     Never

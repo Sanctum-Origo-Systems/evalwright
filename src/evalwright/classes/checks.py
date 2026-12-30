@@ -307,11 +307,9 @@ def _reply(ordered: list[_Comment], snapshot: str, private: Sequence[str]) -> st
     if any(folder in place or folder in text for _, place, text in entries for folder in folders):
         return _NO_REPLY
     parts = [_REPLY, f"~~~~\nComments on this change: {_counts(ordered)}."]
-    heading = None
     for severity, place, text in entries:
-        if severity != heading:
-            parts.append(f"{severity.capitalize()}:")
-            heading = severity
+        # With each comment: two code blocks with nothing between them would be one.
+        parts.append(f"{severity.capitalize()}:")
         lines = [part for line in text.splitlines() for part in _broken(line)]
         parts.append(_code_block("\n".join([place, *lines])))
     return "\n\n".join(parts) + "\n~~~~"

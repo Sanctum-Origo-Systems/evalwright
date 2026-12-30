@@ -457,13 +457,16 @@ def _check_review(ctx: AttemptContext, source: _Source) -> CheckedReview:
         raw = read_class_output(task_dir, _REVIEW_JSON)
     except (UnsafeOutputError, OSError):  # OSError: a lease on the file causes one, for example
         raise OutputCheckError(_ARTIFACT_UNSAFE) from None
+    # Not Path.home(): it raises if the user has no home, and the review would be lost.
+    homes = (os.path.expanduser("~"), str(ctx.home))
     return check_review(
         raw,
         source.patch,
         source.meta,
-        snapshot=f"{task_dir / 'work/files'}/",
-        # Not Path.home(): it raises if the user has no home, and the review would be lost.
-        private=(os.path.expanduser("~"), str(ctx.home)),
+        # The harness sees the real path of its folder, which a symlink makes differ from ours.
+        # Not that of work/files itself: the harness may have replaced it.
+        snapshot=f"{os.path.realpath(task_dir)}/work/files/",
+        private=(*homes, *map(os.path.realpath, homes)),
     )
 
 

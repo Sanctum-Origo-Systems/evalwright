@@ -2336,6 +2336,38 @@ def test_there_is_no_reply_to_copy_with_a_home_in_it(attempt, monkeypatch, folde
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "ending"),
+    [
+        ("See {real}/tasks/7/work/files/app.py.", "\n\n    app.py:1\n    See app.py.\n~~~~\n"),
+        (
+            "See {real}/config.yaml.",
+            "\n\nThere is none: a comment names a folder of this computer.\n",
+        ),
+    ],
+    ids=["snapshot", "evalwright home"],
+)
+def test_a_home_behind_a_link_is_not_in_the_reply(attempt, monkeypatch, text, ending):
+    monkeypatch.setenv("HOME", "/home/example")
+    real = attempt.home.rename(attempt.home.with_name("disk")).resolve()
+    attempt.home.symlink_to(real)
+    attempt.harness.outputs = {"review.json": review_of(comment(1, text.format(real=real)))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith(ending)
+
+
+def test_a_user_home_behind_a_link_leaves_no_reply(attempt, monkeypatch, tmp_path):
+    real = tmp_path.resolve() / "disk"
+    real.mkdir()
+    (tmp_path / "user").symlink_to(real)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    attempt.harness.outputs = {"review.json": review_of(comment(1, f"See {real}/notes."))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith(
+        "\n\nThere is none: a comment names a folder of this computer.\n"
+    )
+
+
 def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
     def on_start(task):
         longer = PATCH.replace("+1 @@", "+1,2 @@") + "+y = 2\n"
