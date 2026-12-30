@@ -154,6 +154,7 @@ def ctx(tmp_path: Path) -> AttemptContext:
         auth_path="subscription_login",
         endpoint_sha256="c" * 64,
         policy_hash=policy_hash(("Read", "Write"), False),
+        prompt_sha256="d" * 64,
         harness_version="1.2.3",
         runner_token=RUNNER_TOKEN,
         bridge_token="fictitious-bridge-token",

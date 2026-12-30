@@ -4,6 +4,7 @@ The prompt holds only paths. The author of the merge request wrote its title, de
 so the harness reads them from the files, as data, and none of that text is put in the prompt.
 """
 
+import hashlib
 from pathlib import Path
 from string import Template
 
@@ -83,6 +84,8 @@ def build_context(
         auth_path=endpoint.auth,
         endpoint_sha256=endpoint_sha256(endpoint.harness, endpoint.env),
         policy_hash=harness.policy_hash(spec.allowed_tools, sandbox),
+        # Not of the filled-in prompt: that has the task's paths, so it differs for each task.
+        prompt_sha256=hashlib.sha256(spec.prompt_template.encode("utf-8")).hexdigest(),
         harness_version=attempt.harness_version,
         runner_token=runner_token,
         bridge_token=bridge_token,

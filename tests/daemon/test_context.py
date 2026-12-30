@@ -3,10 +3,13 @@
 import dataclasses
 import hashlib
 import json
+import os
 from functools import partial
 from pathlib import Path
 
 import pytest
+from daemon.test_gitlab_task import READY, DaemonProcess, Home
+from loop_processes import TICKED, WORKED
 
 from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
 from evalwright.adapters.fake import FakeHarness, FakeScript
@@ -113,8 +116,13 @@ def use_template(monkeypatch: pytest.MonkeyPatch, template: str) -> None:
     monkeypatch.setitem(loader._BUILT_IN, "mr_review", spec)
 
 
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def test_every_field_of_a_review(home, monkeypatch):
-    use_template(monkeypatch, "$meta_path|$diff_path|$files_path|$review_json_path")
+    template = "$meta_path|$diff_path|$files_path|$review_json_path"
+    use_template(monkeypatch, template)
     scheduler = {"lease_ttl_minutes": 20, "lease_heartbeat_minutes": 2}
     ctx = build(configure(home, scheduler=scheduler))
 
@@ -145,6 +153,7 @@ def test_every_field_of_a_review(home, monkeypatch):
         auth_path="cloud_profile",
         endpoint_sha256=hashlib.sha256(settings).hexdigest(),
         policy_hash=HARNESS.policy_hash(FILE_TOOLS, False),
+        prompt_sha256=sha256(template),
         harness_version="1.2.4",
         runner_token=RUNNER_TOKEN,
         bridge_token=BRIDGE_TOKEN,
@@ -283,6 +292,44 @@ def test_the_prompt_of_a_review(home):
     assert prompt.strip()
     assert not prompt.startswith("-")
     assert len(prompt.encode()) < 100_000
+
+
+def test_the_prompts_hash_is_that_of_the_template_for_every_task_and_home(tmp_path):
+    first = build(configure(tmp_path / "one"))
+    second = build(configure(tmp_path / "two"), dataclasses.replace(TASK, id=8))
+    assert first.run_spec.prompt != second.run_spec.prompt
+    expected = sha256(class_spec("mr_review").prompt_template)
+    assert first.prompt_sha256 == second.prompt_sha256 == expected
+    assert expected not in (sha256(first.run_spec.prompt), sha256(second.run_spec.prompt))
+
+
+def test_one_more_character_in_the_template_changes_only_the_prompts_hash(home, monkeypatch):
+    config = configure(home)
+    before = build(config)
+    longer = class_spec("mr_review").prompt_template + "é"  # not ASCII, so the encoding counts
+    use_template(monkeypatch, longer)
+    after = build(config)
+    assert after.prompt_sha256 == sha256(longer) != before.prompt_sha256
+    assert after.policy_hash == before.policy_hash
+
+
+def test_with_the_real_daemon_run_json_has_the_hash_of_the_template(short_tmp):
+    daemon = DaemonProcess(Home(short_tmp, label="public", rules=()), dict(os.environ))
+    try:
+        daemon.expect(READY, TICKED)
+        params = {"class": "mr_review", "template": "mr", "source": "fixture://mr-none-check"}
+        task_id = daemon.call("task.add", **params)["task_id"]
+        # A tick after the start of its attempt, and one after the end of that.
+        daemon.expect(TICKED, WORKED, TICKED)
+        daemon.end()
+    finally:
+        with daemon.process:
+            daemon.process.kill()
+
+    [evidence] = (short_tmp / "evidence").glob("*/run.json")
+    for path in (evidence, short_tmp / f"tasks/{task_id}/artifacts/run.json"):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        assert run["prompt_sha256"] == sha256(class_spec("mr_review").prompt_template)
 
 
 @pytest.mark.parametrize(
