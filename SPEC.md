@@ -138,8 +138,8 @@ never print artifact content or a secret.
 | 7 | Invalid state |
 
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
-`add research|plan "<text>"` and `add mr <url> [--target <branch>]` (FR-11, FR-12, FR-13),
-`status`, `show <id>`,
+`add research|plan "<text>"` and `add mr <url> [--target <branch>] [--about <file>]` (FR-11, FR-12,
+FR-13), `status`, `show <id>`,
 `cancel <id>` (FR-13), `gates`, `accept <id> [--edited] [--note]`, `reject <id> [--note]`
 (FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
@@ -147,6 +147,12 @@ Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR
 `version` (FR-0),
 internal `mcp worker` (FR-6), `hook <event>` and `launch` (FR-8), and in Phase 4 `service install|remove`
 (FR-2).
+
+**`--about <file>`** gives a review the title and description of its merge request, copied by the
+user; `-` reads them from stdin. The CLI sends them as the `text` of `task.add`, and the daemon
+writes that to the task's `spec.md`. They are 1 to 20,000 characters of UTF-8 and not only white
+space. Anything else is a usage error that quotes nothing of the file, and no task is added. Like
+the diff, they are someone else's text and no proof: the prompt names the file and holds none of it.
 
 ## Error codes
 
@@ -305,8 +311,9 @@ until then `drivers.gitlab.cli` isn't used.
   branch called `refs/heads/main`: only a ref whose whole name is equal counts.
 - **What git doesn't give.** `meta.json` has `title` `""`, `body` the messages of the commits that
   the head has and the target hasn't (oldest first, the first 20,000 characters), `base` the target
-  branch and `head` the head commit's SHA. Whether the merge request is a draft, open or closed is
-  unknown and changes nothing.
+  branch and `head` the head commit's SHA. The user can give the title and description with
+  `--about` ([Versions and the CLI](#versions-and-the-cli)); `meta.json` stays the same. Whether the
+  merge request is a draft, open or closed is unknown and changes nothing.
 - **Visibility** is always `unknown`, without a call. So the label comes from a host rule, or is
   `private`, and never `public`.
 - **Commands.** Only `git` and `ssh`, from argument lists without a shell, to
@@ -812,9 +819,10 @@ pinned version repeats the self-test and the recordings.
   `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, or the harness could keep notes about a diff in its own
   folder, out of reach of retention; and `CLAUDE_CODE_TMPDIR`, the same folder as `TMPDIR`, or the
   harness would use `/tmp` on macOS. The last two and `pluginConfigs` come from its documentation,
-  not from a run. Never a source host token or `SSH_AUTH_SOCK`. Only the bridge token reaches the
-  harness, through `run/mcp.json`; the runner token never does. The harness's own socket under
-  `TMPDIR` (`cc-socks/`) is never staged: copying takes regular files only.
+  not from a run. Names that start with `EVALWRIGHT_` are refused in `env` too. Never a source host
+  token or `SSH_AUTH_SOCK`. Only the bridge token reaches the harness, through `run/mcp.json`; the
+  runner token never does. The harness's own socket under `TMPDIR` (`cc-socks/`) is never staged:
+  copying takes regular files only.
 - **Hooks:** evalwright-owned hooks in the settings file, each `evalwright hook <event>`,
   append one metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class
   denies), `PostToolUse` (log the result status), `SubagentStop` (log `agent_id` and
@@ -1175,6 +1183,9 @@ runner, the normalizer, the report), not the protected files.
   graders, fixtures, normalization or the replay recordings isn't mergeable until an
   owner-triggered live run passes its baseline on that exact commit SHA, against the recorded
   sha256 of `evals/baseline.json`. Pending, skipped, or a pass on another SHA is not passed.
+  As long as there is no baseline, a change to a class prompt needs this instead: with the changed
+  prompt, the same real reviews again and one run on the made-up merge request
+  `fixture://mr-none-check`, which the maintainer compares with the earlier ones.
 
 ## Replayed eval runs
 
@@ -1344,6 +1355,16 @@ labeled as not being a decision. The first that fits: a `blocker` or `major` com
 diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
 name their number and at most three files. It is only in `review.md`.
 
+**What each severity means,** in the class prompt. In doubt between two, it is the lower one. The
+runner can't check that a severity fits.
+
+| Severity | Meaning |
+|---|---|
+| `blocker` | It loses or corrupts data, it is a security hole that input from outside can use directly, or the change doesn't do what it is for |
+| `major` | A wrong result or a crash in normal use |
+| `minor` | It happens only under unusual conditions, or it is a security hole that is hard to exploit |
+| `nit` | Not a real issue, such as style |
+
 **The reply to copy** ends `review.md` if a comment stayed: each comment's path, line, code of that
 line and text, in a code block of its own within the block to copy, so that nothing in it is a
 command, a link or a mention where it is posted. It is for the author of the change, so the class
@@ -1487,8 +1508,17 @@ signing: { key_store: auto, key_id: "", public_key: "" }
 notes: { enabled: false }
 ```
 
-The home is `~/evalwright`, or `--home <path>`. `init` writes no `socket:` or `db:`, so they
-default to `<home>/evalwright.sock` and `<home>/evalwright.db` and move with `--home`; a config
+**Which home.** `--home <path>` comes first, then the environment variable `EVALWRIGHT_HOME`, then
+`~/evalwright`. The variable is an absolute path or starts with `~/`. An empty or relative one is a
+usage error, never the default: a command would silently use another home. With `--home` it isn't
+looked at. Only `init` makes a home, with either. The daemon gives its own home to the worker and
+the MCP bridge, so the variable never decides where a task runs, and the harness doesn't get it. The
+name may start with a dot, such as `~/.evalwright`. But the home can't be in a folder that the
+harness's settings deny or that Claude Code protects, such as `~/.claude`: no run can write its
+draft there, and the self-test fails.
+
+`init` writes no `socket:` or `db:`, so they
+default to `<home>/evalwright.sock` and `<home>/evalwright.db` and move with the home; a config
 may set either to another path. `evalwright reset` refuses a database that is really outside the
 home, or in its `tasks/`, `evidence/` or `evals/`, which it empties.
 
@@ -1507,8 +1537,8 @@ Machine-specific rules, hosts and endpoints go only in `config.local.yaml`.
 bytes on macOS and 107 on Linux, encoded, plus the terminating NUL. The socket is
 `<evalwright home>/evalwright.sock` unless `socket:` names another path. With the default home,
 that's the user's home folder plus `/evalwright/evalwright.sock` (27 bytes), so it fits for a
-user home folder of up to 76 bytes on macOS and 80 on Linux. A longer path, from `socket:` or
-`--home`, is a config error,
+user home folder of up to 76 bytes on macOS and 80 on Linux. A longer path, from `socket:`,
+`--home` or `EVALWRIGHT_HOME`, is a config error,
 checked before anything binds or connects: `evalwright init`, `daemon`, `doctor` and every
 command that needs the daemon fail with exit 1 and one line naming the path, its length and the
 limit, with the hint to set `socket:` in `config.yaml` to a shorter path. Doctor reports it as
