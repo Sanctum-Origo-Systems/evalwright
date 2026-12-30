@@ -1,6 +1,6 @@
 # evalwright
 
-A local agent runtime with built-in evals.
+A local agent runtime that drafts code reviews and leaves every decision to you.
 
 > **Status: pre-alpha.** It installs from a checkout, reviews a merge request with Claude Code and
 > takes your signed decision on the draft: see [First run](#first-run). Interfaces may still change.

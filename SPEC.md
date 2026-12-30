@@ -248,7 +248,8 @@ is plain code, it only reads, and it is the only part that talks to a source hos
   `source` in `meta.json`. For the `fixture` driver it is the URL itself.
 - **Preflight order:** the class loads, an endpoint allows the label (`LABEL_BLOCKED`), its
   self-test passed (`SELFTEST_REQUIRED`), `source_login` (`check_login`), `source_probe` (`probe`),
-  `fetch_source` (`fetch`), `no_git_in_work`. So nothing is requested for a task that can't run.
+  `fetch_source` (`fetch`), `no_git_in_work`. So preflight requests nothing for a task that can't
+  run.
 - **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
   during a fetch, leaves files there.
 - **What counts as a git repository,** for `no_git_in_work` and for a snapshot: an entry named
@@ -339,6 +340,37 @@ until then `drivers.gitlab.cli` isn't used.
   `SSH_AUTH_SOCK` and the values above. Only the daemon's `git` and `ssh` get the agent; the worker
   and the harness never do. evalwright never reads, copies or logs a key, a certificate or what
   `ssh` prints.
+
+## GitHub driver
+
+FR-9. Reads pull requests of public repositories on github.com with git over HTTPS, without any login.
+Every rule in [Source drivers](#source-drivers) applies. So do the rules of the
+[GitLab driver](#gitlab-driver) on the target branch, the diff, what git doesn't give, how git is
+confined, the one revision, the scratch repositories and the limits, except where this section
+differs. `drivers.github.cli` isn't used.
+
+- **URL:** `https://github.com/<owner>/<repo>/pull/<number>`, no port or user info. `<owner>` is 1 to
+  39 ASCII letters, digits and `-` and doesn't start with `-`; `<repo>` is 1 to 100 ASCII letters,
+  digits, `_`, `-` and `.`, but not `.`, `..` or a name that ends in `.git`. The number and what
+  follows it are as for GitLab, `?target=<branch>` included. GitHub ignores letter case, so the
+  canonical form is in lower case, except the target.
+- **Commands.** Only `git`, from argument lists without a shell and with refs passed in full, to
+  `https://github.com/<owner>/<repo>.git`.
+- **Only github.com.** Any other entry in `drivers.github.hosts` is a config error: that anybody can
+  read a repository proves "public" only on a host that everybody can reach.
+- **No login slips in.** The environment is `PATH`, `LANG` and `TMPDIR`, `HOME=/nonexistent` and the
+  values that confine git, with `GIT_ALLOW_PROTOCOL=https` and without `GIT_SSH_COMMAND`. git reads a
+  login for the host from `~/.netrc` even without a credential helper, so it gets no home folder.
+  `http.followRedirects=false`: no other host is asked. Proxy variables aren't passed on.
+- **Visibility.** `public` when an anonymous `git ls-remote --heads` of the repository succeeds within
+  5 s, otherwise `unknown`, never `private`.
+- **Checked when it is added.** `task.add` runs `probe` before anything else is asked or written, with
+  20 s instead of 30 s, because the CLI waits 30 s. If it fails, the answer is `-32602` with its hint,
+  and no task is created. GitHub answers the same for a private and a missing repository, and so does
+  the hint. `source_login` passes without a call.
+- **Refs.** The head is `refs/pull/<number>/head` in the target repository, for forks too. GitHub
+  keeps it after a close or merge. After a merge commit there is nothing left to compare:
+  `diff_empty`. As for GitLab, `/merge` isn't used, and only a ref whose whole name is equal counts.
 
 ## Task lifecycle
 
@@ -997,7 +1029,8 @@ The end of one run, in order:
 Order: `public` < `work_confidential` < `private`.
 
 1. Collect every label whose rule matches the source (host glob, path glob).
-2. `public` only with proof: the driver says the repo is public.
+2. `public` only with proof: the driver says the repo is public. Of the drivers for a real host, only
+   the [GitHub driver](#github-driver) can, because it reads without a login.
 3. No match: `private`.
 4. Take the highest.
 
@@ -1292,17 +1325,29 @@ and its files are staged unchecked.
    context line of that file's hunks, and its text isn't empty once cleaned (step 3). Any other
    comment is dropped and counted, which never fails the attempt.
 3. The runner writes `review.json` with the comments that stayed, and `review.md` from them: first
-   the source, `base` and `head` of `meta.json`, then the comments by severity (`blocker` first),
-   file and line, or a line saying there are none. If any were dropped, one fixed line comes before
-   the comments, or in place of the line saying there are none: `N comments were left out: their
-   line isn't in the diff, or they are empty. The highest was: blocker.`, with their number and
-   highest severity. Nothing else of a dropped comment is shown. Control and other invisible
-   characters (Unicode's C categories) except newline and tab are removed from texts. In a path in
-   `review.md`, such a character or a line break is shown as its code point instead, like
-   `<U+202E>`.
+   the suggestion (below), then the source, `base` and `head` of `meta.json`, then the comments by
+   severity (`blocker` first), file and line, or a line saying there are none. If any were dropped,
+   one fixed line comes before the comments, or in place of the line saying there are none: `N
+   comments were left out: their line isn't in the diff, or they are empty. The highest was:
+   blocker.`, with their number and highest severity. Nothing else of a dropped comment is shown.
+   Control and other invisible characters (Unicode's C categories) except newline and tab are
+   removed from texts. In a path in `review.md`, such a character or a line break is shown as its
+   code point instead, like `<U+202E>`.
 4. Both are written like the runner's own files: they replace what the harness left under those
    names, in the evidence and in `artifacts/`. They stay the gate's artifacts.
 5. Scores: `comments`, how many stayed, and `anchors_dropped`.
+
+**The suggestion** is worked out from the severities by the runner, never by the model, and is
+labeled as not being a decision. The first that fits: a `blocker` or `major` comment gives
+`request changes`; a `minor` one `comment`; a dropped comment above a nit, or a changed file that the
+diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
+name their number and at most three files. It is only in `review.md`.
+
+**The reply to copy** ends `review.md` if a comment stayed: each comment's path, line and text, in a
+code block of its own within the block to copy, so that nothing in it is a command, a link or a
+mention where it is posted. It names no folder of this computer: the snapshot's path is removed, and
+if the user's home or the evalwright home is still in it, a fixed sentence takes its place. evalwright
+doesn't post it.
 
 ## Export rule
 
