@@ -227,6 +227,26 @@ def test_without_an_endpoint_for_its_label_nothing_is_requested(
     daemon.end()
 
 
+def test_show_says_how_to_allow_a_public_task_that_no_endpoint_takes(short_tmp, start, capsys):
+    home = Home(short_tmp)
+    daemon = start(home)
+    assert daemon.run("add", "mr", "fixture://mr-none-check") == 0
+    assert capsys.readouterr() == ("task 1 added, label public\n", "")
+    daemon.expect(TICKED)
+
+    assert daemon.run("show", "1") == 0
+    # On one line, because `show` breaks a long one.
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "state: failed" in shown
+    assert "fail_code: LABEL_BLOCKED" in shown
+    assert (
+        "fail_reason: endpoint_label: no endpoint takes the label public: add it to the labels of "
+        "one in config.local.yaml, restart the daemon, then add the task again"
+    ) in shown
+    _assert_never_started(home, 1)
+    daemon.end()
+
+
 def test_a_failure_of_ssh_fails_the_task_before_the_harness(short_tmp, host, start):
     home = Home(short_tmp)
     url, _ = _merge_request(host)
