@@ -1332,7 +1332,8 @@ and its files are staged unchecked.
    blocker.`, with their number and highest severity. Nothing else of a dropped comment is shown.
    Control and other invisible characters (Unicode's C categories) except newline and tab are
    removed from texts. In a path in `review.md`, such a character or a line break is shown as its
-   code point instead, like `<U+202E>`.
+   code point instead, like `<U+202E>`. With each comment, `review.md` shows the code of its line and
+   of up to two lines before and after it, as far as `diff.patch` has them.
 4. Both are written like the runner's own files: they replace what the harness left under those
    names, in the evidence and in `artifacts/`. They stay the gate's artifacts.
 5. Scores: `comments`, how many stayed, and `anchors_dropped`.
@@ -1343,11 +1344,12 @@ labeled as not being a decision. The first that fits: a `blocker` or `major` com
 diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
 name their number and at most three files. It is only in `review.md`.
 
-**The reply to copy** ends `review.md` if a comment stayed: each comment's path, line and text, in a
-code block of its own within the block to copy, so that nothing in it is a command, a link or a
-mention where it is posted. It names no folder of this computer: the snapshot's path is removed, and
-if the user's home or the evalwright home is still in it, a fixed sentence takes its place. evalwright
-doesn't post it.
+**The reply to copy** ends `review.md` if a comment stayed: each comment's path, line, code of that
+line and text, in a code block of its own within the block to copy, so that nothing in it is a
+command, a link or a mention where it is posted. It is for the author of the change, so the class
+prompt asks for what is wrong, why, and what to change. It names no folder of this computer: the
+snapshot's path is removed, and if the user's home or the evalwright home is still in it, a fixed
+sentence takes its place. evalwright doesn't post it.
 
 ## Export rule
 
