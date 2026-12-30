@@ -1,4 +1,4 @@
-"""``evalwright gates``, ``approve`` and ``reject`` (FR-14), mostly on a real daemon.
+"""``evalwright gates``, ``accept`` and ``reject`` (FR-14), mostly on a real daemon.
 
 The key is a real one in the Linux store, and the user at the terminal is fake. Every home is
 ``short_tmp``. A fake daemon stands in where the answer must be one that the real one doesn't give.
@@ -38,9 +38,9 @@ NOTE_WORD = "zebra-note"  # nothing else that is sent or printed has it
 NOTE = f"{NOTE_WORD} \u00e9\n{NOTE_WORD}"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
-DECISIONS = {"accepted": ["approve"], "edited": ["approve", "--edited"], "rejected": ["reject"]}
+DECISIONS = {"accepted": ["accept"], "edited": ["accept", "--edited"], "rejected": ["reject"]}
 every_decision = pytest.mark.parametrize("command", DECISIONS.values(), ids=DECISIONS)
-approve_and_reject = pytest.mark.parametrize("command", [["approve"], ["reject"]], ids=" ".join)
+accept_and_reject = pytest.mark.parametrize("command", [["accept"], ["reject"]], ids=" ".join)
 
 
 class User(FakeTty):
@@ -281,7 +281,7 @@ def test_the_help_says_that_a_decision_is_about_the_review_draft(run, monkeypatc
     lines = [" ".join(line.split()) for line in out.splitlines()]
     assert "gates list the review drafts that wait for your decision" in lines
     about = "a task's review draft, not its merge request"
-    assert f"approve sign that you accept {about}" in lines
+    assert f"accept sign that you accept {about}" in lines
     assert f"reject sign that you reject {about}" in lines
 
 
@@ -301,7 +301,7 @@ def test_a_decision_is_stored_and_ends_the_task(daemon, run, decision):
 
 def test_the_payload_is_canonical_signed_and_has_its_own_nonce(daemon, owner, run):
     first, second = _add_gate(daemon), _add_gate(daemon)
-    assert run("approve", first, now=NOW + 5)[0] == 0
+    assert run("accept", first, now=NOW + 5)[0] == 0
     assert run("reject", second, now=NOW - 5)[0] == 0
 
     nonces = []
@@ -335,7 +335,7 @@ def test_json_is_the_result_of_the_call(daemon, run):
     assert (code, err) == (0, "")
     assert json.loads(out) == daemon.call("gate.list")["result"]
 
-    code, out, err = run("approve", task_id, "--json")
+    code, out, err = run("accept", task_id, "--json")
     assert (code, err) == (0, _file_lines())
     assert json.loads(out) == {"gate_id": task_id + 10, "task_id": task_id, "state": "done"}
 
@@ -350,7 +350,7 @@ def test_on_macos_the_key_is_the_one_in_the_keychain(daemon, owner, run, monkeyp
 
     monkeypatch.setattr(gates_module, "MacKeychainKeyStore", keychain)
     user = User()
-    assert run("approve", task_id, tty=user, platform="darwin")[0] == 0
+    assert run("accept", task_id, tty=user, platform="darwin")[0] == 0
     assert made == [(_key_id(owner[1]), user)]
 
 
@@ -381,7 +381,7 @@ def test_a_changed_file_needs_edited(daemon, run, requests):
     (_artifacts(daemon, task_id) / "review.md").write_bytes(CHANGED)
     user = User()
 
-    code, out, err = run("approve", task_id, tty=user)
+    code, out, err = run("accept", task_id, tty=user)
 
     assert code == 7
     _assert_one_line(out, err)
@@ -393,7 +393,7 @@ def test_a_changed_file_needs_edited(daemon, run, requests):
     assert _stored(daemon, task_id) == ("open", "waiting_gate")
 
     files = FILES | {"review.md": CHANGED}
-    code, _, err = run("approve", task_id, "--edited")
+    code, _, err = run("accept", task_id, "--edited")
     assert (code, err) == (0, _file_lines(files, changed=["review.md"]))
     [payload] = _payloads(daemon)
     assert payload["artifacts"] == _hashes(files)
@@ -484,7 +484,7 @@ def test_evidence_that_names_no_usable_file_is_exit_7(daemon, run, edit):
 # The note
 
 
-@approve_and_reject
+@accept_and_reject
 @pytest.mark.parametrize(
     ("note", "stored"),
     [(NOTE, NOTE.encode()), ("", b""), (f"{NOTE_WORD}\udcff", NOTE_WORD.encode() + b"\xff")],
@@ -506,7 +506,7 @@ def test_a_note_stays_in_its_file(daemon, run, requests, command, note, stored):
 
 def test_without_a_note_no_file_is_written(daemon, run):
     task_id = _add_gate(daemon)
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     assert not (_artifacts(daemon, task_id) / "gate_note.txt").exists()
 
 
@@ -517,7 +517,7 @@ def test_a_planted_link_is_replaced_by_the_note(daemon, run, short_tmp):
     path = _artifacts(daemon, task_id) / "gate_note.txt"
     path.symlink_to(target)
 
-    assert run("approve", task_id, "--note", NOTE)[0] == 0
+    assert run("accept", task_id, "--note", NOTE)[0] == 0
 
     assert target.read_text() == "kept"
     assert not path.is_symlink()
@@ -529,7 +529,7 @@ def test_a_note_that_cannot_be_written_stops_the_decision(daemon, run, requests)
     path = _artifacts(daemon, task_id) / "gate_note.txt"
     path.mkdir()
 
-    code, out, err = run("approve", task_id, "--note", NOTE)
+    code, out, err = run("accept", task_id, "--note", NOTE)
 
     assert code == 1
     _assert_refused_after_the_files(out, err)
@@ -554,7 +554,7 @@ def test_a_note_that_is_half_written_is_removed(daemon, run, requests, monkeypat
         return _FullDisk()
 
     monkeypatch.setattr(gates_module, "_create", create_on_a_full_disk)
-    code, out, err = run("approve", task_id, "--note", NOTE)
+    code, out, err = run("accept", task_id, "--note", NOTE)
 
     assert code == 1
     _assert_refused_after_the_files(out, err)
@@ -568,7 +568,7 @@ def test_a_refused_overlapping_command_leaves_the_stored_note(daemon, run):
     inner = []
 
     def approve_elsewhere():
-        inner.append(run("approve", task_id, "--note", "good")[0])
+        inner.append(run("accept", task_id, "--note", "good")[0])
 
     code, _, err = run("reject", task_id, "--note", "bad", tty=User(approve_elsewhere))
 
@@ -588,7 +588,7 @@ def test_a_refused_note_does_not_stay_for_a_decision_without_one(daemon, run):
     assert _notes(daemon, task_id) == {}
 
     path.write_bytes(FILES["review.md"])
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
 
     assert _notes(daemon, task_id) == {}
     assert _payloads(daemon)[0]["note_sha256"] == EMPTY_SHA256
@@ -597,7 +597,7 @@ def test_a_refused_note_does_not_stay_for_a_decision_without_one(daemon, run):
 def test_a_new_decision_replaces_the_note_of_a_tampered_one(daemon, run):
     task_id = _add_gate(daemon)
     path = _artifacts(daemon, task_id) / "review.md"
-    assert run("approve", task_id, "--note", "first")[0] == 0
+    assert run("accept", task_id, "--note", "first")[0] == 0
     _tamper(daemon)
 
     user = User(lambda: path.write_bytes(CHANGED))
@@ -605,7 +605,7 @@ def test_a_new_decision_replaces_the_note_of_a_tampered_one(daemon, run):
     assert _notes(daemon, task_id) == {"gate_note.txt": "first"}
 
     path.write_bytes(FILES["review.md"])
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     assert _notes(daemon, task_id) == {}
     assert _payloads(daemon)[-1]["note_sha256"] == EMPTY_SHA256
 
@@ -617,7 +617,7 @@ def test_a_note_is_removed_if_the_decision_is_never_sent(daemon, run, monkeypatc
         raise client_module.DaemonNotRunningError("no daemon is running: start one")
 
     _on_decide(monkeypatch, stopped)
-    assert run("approve", task_id, "--note", NOTE)[0] == 3
+    assert run("accept", task_id, "--note", NOTE)[0] == 3
     assert _notes(daemon, task_id) == {}
 
 
@@ -634,7 +634,7 @@ def test_a_note_that_cannot_be_put_in_place_does_not_hide_the_decision(
         return answer
 
     _on_decide(monkeypatch, decide_then_block)
-    code, out, err = run("approve", task_id, *([] if note is None else ["--note", note]))
+    code, out, err = run("accept", task_id, *([] if note is None else ["--note", note]))
 
     assert code == 1
     _assert_refused_after_the_files(out, err)
@@ -650,7 +650,7 @@ def test_a_note_that_cannot_be_put_in_place_does_not_hide_the_decision(
         assert str(path.with_name(name)) in err
 
 
-@approve_and_reject
+@accept_and_reject
 @pytest.mark.parametrize(
     "rest",
     [["1", "--note", "secret", "words"], ["--note", "secret", "words", "1"]],
@@ -707,7 +707,7 @@ def test_without_a_terminal_it_is_exit_5(
     assert _stored(daemon, task_id) == ("open", "waiting_gate")
 
 
-@approve_and_reject
+@accept_and_reject
 @pytest.mark.parametrize("why", ["another key", "too old", "too new", "reused nonce"])
 def test_a_refused_signature_is_exit_4(daemon, run, short_tmp, command, why):
     decided, task_id = _add_gate(daemon), _add_gate(daemon)
@@ -715,7 +715,7 @@ def test_a_refused_signature_is_exit_4(daemon, run, short_tmp, command, why):
     def rand(size):
         return b"\xab" * size
 
-    assert run("approve", decided, rand=rand)[0] == 0
+    assert run("accept", decided, rand=rand)[0] == 0
     before = _approvals(daemon)
     options = {}
     if why == "another key":
@@ -737,10 +737,10 @@ def test_a_refused_signature_is_exit_4(daemon, run, short_tmp, command, why):
     assert _stored(daemon, task_id) == ("open", "waiting_gate")
 
 
-@approve_and_reject
+@accept_and_reject
 def test_a_signature_by_another_key_says_to_put_the_right_one_back(daemon, run, short_tmp, command):
     decided, task_id = _add_gate(daemon), _add_gate(daemon)
-    assert run("approve", decided)[0] == 0
+    assert run("accept", decided)[0] == 0
     config = (short_tmp / "config.yaml").read_bytes()
     _make_key(short_tmp / "other")
     _use_key(short_tmp, short_tmp / "other")
@@ -760,13 +760,13 @@ def _empty_keychain(argv, stdin):
     return subprocess.CompletedProcess(argv, 44, b"", b"")  # 44: there is no such item
 
 
-@approve_and_reject
+@accept_and_reject
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 def test_a_key_that_the_store_does_not_have_is_to_be_restored(
     daemon, owner, run, short_tmp, monkeypatch, command, platform
 ):
     decided, task_id = _add_gate(daemon), _add_gate(daemon)
-    assert run("approve", decided)[0] == 0
+    assert run("accept", decided)[0] == 0
     config = (short_tmp / "config.yaml").read_bytes()
     (short_tmp / KEY_FILE).unlink()
     keychain = functools.partial(MacKeychainKeyStore, run=_empty_keychain)
@@ -789,7 +789,7 @@ def test_a_key_that_the_store_does_not_have_is_to_be_restored(
     assert _stored(daemon, decided) == ("decided", "done")
 
 
-@approve_and_reject
+@accept_and_reject
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize("empty", ["key_id", "public_key", "both"])
 def test_a_config_without_a_key_is_exit_6_before_any_request(
@@ -813,7 +813,7 @@ def test_a_config_without_a_key_is_exit_6_before_any_request(
 
 def test_a_wrong_passphrase_is_exit_1_and_writes_nothing(daemon, run, requests):
     task_id = _add_gate(daemon)
-    code, out, err = run("approve", task_id, "--note", NOTE, tty=User(passphrase="another one"))
+    code, out, err = run("accept", task_id, "--note", NOTE, tty=User(passphrase="another one"))
     assert code == 1
     _assert_refused_after_the_files(out, err)
     assert "wrong passphrase" in err
@@ -860,7 +860,7 @@ def test_a_task_without_a_gate_to_decide_is_exit_7(daemon, run, command, gate):
 @pytest.mark.parametrize("files", ["kept", "deleted"])
 def test_a_purged_task_with_a_tampered_decision_is_exit_7(daemon, run, command, files):
     task_id = _add_gate(daemon)
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     _tamper(daemon)
     _write(daemon, "UPDATE tasks SET purged_at = ? WHERE id = ?", NOW, task_id)
     if files == "deleted":
@@ -894,19 +894,19 @@ def test_a_task_that_is_done_without_a_decision_is_exit_7(daemon, run, command):
 def test_gates_lists_what_waits_for_a_decision(daemon, run):
     assert run("gates") == (0, "", "")
     first, decided, closed, last = (_add_gate(daemon) for _ in range(4))
-    assert run("approve", decided)[0] == 0
+    assert run("accept", decided)[0] == 0
     assert "result" in daemon.call("task.cancel", task_id=closed)
     assert run("gates") == (0, f"task {first} open\ntask {last} open\n", "")
 
 
 def test_a_tampered_decision_can_be_made_again(daemon, run):
     other, task_id = _add_gate(daemon), _add_gate(daemon)
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     _tamper(daemon)
     assert run("gates") == (0, f"task {other} open\ntask {task_id} TAMPERED\n", "")
     assert _stored(daemon, task_id) == ("tampered", "waiting_gate")
 
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
 
     assert _stored(daemon, task_id) == ("decided", "done")
     assert run("gates") == (0, f"task {other} open\n", "")
@@ -914,7 +914,7 @@ def test_a_tampered_decision_can_be_made_again(daemon, run):
 
 def test_the_decision_that_finds_the_tampering_is_accepted(daemon, run):
     task_id = _add_gate(daemon)
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     _tamper(daemon)
     assert run("reject", task_id)[0] == 0
     assert _stored(daemon, task_id) == ("decided", "done")
@@ -922,11 +922,11 @@ def test_the_decision_that_finds_the_tampering_is_accepted(daemon, run):
 
 def test_a_change_to_an_approved_file_needs_a_new_decision(daemon, run):
     task_id = _add_gate(daemon)
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     (_artifacts(daemon, task_id) / "review.md").write_bytes(CHANGED)
     assert run("gates") == (0, f"task {task_id} TAMPERED\n", "")
-    assert run("approve", task_id)[0] == 7
-    assert run("approve", task_id, "--edited")[0] == 0
+    assert run("accept", task_id)[0] == 7
+    assert run("accept", task_id, "--edited")[0] == 0
     assert _stored(daemon, task_id) == ("decided", "done")
     assert run("gates") == (0, "", "")
 
@@ -951,7 +951,7 @@ def test_after_a_lost_key_a_new_one_can_decide_again(short_tmp, owner, new_owner
     with serve(short_tmp) as daemon:
         task_id, other = _add_gate(daemon), _add_gate(daemon)
         for each in (task_id, other):
-            assert run("approve", each)[0] == 0
+            assert run("accept", each)[0] == 0
         assert run("gates") == (0, "", "")
 
     _name_key(short_tmp, new_owner[1])
@@ -988,7 +988,7 @@ def test_after_a_lost_key_a_new_one_can_decide_again(short_tmp, owner, new_owner
 )
 def test_an_unverified_gate_that_takes_no_decision_is_exit_7(daemon, run, command, change, said):
     task_id = _add_gate(daemon)
-    assert run("approve", task_id)[0] == 0
+    assert run("accept", task_id)[0] == 0
     _unverify(daemon)
     _write(daemon, f"UPDATE tasks SET {change} WHERE id = ?", task_id)
     before = _approvals(daemon)
@@ -1008,7 +1008,7 @@ def test_an_unverified_gate_that_takes_no_decision_is_exit_7(daemon, run, comman
 
 
 @pytest.mark.parametrize(
-    "command", [["gates"], ["approve", "1"], ["reject", "1"]], ids=lambda c: c[0]
+    "command", [["gates"], ["accept", "1"], ["reject", "1"]], ids=lambda c: c[0]
 )
 def test_without_a_daemon_it_is_exit_3(owner, run, short_tmp, command):
     _name_key(short_tmp, owner[1])
@@ -1033,7 +1033,7 @@ def test_without_an_answer_the_decision_may_have_been_stored(daemon, run, monkey
         return b"not json\n"
 
     _on_decide(monkeypatch, interrupted)
-    code, out, err = run("approve", task_id, "--note", NOTE)
+    code, out, err = run("accept", task_id, "--note", NOTE)
 
     assert code == 1
     _assert_refused_after_the_files(out, err)
@@ -1071,7 +1071,7 @@ def test_an_answer_that_does_not_confirm_the_decision_is_exit_1(
     assert task_id == 1  # so its gate is 11
     _on_decide(monkeypatch, lambda decide: _line(result=result))
 
-    code, out, err = run("approve", task_id, *flags)
+    code, out, err = run("accept", task_id, *flags)
 
     assert code == 1
     _assert_refused_after_the_files(out, err)
@@ -1090,7 +1090,7 @@ def test_an_error_with_an_unknown_code_may_have_come_after_the_decision(
         return _line(error={"code": code, "message": "internal error"})
 
     _on_decide(monkeypatch, fail_after)
-    exit_code, out, err = run("approve", task_id, "--note", NOTE, *flags)
+    exit_code, out, err = run("accept", task_id, "--note", NOTE, *flags)
 
     assert exit_code == 1
     _assert_refused_after_the_files(out, err)
@@ -1105,7 +1105,7 @@ def test_ctrl_c_at_the_passphrase_decides_nothing(daemon, run):
     def interrupt():
         raise KeyboardInterrupt
 
-    code, out, err = run("approve", task_id, tty=User(interrupt))
+    code, out, err = run("accept", task_id, tty=User(interrupt))
     assert code == 1
     _assert_refused_after_the_files(out, err)
     assert "may have been stored" not in err
@@ -1117,7 +1117,7 @@ def test_ctrl_c_at_the_passphrase_decides_nothing(daemon, run):
     [{}, {"gates": None}, {"gates": [1]}, {"gates": [{"task_id": 1}]}],
     ids=["empty", "null", "not-a-gate", "no-status"],
 )
-@pytest.mark.parametrize("command", [["gates"], ["approve", "1"]], ids=lambda c: c[0])
+@pytest.mark.parametrize("command", [["gates"], ["accept", "1"]], ids=lambda c: c[0])
 def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, owner, run, command, result):
     _name_key(short_tmp, owner[1])
     # The same answer stands for both calls. Only its "state" is one that task.show has.
@@ -1146,7 +1146,7 @@ def test_a_read_error_without_a_file_name_is_exit_7(daemon, run, monkeypatch):
         raise OSError(errno.EIO, os.strerror(errno.EIO))
 
     monkeypatch.setattr(gates_module, "hash_artifacts", fail)
-    code, out, err = run("approve", task_id)
+    code, out, err = run("accept", task_id)
     assert code == 7
     _assert_one_line(out, err)
     assert f"a file can't be read safely: {os.strerror(errno.EIO)}" in err

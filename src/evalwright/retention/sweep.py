@@ -444,7 +444,7 @@ def _needs_decision(task: TaskFolders) -> bool:
 def _why_kept(task_id: int, status: str) -> str:
     """The log's line for a task that isn't purged because of its gate status."""
     if status == UNVERIFIED:
-        decide = f"evalwright approve {task_id} or reject {task_id}"
+        decide = f"evalwright accept {task_id} or reject {task_id}"
         advice = f"put the right key back, or decide again with {decide}"
     else:
         advice = f"look with evalwright show {task_id}"
