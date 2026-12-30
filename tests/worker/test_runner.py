@@ -234,6 +234,7 @@ class Attempt:
             auth_path="subscription_login",
             endpoint_sha256="c" * 64,
             policy_hash="b" * 64,
+            prompt_sha256="d" * 64,
             harness_version="1.2.3",
             runner_token=RUNNER_TOKEN,
             bridge_token=BRIDGE_TOKEN,
@@ -742,6 +743,7 @@ def test_the_runners_files_say_how_the_attempt_went(attempt):
         "n": 2,
         "harness_version": "1.2.3",
         "policy_hash": "b" * 64,
+        "prompt_sha256": "d" * 64,
         "started_at": START + 5,
         "ended_at": START + 5 + DURATION_S,
         "outcome": "ok",
@@ -750,6 +752,19 @@ def test_the_runners_files_say_how_the_attempt_went(attempt):
     trajectory = (attempt.evidence_dir / "trajectory.jsonl").read_bytes()
     assert trajectory == b'{"v":1,"seq":1,"t_ms":0,"type":"result","status":"ok"}\n'
     assert (attempt.task_dir / "artifacts/trajectory.jsonl").read_bytes() == trajectory
+
+
+@pytest.mark.parametrize("ending", ["failed", "cancelled", "not-started"])
+def test_a_run_that_is_not_ok_also_says_which_prompt_it_had(attempt, monkeypatch, ending):
+    if ending == "failed":
+        ends(attempt, exit_code=1)
+    elif ending == "cancelled":
+        attempt.client.replies["worker.heartbeat"] = [CANCELLED]
+    else:
+        monkeypatch.setattr(attempt.harness, "version", lambda: "1.2.4")
+    assert attempt.run()["outcome"] == ("cancelled" if ending == "cancelled" else "error")
+    assert len(attempt.harness.runs) == (1 if ending == "failed" else 0)
+    assert read_json(attempt.evidence_dir / "run.json")["prompt_sha256"] == "d" * 64
 
 
 def test_a_real_task_asks_for_a_gate_on_the_outputs_that_exist(attempt):

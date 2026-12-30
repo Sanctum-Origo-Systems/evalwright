@@ -109,6 +109,7 @@ class AttemptContext:
     auth_path: str  # the endpoint's ``auth``
     endpoint_sha256: str  # of its settings, as in the ``SelfTestKey`` that dispatch looked up
     policy_hash: str  # the daemon's; a harness that gives another one isn't started
+    prompt_sha256: str  # of the class's prompt template, not of the prompt in ``run_spec``
     harness_version: str  # the one in the attempt's row; no other version is started
     runner_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
@@ -636,6 +637,7 @@ def _finish(
         "n": ctx.n,
         "harness_version": usage.harness_version,
         "policy_hash": ctx.policy_hash,
+        "prompt_sha256": ctx.prompt_sha256,
         "started_at": started_at,
         "ended_at": ended_at,
         "outcome": outcome,
