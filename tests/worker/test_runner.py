@@ -68,7 +68,10 @@ index 0000000..1111111
 # A review without comments, exactly as the runner writes it.
 REVIEW = {
     "review.md": (
-        f"# Review\n\nSource:\n\n    {SOURCE}\n\nBase:\n\n    main\n\nHead:\n\n    add-fox\n\n"
+        "# Review\n\nSuggestion for the merge request, worked out from the severities of the "
+        "model's comments. It is not a decision, and it can't know what the model missed:\n\n"
+        "    Suggestion: none (there is no comment to go by)\n\n"
+        f"Source:\n\n    {SOURCE}\n\nBase:\n\n    main\n\nHead:\n\n    add-fox\n\n"
         "## Comments\n\nThere are no comments.\n"
     ),
     "review.json": json.dumps({"schema": "review.v1", "source": SOURCE, "comments": []}, indent=2)
@@ -2329,8 +2332,11 @@ def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
         "1 comments were left out: their line isn't in the diff, or they are empty. "
         "The highest was: major."
     )
+    nothing = "none (there is no comment to go by)"
+    suggestion = "comment (a comment above a nit was left out)"
     for name, text in REVIEW.items():  # with the head from before
-        assert in_both(attempt, name) == text.replace("There are no comments.", left_out)
+        expected = text.replace("There are no comments.", left_out).replace(nothing, suggestion)
+        assert in_both(attempt, name) == expected
 
 
 def no_review(path: Path) -> None:

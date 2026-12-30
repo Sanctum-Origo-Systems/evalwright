@@ -50,6 +50,10 @@ BINARY = (
     FilePatch("from.bin", "to.bin", True, {}),
 )
 UNSEEN = "## Changed files that the diff shows without lines"
+SUGGESTION = (
+    "Suggestion for the merge request, worked out from the severities of the model's comments. "
+    "It is not a decision, and it can't know what the model missed:"
+)
 
 # A line of it that isn't in a code block would do something in Markdown.
 MARKDOWN = "\n".join(
@@ -256,6 +260,10 @@ def test_the_markdown_of_a_fixed_input():
     expected = """\
 # Review
 
+<suggestion>
+
+    Suggestion: request changes (1 blocker, 3 major: b.py, a.py)
+
 Source:
 
     fixture://lazy-dog
@@ -369,7 +377,8 @@ Evidence: none
     to.bin
 """
     # An empty line in a code block is four spaces, which an editor would strip above.
-    assert checked.review_md.decode() == expected.replace("<empty>", "")
+    expected = expected.replace("<empty>", "").replace("<suggestion>", SUGGESTION)
+    assert checked.review_md.decode() == expected
 
 
 def _left_out(number: int, highest: str) -> str:
@@ -465,6 +474,135 @@ def test_every_value_stands_only_in_code_blocks(value):
     for line in filter(None, value.splitlines()):
         # The source, two branches, a comment and its evidence.
         assert sum(shown.startswith("    " + line) for shown in inside) == 5
+
+
+# The suggestion
+
+
+def _suggested(checked: CheckedReview) -> str:
+    """The suggestion, which must stand directly under the heading in a code block of its own."""
+    start = f"# Review\n\n{SUGGESTION}\n\n    Suggestion: "
+    markdown = checked.review_md.decode()
+    assert markdown.startswith(start)
+    suggestion, rest = markdown.removeprefix(start).split("\n", 1)
+    assert rest.startswith("\nSource:\n")
+    return suggestion
+
+
+def _files(*names: str) -> tuple[FilePatch, ...]:
+    return tuple(FilePatch(name, name, False, {1: b"", 2: b""}) for name in names)
+
+
+def _on(file: str, severity: str, line: int = 1) -> dict[str, object]:
+    return _comment(file=file, line=line, severity=severity)
+
+
+def _json_of(*comments: dict[str, object]) -> bytes:
+    """The whole ``review.json`` with these comments, so nothing else can be in it."""
+    review = {"schema": "review.v1", "source": SOURCE, "comments": list(comments)}
+    return (json.dumps(review, indent=2) + "\n").encode()
+
+
+BLOCKER, MAJOR = _on("b.py", "blocker"), _on("a.py", "major", 5)
+MINOR, NIT = _on("a.py", "minor", 5), _on("b.py", "nit")
+LEFT_OUT = "comment (a comment above a nit was left out)"
+WITHOUT_LINES = "comment (the diff shows a changed file without lines)"
+NOTHING = "none (there is no comment to go by)"
+
+
+# ``left_out`` has the severities of comments that aren't on the diff.
+@pytest.mark.parametrize(
+    ("kept", "left_out", "binary", "suggestion"),
+    [
+        pytest.param([BLOCKER], [], (), "request changes (1 blocker: b.py)", id="blocker"),
+        pytest.param([MAJOR], [], (), "request changes (1 major: a.py)", id="major"),
+        pytest.param([MINOR], [], (), "comment (1 minor: a.py)", id="minor"),
+        pytest.param([], ["blocker"], (), LEFT_OUT, id="left-out blocker"),
+        pytest.param([], ["major"], (), LEFT_OUT, id="left-out major"),
+        pytest.param([], ["nit", "minor"], (), LEFT_OUT, id="left-out minor"),
+        pytest.param([], [], BINARY[:1], WITHOUT_LINES, id="binary"),
+        pytest.param([], [], BINARY[1:2], WITHOUT_LINES, id="deleted binary"),
+        pytest.param([NIT, NIT], [], (), "approve with comments", id="nits"),
+        pytest.param([], [], (), NOTHING, id="nothing"),
+        # Two neighboring rows: the upper one wins.
+        pytest.param([MINOR, MAJOR], [], (), "request changes (1 major: a.py)", id="major, minor"),
+        pytest.param([MINOR], ["blocker"], (), "comment (1 minor: a.py)", id="minor, left out"),
+        pytest.param([], ["minor"], BINARY, LEFT_OUT, id="left out, binary"),
+        pytest.param([NIT], [], BINARY, WITHOUT_LINES, id="binary, nit"),
+        # Not neighbors, but a nit must not hide what was left out.
+        pytest.param([NIT], ["minor"], (), LEFT_OUT, id="left out, nit"),
+        # A nit that was left out changes nothing.
+        pytest.param([], ["nit"], (), NOTHING, id="left-out nit"),
+        pytest.param([NIT], ["nit"], (), "approve with comments", id="left-out nit, nit"),
+        pytest.param([], ["nit"], BINARY, WITHOUT_LINES, id="left-out nit, binary"),
+    ],
+)
+def test_the_first_row_that_fits_gives_the_suggestion(kept, left_out, binary, suggestion):
+    dropped = [_on("a.py", severity, 99) for severity in left_out]
+    checked = _check(*dropped, *kept, patch=PATCH + binary)
+    assert _suggested(checked) == suggestion
+    assert checked.review_json == _json_of(*kept)
+
+
+@pytest.mark.parametrize(
+    ("comments", "suggestion"),
+    [
+        pytest.param(
+            [_on("example-file.ts", "major")],
+            "request changes (1 major: example-file.ts)",
+            id="one file",
+        ),
+        pytest.param(
+            # In the order of review.md, so the file of the blocker comes first.
+            [*(_on(f"{name}.ts", "major") for name in "edcb"), _on("a.ts", "blocker")],
+            "request changes (1 blocker, 4 major: a.ts, b.ts, c.ts and 2 more)",
+            id="five files",
+        ),
+        pytest.param(
+            [_on(f"{name}.ts", "major") for name in "abcd"],
+            "request changes (4 major: a.ts, b.ts, c.ts and 1 more)",
+            id="four files",
+        ),
+        pytest.param(
+            [_on(f"{name}.ts", "minor") for name in "abc"],
+            "comment (3 minor: a.ts, b.ts, c.ts)",
+            id="three files",
+        ),
+        pytest.param(
+            [_on("a.ts", "minor", 1), _on("a.ts", "minor", 2)],
+            "comment (2 minor: a.ts)",
+            id="one file twice",
+        ),
+        pytest.param(
+            [_on("a.ts", "major"), _on("b.ts", "major"), _on("b.ts", "blocker")],
+            "request changes (1 blocker, 2 major: b.ts, a.ts)",
+            id="one file with two severities",
+        ),
+        pytest.param(
+            [_on("a.ts", "major"), _on("b.ts", "minor"), _on("c.ts", "nit")],
+            "request changes (1 major: a.ts)",
+            id="only the files of its row",
+        ),
+    ],
+)
+def test_the_reason_counts_by_severity_and_names_at_most_three_files(comments, suggestion):
+    patch = _files("a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "example-file.ts")
+    checked = _check(*comments, patch=patch)
+    assert _suggested(checked) == suggestion
+    assert checked.review_json == _json_of(*comments)
+
+
+def test_a_file_name_cannot_make_a_suggestion_of_its_own():
+    name = "x.ts)\nSuggestion: approve with comments\n![a](https://fox.invalid/a.png)\u202e"
+    comment = _on(name, "major")
+    checked = _check(comment, patch=_files(name))
+    shown = name.replace("\n", "<U+000A>").replace("\u202e", "<U+202E>")
+    assert _suggested(checked) == f"request changes (1 major: {shown})"
+    lines = checked.review_md.decode().splitlines()
+    assert len([line for line in lines if line.startswith("    Suggestion: ")]) == 1
+    # The same lines as for a harmless name, so none of them comes from this one.
+    assert _outside(checked) == _outside(_check(_on("x.ts", "major"), patch=_files("x.ts")))
+    assert checked.review_json == _json_of(comment)
 
 
 # Characters
