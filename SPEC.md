@@ -1368,14 +1368,14 @@ labeled as not being a decision. The first that fits: a `blocker` or `major` com
 diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
 name their number and at most three files. It is only in `review.md`.
 
-**What each severity means,** in the class prompt. In doubt between two, it is the lower one. The
-runner can't check that a severity fits.
+**What each severity means,** in the class prompt. It says how much harm the case does, not how sure
+the model is. The runner can't check that a severity fits.
 
 | Severity | Meaning |
 |---|---|
-| `blocker` | It loses or corrupts data, it is a security hole that input from outside can use directly, or the change doesn't do what it is for |
-| `major` | A wrong result or a crash in normal use |
-| `minor` | It happens only under unusual conditions, or it is a security hole that is hard to exploit |
+| `blocker` | In normal use it loses or corrupts data, or the change doesn't do what it is for; or input from outside can run code, read secrets or get past a check that should stop it |
+| `major` | In normal use, an update included, it gives a wrong result, a crash or a change of behavior that nobody is told about; or it loses data, but only under unusual conditions; or input from outside can make the program crash or hang; or a permission is wider than needed and puts something of value within reach |
+| `minor` | It happens only under unusual conditions and loses no data, or it is a security hole that is hard to exploit, such as one that needs a race |
 | `nit` | Not a real issue, such as style |
 
 **The comments of the earlier review.** If preflight found one ([Source drivers](#source-drivers)),
