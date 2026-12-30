@@ -217,11 +217,13 @@ def _hashes(files):
 
 
 def _file_lines(files=FILES, changed=()):
-    """What the commands print of ``files`` before they sign."""
-    return "".join(
+    """What the commands print before they sign: ``files``, then what the decision is about."""
+    lines = [
         f"{sha256}  {name}{'  (changed)' if name in changed else ''}\n"
         for name, sha256 in _hashes(files).items()
-    )
+    ]
+    about = "you decide on the review draft only: this doesn't approve or reject the merge request"
+    return "".join([*lines, f"{about}\n"])
 
 
 def _stored(daemon, task_id):
@@ -270,6 +272,17 @@ def _assert_refused_after_the_files(out, err):
 
 
 # A decision
+
+
+def test_the_help_says_that_a_decision_is_about_the_review_draft(run, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "200")  # so that no help text is wrapped
+    code, out, err = run("--help")
+    assert (code, err) == (0, "")
+    lines = [" ".join(line.split()) for line in out.splitlines()]
+    assert "gates list the review drafts that wait for your decision" in lines
+    about = "a task's review draft, not its merge request"
+    assert f"approve sign that you accept {about}" in lines
+    assert f"reject sign that you reject {about}" in lines
 
 
 @pytest.mark.parametrize("decision", DECISIONS)
