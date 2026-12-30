@@ -24,6 +24,9 @@ from evalwright.daemon.rpc import INVALID_PARAMS
 CALL_SECONDS = 30.0
 """How long a call may take. The daemon itself waits up to 5 s for a locked database."""
 
+_MAX_ABOUT_CHARS = 20_000  # as many as meta.json has of the commit messages
+_MAX_ABOUT_BYTES = 4 * _MAX_ABOUT_CHARS  # a character has at most 4 bytes in UTF-8
+
 _MAYBE_ADDED = "the task may have been added: look with evalwright status before adding it again"
 
 # What ``show`` prints of a task and of each attempt: in this order, under the daemon's names.
@@ -71,6 +74,15 @@ class SourceRefusedError(ClientError):
     exit_code = 2
 
 
+class AboutRefusedError(ClientError):
+    """The file for ``--about`` can't be used: a usage error. The text quotes nothing of it."""
+
+    exit_code = 2
+
+    def __init__(self, problem: str) -> None:
+        super().__init__(f"the file for --about {problem}")
+
+
 def add_commands(
     commands: argparse._SubParsersAction, add_flags: Callable[[argparse.ArgumentParser], None]
 ) -> None:
@@ -81,6 +93,11 @@ def add_commands(
     mr = templates.add_parser("mr", help="review a PR or MR")
     add_flags(mr)
     mr.add_argument("url", metavar="<url>", help="where the PR or MR is")
+    mr.add_argument(
+        "--about",
+        metavar="<file>",
+        help="a file with the title and description of the PR or MR, or - for stdin",
+    )
     mr.set_defaults(func=_cmd_add_mr)
     status = commands.add_parser("status", help="list the tasks, the newest first")
     add_flags(status)
@@ -100,6 +117,8 @@ def add_commands(
 
 def _cmd_add_mr(args: argparse.Namespace) -> int:
     params = {"class": "mr_review", "template": "mr", "source": args.url}
+    if args.about is not None:
+        params["text"] = _read_about(args.about)
     try:
         with without_an_answer(_MAYBE_ADDED):
             result = call("task.add", params, home=args.home, timeout=CALL_SECONDS)
@@ -112,12 +131,44 @@ def _cmd_add_mr(args: argparse.Namespace) -> int:
     except ClientError as error:
         if error.code != INVALID_PARAMS:
             raise
-        # The URL is the only param that the user chose.
+        # Of the params that the user chose, only the URL can be wrong: the text was checked.
         text = error.message
         if not text.strip():
             text = "the daemon refused the URL without a reason: see evalwright add mr --help"
         raise SourceRefusedError(text) from error
     return 0
+
+
+def _read_about(name: str) -> str:
+    """The text of the file ``name``, or of stdin if that is ``-``, with the line breaks it has.
+
+    Raises ``AboutRefusedError`` if it can't be read, or isn't UTF-8 of an allowed length.
+    """
+    is_stdin = name == "-"
+    if is_stdin and sys.stdin is None:  # None if it was closed before the start
+        raise AboutRefusedError("can't be read: stdin is closed: name a file instead")
+    data = b""
+    try:
+        # Unbuffered, because a buffer would read more than it is asked for.
+        source = sys.stdin.fileno() if is_stdin else name
+        with open(source, "rb", buffering=0, closefd=not is_stdin) as file:
+            # One byte over the limit is enough to know that the text is too long.
+            while piece := os.read(file.fileno(), _MAX_ABOUT_BYTES + 1 - len(data)):
+                data += piece
+    except OSError as error:
+        raise AboutRefusedError(f"can't be read: {error.strerror}: check its path") from error
+    too_long = f"is over {_MAX_ABOUT_CHARS:,} characters: shorten it"
+    if len(data) > _MAX_ABOUT_BYTES:  # checked first: its last character may be cut
+        raise AboutRefusedError(too_long)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AboutRefusedError("is not UTF-8: save it as UTF-8") from None
+    if len(text) > _MAX_ABOUT_CHARS:
+        raise AboutRefusedError(too_long)
+    if not text.strip():
+        raise AboutRefusedError("is empty: copy the title and description into it")
+    return text
 
 
 def _cmd_status(args: argparse.Namespace) -> int:

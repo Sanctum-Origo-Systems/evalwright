@@ -5,12 +5,14 @@ Every home is ``short_tmp`` or a folder in it. A fake daemon stands in where the
 one that the real daemon doesn't give.
 """
 
+import contextlib
 import errno
 import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 
 import pytest
 from fake_daemon import fake_daemon, saying, silent
@@ -33,6 +35,7 @@ UNPIN = ["unpin", "40"]
 MARKER = "marker-7d20"
 DAY = 86_400
 MAX_COLUMNS = 100
+ABOUT = 'Refuse empty names\n\nAn error for "" is intended \u2013 see the table below.'
 
 every_command = pytest.mark.parametrize(
     "command",
@@ -356,6 +359,137 @@ def test_a_usage_error_keeps_the_secrets_of_a_url_out(run, argv, wrong, login):
     assert "https://..." in err
     assert "example-login" not in err
     assert "example-token" not in err
+
+
+# add mr --about
+
+
+@pytest.fixture
+def about(short_tmp, monkeypatch):
+    """Write a file for ``--about``, and return the option's value: its path, or ``-`` for stdin."""
+    with contextlib.ExitStack() as stack:
+
+        def write(data, *, stdin=False):
+            path = short_tmp / "about.txt"
+            path.write_bytes(data)
+            if stdin:
+                monkeypatch.setattr(sys, "stdin", stack.enter_context(path.open()))
+            return "-" if stdin else path
+
+        yield write
+
+
+from_file_or_stdin = pytest.mark.parametrize("stdin", [False, True], ids=["file", "stdin"])
+
+
+def _sent_params(short_tmp, run, *argv):
+    """The params of the one call that this ``add mr`` makes, and what it prints."""
+    added = saying(_response(result={"task_id": 41, "label": "private"}))
+    with fake_daemon(short_tmp / "evalwright.sock", added) as daemon:
+        code, out, err = run(*argv, "--home", short_tmp)
+    assert (code, err) == (0, "")
+    [request] = daemon.requests
+    return json.loads(request)["params"], out
+
+
+@from_file_or_stdin
+@pytest.mark.parametrize("text", [ABOUT, "\r\n Title\r\rText \n\n"], ids=["text", "line-breaks"])
+def test_the_title_and_description_are_sent_as_they_are(short_tmp, run, about, text, stdin):
+    value = about(text.encode(), stdin=stdin)
+    params, out = _sent_params(short_tmp, run, "add", "mr", OTHER_URL, "--about", value)
+    assert params == {"class": "mr_review", "template": "mr", "source": OTHER_URL, "text": text}
+    assert out == "task 41 added, label private\n"
+
+
+@pytest.mark.parametrize("char", ["x", "\U0001f98a"], ids=["1-byte", "4-bytes"])
+def test_20000_characters_are_sent(short_tmp, run, about, char):
+    value = about((char * 20_000).encode())
+    params, _ = _sent_params(short_tmp, run, *ADD, "--about", value)
+    assert params["text"] == char * 20_000
+
+
+@from_file_or_stdin
+def test_a_pipe_is_read_to_its_end(short_tmp, monkeypatch, run, stdin):
+    # More than a pipe holds at once, so it takes several reads.
+    text = "\U0001f98a" * 20_000
+    read_end, write_end = os.pipe()
+
+    def write():
+        with open(write_end, "wb") as pipe:
+            pipe.write(text.encode())
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    with open(read_end) as pipe:
+        monkeypatch.setattr(sys, "stdin", pipe)
+        value = "-" if stdin else f"/dev/fd/{read_end}"
+        params, _ = _sent_params(short_tmp, run, *ADD, "--about", value)
+    writer.join()
+    assert params["text"] == text
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["after-the-url", "before-the-url"])
+def test_about_works_on_both_sides_of_the_url_and_with_json(short_tmp, run, about, first):
+    option = ["--about", about(ABOUT.encode())]
+    argv = [*option, OTHER_URL] if first else [OTHER_URL, *option]
+    params, out = _sent_params(short_tmp, run, "add", "mr", *argv, "--json")
+    assert (params["source"], params["text"]) == (OTHER_URL, ABOUT)
+    assert json.loads(out) == {"task_id": 41, "label": "private"}
+
+
+def _assert_about_is_refused(short_tmp, run, value, reason, *flags):
+    """It is a usage error with ``reason``, without a call and with nothing of the file."""
+    with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
+        code, out, err = run(*ADD, "--about", value, *flags, "--home", short_tmp)
+    assert code == 2
+    assert daemon.requests == []
+    assert MARKER not in out + err
+    last = err.splitlines()[-1]
+    assert last.startswith(f"evalwright: the file for --about {reason}: ")
+    assert len(last) <= MAX_COLUMNS
+    if "--debug" not in flags:
+        _assert_one_line(out, err)
+
+
+@from_file_or_stdin
+@pytest.mark.parametrize("flags", [[], ["--debug"]], ids=["plain", "debug"])
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (MARKER.encode().ljust(20_001, b"x"), "is over 20,000 characters"),
+        (("\U0001f98a" * 20_001).encode(), "is over 20,000 characters"),
+        (MARKER.encode() + b"\xff", "is not UTF-8"),
+        (b"", "is empty"),
+        (b" \r\n\t\n ", "is empty"),
+    ],
+    ids=["too-long", "too-long-4-bytes", "not-utf-8", "empty", "blank"],
+)
+def test_a_text_that_cannot_be_used_is_a_usage_error(
+    short_tmp, run, about, data, reason, flags, stdin
+):
+    _assert_about_is_refused(short_tmp, run, about(data, stdin=stdin), reason, *flags)
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [("missing.txt", errno.ENOENT), ("folder", errno.EISDIR), ("", errno.ENOENT)],
+    ids=["missing", "folder", "no-name"],
+)
+def test_a_file_that_cannot_be_read_is_a_usage_error(short_tmp, run, name, error):
+    (short_tmp / "folder").mkdir()
+    value = short_tmp / name if name else ""
+    _assert_about_is_refused(short_tmp, run, value, f"can't be read: {os.strerror(error)}")
+
+
+def test_a_stdin_closed_before_the_start_is_a_usage_error(short_tmp, monkeypatch, run):
+    monkeypatch.setattr(sys, "stdin", None)  # as Python sets it then
+    _assert_about_is_refused(short_tmp, run, "-", "can't be read: stdin is closed")
+
+
+def test_no_more_than_80001_bytes_are_read(short_tmp, run, about):
+    value = about(b"x" * 200_000, stdin=True)
+    assert run(*ADD, "--about", value, "--home", short_tmp)[0] == 2
+    assert os.lseek(sys.stdin.fileno(), 0, os.SEEK_CUR) == 80_001  # and it is still open
 
 
 # status

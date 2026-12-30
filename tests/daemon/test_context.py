@@ -275,7 +275,8 @@ def test_the_prompt_holds_no_text_of_the_task(home):
 
 def test_the_prompt_of_a_review(home):
     prompt = build(configure(home)).run_spec.prompt
-    for name in ("work/meta.json", "work/diff.patch", "work/files", "artifacts/review.json"):
+    names = ("work/meta.json", "work/diff.patch", "work/files", "spec.md", "artifacts/review.json")
+    for name in names:
         assert f"`{home}/tasks/7/{name}`" in prompt
     assert "review.md" not in prompt
     assert "$" not in prompt
