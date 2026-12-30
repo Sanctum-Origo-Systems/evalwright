@@ -131,9 +131,18 @@ evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/1
 ```
 
 On both, the change is compared with the project's default branch. For another target, add
-`?target=<branch>` to the URL and put it in quotes. More is in SPEC.md, under
-[Config](SPEC.md#config), [Labels and endpoints](SPEC.md#labels-and-endpoints),
-[GitHub driver](SPEC.md#github-driver) and [GitLab driver](SPEC.md#gitlab-driver).
+`?target=<branch>` to the URL and put it in quotes.
+
+git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
+`--about -` to give them on stdin. Without `--about`, the reviewer sees only the commit messages.
+
+```sh
+evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/7 --about about.txt
+```
+
+More is in SPEC.md, under [Config](SPEC.md#config),
+[Labels and endpoints](SPEC.md#labels-and-endpoints), [GitHub driver](SPEC.md#github-driver) and
+[GitLab driver](SPEC.md#gitlab-driver).
 
 ### A cloud provider instead of a login
 
