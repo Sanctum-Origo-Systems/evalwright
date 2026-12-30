@@ -19,6 +19,8 @@ from evalwright.core.types import (
 # The output check that a real ``ok`` finish without a valid gate request fails.
 _GATE_REQUEST = "gate_request"
 
+_HTTP_STATUSES = frozenset(map(str, range(100, 600)))
+
 _NOT_RETRYABLE_OUTCOMES = frozenset({TerminalReason.TIMEOUT, TerminalReason.CANCELLED})
 _NOT_RETRYABLE_CODES = frozenset(
     {
@@ -45,7 +47,9 @@ class FinishDecision:
     void_grades: bool  # store every grade as failed: ``evidence failed verification``
     # The task's, both None unless it moves to ``failed``.
     fail_code: str | None  # the name of an ``ErrorCode``
-    fail_reason: str | None  # a ``FailReason``, with the name of the check after ``output_check``
+    # A ``FailReason``. After ``output_check`` comes the name of the check, and after
+    # ``provider_error`` the HTTP status, if there is one.
+    fail_reason: str | None
 
 
 def decide_finish(
@@ -131,9 +135,19 @@ def _fail_reason(reason: TerminalReason, code: str | None, caps_hit: str | None)
         return FailReason.WALL_CLOCK_CAP
     if caps_hit == "turns":
         return FailReason.TURN_CAP
+    if code == FailReason.PROVIDER_ERROR:
+        return FailReason.PROVIDER_ERROR
+    if code is not None and (status := _provider_status(code)):
+        return f"{FailReason.PROVIDER_ERROR}: {status}"
     if code is not None and _names_a_check(code):
         return f"{FailReason.OUTPUT_CHECK}: {code}"
     return FailReason.HARNESS_EXIT
+
+
+def _provider_status(code: str) -> str | None:
+    """The HTTP status in a code like ``provider_error_400``, or None if it isn't such a code."""
+    name, _, status = code.rpartition("_")
+    return status if name == FailReason.PROVIDER_ERROR and status in _HTTP_STATUSES else None
 
 
 def _names_a_check(code: str) -> bool:

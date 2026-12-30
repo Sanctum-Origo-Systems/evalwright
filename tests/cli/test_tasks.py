@@ -581,7 +581,7 @@ def test_show_ends_with_how_to_decide_on_a_waiting_task(short_tmp, daemon, run, 
     assert (code, err) == (0, "")
     assert out.splitlines()[-2:] == [
         f"read the files in {short_tmp}/tasks/40/artifacts/",
-        f"{decide}: evalwright approve 40 or evalwright reject 40",
+        f"{decide}: evalwright accept 40 or evalwright reject 40",
     ]
 
 
@@ -594,7 +594,7 @@ def test_show_of_a_merge_request_ends_with_a_decision_on_the_draft(short_tmp, ru
     lines = out.splitlines()
     assert f"  source: {url}" in lines
     assert lines[-1] == (
-        "then accept or reject this review draft: evalwright approve 1 or evalwright reject 1"
+        "then accept or reject this review draft: evalwright accept 1 or evalwright reject 1"
     )
 
 
@@ -616,7 +616,7 @@ def test_show_of_any_other_task_does_not_say_how_to_decide(short_tmp, run, state
         code, out, err = run(*SHOW, "--home", short_tmp)
     assert (code, err) == (0, "")
     assert f"  state: {state}" in out.splitlines()
-    for text in ("artifacts/", "evalwright approve", "evalwright reject"):
+    for text in ("artifacts/", "evalwright accept", "evalwright reject"):
         assert text not in out
 
 

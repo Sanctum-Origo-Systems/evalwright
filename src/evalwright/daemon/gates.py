@@ -821,7 +821,7 @@ def _check_artifacts(
         raise EvalwrightError(
             ErrorCode.INVALID_STATE,
             "the draft was changed after the attempt",
-            {"hint": "approve a changed draft with --edited"},
+            {"hint": "accept a changed draft with --edited"},
         )
     if not files_match(home / "tasks" / str(fields["task_id"]), signed, purged=False):
         message = "the files are not the ones that were signed"

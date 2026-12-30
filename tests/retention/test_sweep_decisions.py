@@ -233,7 +233,7 @@ def tampered_line(task_id: int) -> str:
 def unverified_line(task_id: int) -> str:
     return (
         f"evalwright: task {task_id} is kept: its decision is UNVERIFIED: put the right key back, "
-        f"or decide again with evalwright approve {task_id} or reject {task_id}\n"
+        f"or decide again with evalwright accept {task_id} or reject {task_id}\n"
     )
 
 

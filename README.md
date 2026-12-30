@@ -10,7 +10,7 @@ A local agent runtime that drafts code reviews and leaves every decision to you.
 
 You queue a task from the terminal. evalwright runs it with an existing agent harness, such as
 Claude Code in headless mode, on your own machine, confined to the task's own folder. The draft
-then waits at a gate that only you can decide: approving it is a signed action. evalwright never
+then waits at a gate that only you can decide: accepting it is a signed action. evalwright never
 posts, pushes or sends anything on its own.
 
 - **Local first.** The control plane and the workers run on the same machine. No server, no
@@ -82,18 +82,17 @@ use that path in step 4.
    stop.
 
 7. **Decide.** `gates` lists the tasks that wait for you. Read the draft in
-   `~/evalwright/tasks/1/artifacts/review.md`, then accept the draft with `approve` or turn
-   it down with `reject`. This is about the draft only: neither approves or rejects the merge
-   request, and neither posts anything. Both ask for the passphrase, or on macOS for access to the
-   keychain.
+   `~/evalwright/tasks/1/artifacts/review.md`, then decide with `accept` or `reject`. This is
+   about the draft only: neither approves or rejects the merge request, and neither posts anything.
+   Both ask for the passphrase, or on macOS for access to the keychain.
 
    ```sh
    evalwright gates
-   evalwright approve 1
+   evalwright accept 1
    ```
 
-   To reject the draft instead, run `evalwright reject 1`. If you changed its files yourself, approve
-   it with `evalwright approve 1 --edited`.
+   To reject the draft instead, run `evalwright reject 1`. If you changed its files yourself, accept
+   it with `evalwright accept 1 --edited`.
 
 ### Your own merge requests
 
@@ -220,6 +219,8 @@ after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
 | `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
 | `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `error`, and no `error_code` | Claude Code ended with an error, for example because your login is missing. Retried, except at its limit of turns. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. If it says `Not logged in`, run `claude auth login`. |
+| `harness_exit` | Claude Code ended with an error. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
+| `provider_error: 400` | The model's provider refused the call, here with the HTTP status 400. Retried. | 401, 403 or no number: sign in again. 400 or 404: check `ANTHROPIC_MODEL`. 429 or 5xx: wait for the retry. |
 | `artifact_unsafe` | A draft file was a link, not a regular file or over 1 MiB, so it wasn't kept. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `timeout` | The run was stopped at the time limit, 45 minutes by default. Not retried. | Add the task again. If that fails too, the change may be too large for one review. |
 | `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look for an error in the daemon's terminal: `evalwright --debug daemon --foreground` shows its cause. `~/evalwright/logs/daemon.log` has the times when the daemon started and stopped. |
