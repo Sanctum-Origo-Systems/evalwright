@@ -9,6 +9,7 @@ import textwrap
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import NamedTuple
 
 from evalwright.core.patch import FilePatch
@@ -28,6 +29,8 @@ _REPLY = (
 )
 _NO_REPLY = "There is none: a comment names a folder of this computer."
 _REPLY_WIDTH = 96  # characters of a line in the reply, without its indentation
+_CODE_CONTEXT = 2  # lines of code shown before and after that of a comment
+_CODE_WIDTH = 160  # characters of a line of code, with the "…" of one that was cut
 
 
 class OutputCheckError(Exception):
@@ -88,7 +91,7 @@ def check_review(
             dropped.append(comment.severity)
     return CheckedReview(
         review_json=_review_json(kept, meta),
-        review_md=_review_md(kept, dropped, patch, meta, snapshot, private),
+        review_md=_review_md(kept, dropped, patch, lines, meta, snapshot, private),
         comments=len(kept),
         anchors_dropped=len(dropped),
     )
@@ -201,6 +204,7 @@ def _review_md(
     comments: list[_Comment],
     dropped: list[str],
     patch: Sequence[FilePatch],
+    lines: Mapping[str, Mapping[int, bytes]],
     meta: Mapping[str, object],
     snapshot: str,
     private: Sequence[str],
@@ -208,7 +212,8 @@ def _review_md(
     """The review for a reader. Text that isn't from this code is only in indented code blocks.
 
     There is no list in it: four spaces would continue an item instead of starting a code block.
-    ``dropped`` has the severity of each comment that was left out.
+    ``dropped`` has the severity of each comment that was left out. ``lines`` has the ``new_lines``
+    of each file in ``patch``, by its new path.
     """
     ordered = sorted(
         comments,
@@ -239,6 +244,7 @@ def _review_md(
             f"### Comment {number}: {comment.severity}",
             _value("File", _visible_path(comment.file)),
             f"Line: {comment.line}",
+            _value("Code", _code(lines[comment.file], comment.line)),
             _value("Comment", comment.comment),
             _value("Evidence", comment.evidence),
         ]
@@ -246,7 +252,7 @@ def _review_md(
         parts.append("## Changed files that the diff shows without lines")
         parts.append("\n".join(_code_block(_visible_path(path)) for path in unseen))
     if ordered:
-        parts += ["## Reply to copy", _reply(ordered, snapshot, private)]
+        parts += ["## Reply to copy", _reply(ordered, lines, snapshot, private)]
     return ("\n\n".join(parts) + "\n").encode("utf-8")
 
 
@@ -287,10 +293,44 @@ def _counts(comments: list[_Comment]) -> str:
     )
 
 
-def _reply(ordered: list[_Comment], snapshot: str, private: Sequence[str]) -> str:
+def _code(lines: Mapping[int, bytes], line: int) -> str:
+    """The code of ``line``, marked, and of the lines around it, up to one that ``lines`` lacks."""
+    first = last = line
+    while first > line - _CODE_CONTEXT and first - 1 in lines:
+        first -= 1
+    while last < line + _CODE_CONTEXT and last + 1 in lines:
+        last += 1
+    width = len(str(last))
+    rows = []
+    for number in range(first, last + 1):
+        mark = ">" if number == line else " "
+        row = f"{mark} {number:>{width}}  {_cut(_code_line(lines[number]))}"
+        rows.append(row.rstrip())  # an empty line of code is only its number
+    return "\n".join(rows)
+
+
+# A line may be megabytes long, and all 200 comments may be near it. They are sorted by line, so
+# remembering the lines around one comment is enough to clean each line only a few times.
+@lru_cache(maxsize=2 * _CODE_CONTEXT + 1)
+def _code_line(raw: bytes) -> str:
+    """``raw``, a line of the diff, as one line of text, cleaned as a comment is."""
+    # A carriage return, U+2028 or U+2029 inside it would be shown as a line break.
+    return " ".join(_clean(raw.decode("utf-8", "replace")).splitlines())
+
+
+def _cut(code: str) -> str:
+    return code if len(code) <= _CODE_WIDTH else code[: _CODE_WIDTH - 1] + "…"
+
+
+def _reply(
+    ordered: list[_Comment],
+    lines: Mapping[str, Mapping[int, bytes]],
+    snapshot: str,
+    private: Sequence[str],
+) -> str:
     """What the reader can post, between two lines of ``~~~~``, or a sentence that there is none.
 
-    Paths and texts are in indented code blocks in the posted comment too. So GitLab runs no
+    Paths, code and texts are in indented code blocks in the posted comment too. So GitLab runs no
     command there, and makes no link, image or mention. The indentation also keeps a line of
     ``~~~~`` from ending the reply.
     """
@@ -298,20 +338,23 @@ def _reply(ordered: list[_Comment], snapshot: str, private: Sequence[str]) -> st
         (
             comment.severity,
             f"{_visible_path(comment.file)}:{comment.line}",
+            _code_line(lines[comment.file][comment.line]).replace(snapshot, "").lstrip(),
             comment.comment.replace(snapshot, ""),
         )
         for comment in ordered
     ]
-    # Before the lines are broken: a folder's name may hold a space. "/" would be in most paths.
+    # Before code is cut, which could leave a part of a folder's name, and before lines are broken:
+    # the name may hold a space. "/" would be in most paths.
     folders = [folder for folder in private if folder not in ("", "/")]
-    if any(folder in place or folder in text for _, place, text in entries for folder in folders):
+    if any(folder in part for _, *parts in entries for part in parts for folder in folders):
         return _NO_REPLY
     parts = [_REPLY, f"~~~~\nComments on this change: {_counts(ordered)}."]
-    for severity, place, text in entries:
+    for severity, place, code, text in entries:
         # With each comment: two code blocks with nothing between them would be one.
         parts.append(f"{severity.capitalize()}:")
-        lines = [part for line in text.splitlines() for part in _broken(line)]
-        parts.append(_code_block("\n".join([place, *lines])))
+        shown = [place, f"> {_cut(code)}"] if code else [place]
+        shown += [part for line in text.splitlines() for part in _broken(line)]
+        parts.append(_code_block("\n".join(shown)))
     return "\n\n".join(parts) + "\n~~~~"
 
 

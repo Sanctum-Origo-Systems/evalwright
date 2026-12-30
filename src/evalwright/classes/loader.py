@@ -40,7 +40,7 @@ Write the review to `$review_json_path`, as one JSON object in exactly this form
 
 {"schema": "review.v1", "source": "<source of the metadata file>",
  "comments": [{"file": "src/example.py", "line": 12, "severity": "major",
-   "comment": "<what is wrong and why>", "evidence": "src/example.py:10-14"}]}
+   "comment": "<what is wrong, why, and what to change>", "evidence": "src/example.py:10-14"}]}
 
 - Use exactly these keys, all of them and no others.
 - `schema` is always "review.v1".
@@ -50,7 +50,8 @@ Write the review to `$review_json_path`, as one JSON object in exactly this form
 - `line` is a line number in that file at the head revision, a whole number of at least 1. Choose an
   added or context line of the diff: a comment on any other line is dropped.
 - `severity` is "blocker", "major", "minor" or "nit". Use "nit" for what isn't a real issue.
-- `comment` is a string that says what is wrong and why. It is never empty.
+- `comment` is a string for the author of the change: what is wrong, why, and what to change. It is
+  never empty.
 - `evidence` is a string that says where the code shows it, as path:first-last. It may be empty.
 
 Write no other file.
