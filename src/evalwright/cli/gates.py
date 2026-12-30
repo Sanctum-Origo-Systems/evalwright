@@ -1,4 +1,4 @@
-"""``gates``, ``approve`` and ``reject``: the user's signed decisions on gates (FR-14).
+"""``gates``, ``accept`` and ``reject``: the user's signed decisions on gates (FR-14).
 
 SPEC.md#signed-actions. The hashes that a decision signs are printed before the key store asks for
 anything, and the files aren't read again after that: the daemon refuses one that changes later.
@@ -64,10 +64,10 @@ def add_commands(
     gates = commands.add_parser("gates", help="list the review drafts that wait for your decision")
     add_flags(gates)
     gates.set_defaults(func=_cmd_gates)
-    approve = commands.add_parser(
-        "approve", help="sign that you accept a task's review draft, not its merge request"
+    accept = commands.add_parser(
+        "accept", help="sign that you accept a task's review draft, not its merge request"
     )
-    approve.add_argument(
+    accept.add_argument(
         "--edited",
         dest="decision",
         action="store_const",
@@ -79,7 +79,7 @@ def add_commands(
         "reject", help="sign that you reject a task's review draft, not its merge request"
     )
     reject.set_defaults(decision="rejected")
-    for command in (approve, reject):
+    for command in (accept, reject):
         add_flags(command)
         command.takes_note = True
         command.add_argument("task_id", metavar="<task id>", type=_task_id, help="the task's ID")
