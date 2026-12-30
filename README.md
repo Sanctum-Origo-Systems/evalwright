@@ -121,6 +121,32 @@ The change is compared with the project's default branch. For another target, ad
 [Config](SPEC.md#config), [Labels and endpoints](SPEC.md#labels-and-endpoints) and
 [GitLab driver](SPEC.md#gitlab-driver).
 
+### A cloud provider instead of a login
+
+An endpoint with `auth: cloud_profile` reaches the model through your cloud provider. `env` has the
+variables that Claude Code needs for it, and apart from `PATH`, `HOME` and `LANG` nothing from your
+shell is passed on:
+
+```yaml
+endpoints:
+  - id: my-cloud
+    harness: claude_code
+    auth: cloud_profile
+    labels: [public, work_confidential]
+    env:
+      CLAUDE_CODE_USE_EXAMPLE: "1"          # your provider's switch, see below
+      EXAMPLE_PROFILE: example-profile      # the profile and the region, as your provider names them
+      ANTHROPIC_MODEL: example-model-id     # the model, as your provider names it
+```
+
+The switches are listed in [Provider switches](SPEC.md#provider-switches). The self-test and every
+task use this `env`, so sign in to that profile first. Step 4 isn't needed. After a change of `env`,
+restart the daemon and repeat the self-test.
+
+Set `ANTHROPIC_MODEL`. Without it, Claude Code or your provider picks a model, and your account may
+not be allowed to use that one: every run then ends with an API error such as 400.
+`evalwright show <id>` has the model that a task used.
+
 ### Old files
 
 The files of a task that is over are kept for a while, how long depends on its label. Then they are
@@ -139,6 +165,21 @@ start, without a question. The rules are in [Retention](SPEC.md#retention).
 
 While no task is running, `cache/` loses its oldest entries if it is over `cache_cap_gb`. If all
 these files together are over `total_cap_gb`, nothing more is deleted, but the daemon's log says so.
+
+### If the self-test fails
+
+If it says `no answer from the model`, it stopped at the first run that got none. What to check:
+
+- **The login has expired.** Sign in to the profile that is in the endpoint's `env`, which may not be
+  the one that your terminal uses.
+- **A fresh login doesn't help.** Look in your provider's own credentials file for a section with the
+  same name as the profile. With some providers, old keys there win over the login.
+- **The model is refused.** Set `ANTHROPIC_MODEL` in the endpoint's `env`.
+- **To see the error itself,** make one small call with the same variables:
+  `claude -p "Reply with ok" --max-turns 1 --setting-sources "" --tools Read`.
+
+If `claude` on your PATH is a launcher and not Claude Code itself, read
+[Launchers](SECURITY.md#launchers) before you review confidential code.
 
 ### If a task fails
 
