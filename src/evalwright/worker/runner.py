@@ -220,7 +220,7 @@ def run_attempt(
     review = None
     if source is not None and outcome is TerminalReason.OK:
         try:
-            review = _check_review(ctx.run_spec.task_dir, source)
+            review = _check_review(ctx, source)
         except OutputCheckError as error:
             outcome, error_code = TerminalReason.ERROR, error.check
     _finish(
@@ -450,13 +450,24 @@ def _read_source(task_dir: Path) -> _Source:
     return _Source(patch, meta)
 
 
-def _check_review(task_dir: Path, source: _Source) -> CheckedReview:
+def _check_review(ctx: AttemptContext, source: _Source) -> CheckedReview:
     """Check the review that the harness left. Raises ``OutputCheckError`` if it fails."""
+    task_dir = ctx.run_spec.task_dir
     try:
         raw = read_class_output(task_dir, _REVIEW_JSON)
     except (UnsafeOutputError, OSError):  # OSError: a lease on the file causes one, for example
         raise OutputCheckError(_ARTIFACT_UNSAFE) from None
-    return check_review(raw, source.patch, source.meta)
+    # Not Path.home(): it raises if the user has no home, and the review would be lost.
+    homes = (os.path.expanduser("~"), str(ctx.home))
+    return check_review(
+        raw,
+        source.patch,
+        source.meta,
+        # The harness sees the real path of its folder, which a symlink makes differ from ours.
+        # Not that of work/files itself: the harness may have replaced it.
+        snapshot=f"{os.path.realpath(task_dir)}/work/files/",
+        private=(*homes, *map(os.path.realpath, homes)),
+    )
 
 
 def _mcp_config(ctx: AttemptContext) -> bytes:

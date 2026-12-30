@@ -2316,6 +2316,58 @@ def test_only_the_checked_review_is_staged_and_shown(attempt, capfd, caplog, fix
     assert_nowhere(DROPPED, attempt, capfd, caplog)
 
 
+def test_the_reply_to_copy_has_no_path_of_the_snapshot(attempt, monkeypatch):
+    monkeypatch.setenv("HOME", str(attempt.home.parent))  # the evalwright home is in it, as usual
+    text = f"See {attempt.task_dir}/work/files/app.py."
+    attempt.harness.outputs = {"review.json": review_of(comment(1, text))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith("\n\n    app.py:1\n    See app.py.\n~~~~\n")
+    assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(comment(1, text)))
+
+
+@pytest.mark.parametrize("folder", ["user", "evalwright"])
+def test_there_is_no_reply_to_copy_with_a_home_in_it(attempt, monkeypatch, folder):
+    monkeypatch.setenv("HOME", "/home/example")
+    home = {"user": "/home/example", "evalwright": attempt.home}[folder]
+    attempt.harness.outputs = {"review.json": review_of(comment(1, f"See {home}/notes."))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith(
+        "\n\n## Reply to copy\n\nThere is none: a comment names a folder of this computer.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "ending"),
+    [
+        ("See {real}/tasks/7/work/files/app.py.", "\n\n    app.py:1\n    See app.py.\n~~~~\n"),
+        (
+            "See {real}/config.yaml.",
+            "\n\nThere is none: a comment names a folder of this computer.\n",
+        ),
+    ],
+    ids=["snapshot", "evalwright home"],
+)
+def test_a_home_behind_a_link_is_not_in_the_reply(attempt, monkeypatch, text, ending):
+    monkeypatch.setenv("HOME", "/home/example")
+    real = attempt.home.rename(attempt.home.with_name("disk")).resolve()
+    attempt.home.symlink_to(real)
+    attempt.harness.outputs = {"review.json": review_of(comment(1, text.format(real=real)))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith(ending)
+
+
+def test_a_user_home_behind_a_link_leaves_no_reply(attempt, monkeypatch, tmp_path):
+    real = tmp_path.resolve() / "disk"
+    real.mkdir()
+    (tmp_path / "user").symlink_to(real)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    attempt.harness.outputs = {"review.json": review_of(comment(1, f"See {real}/notes."))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith(
+        "\n\nThere is none: a comment names a folder of this computer.\n"
+    )
+
+
 def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
     def on_start(task):
         longer = PATCH.replace("+1 @@", "+1,2 @@") + "+y = 2\n"

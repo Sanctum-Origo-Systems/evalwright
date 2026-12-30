@@ -68,7 +68,7 @@ def test_a_pull_request_is_reviewed_up_to_its_gate(home, host, daemon, capsys):
     review = (home.path / "tasks/1/artifacts/review.md").read_text(encoding="utf-8")
     for label, value in [("Source", URL), ("Base", "main"), ("Head", head)]:
         assert f"\n{label}:\n\n    {value}\n" in review
-    assert review.count(ON_THE_DIFF) == 1
+    assert review.count(ON_THE_DIFF) == 2  # with the comments, and in the reply to copy
     assert OFF_THE_DIFF not in review
     daemon.end()
 
