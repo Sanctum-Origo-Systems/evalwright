@@ -41,7 +41,8 @@ TOKEN = "cd" * 16
 RULE = {"id": "ours", "match": {"host": HOST}, "label": "work_confidential"}
 NOT_HANDLED = (
     "no driver handles the source: use fixture://<name>, "
-    "or the URL of a merge request on a host in drivers.gitlab.hosts"
+    "the URL of a pull request on github.com, "
+    "or of a merge request on a host in drivers.gitlab.hosts"
 )
 
 
@@ -422,4 +423,4 @@ def test_the_commands_are_closed_after_the_loop_and_before_the_handlers_go(
     monkeypatch.setattr(Commands, "close", close)
     code = main(["daemon", "--foreground", "--home", str(short_tmp)])
     assert code == (0 if error is None else 1)
-    assert events == ["serve", "stop", "close"]
+    assert events == ["serve", "stop", "close", "close"]  # one for ssh and one for https

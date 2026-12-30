@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from drivers.git_host import HOST, GitHost
+from drivers.git_host import HOST, GitHost, HttpsHost
 
 from evalwright.core.clock import FakeClock
 from evalwright.drivers import commands as commands_module
@@ -246,6 +246,73 @@ def test_only_ssh_is_allowed(host, commands, budget, scheme):
     with _raises("exit", 128):
         commands.git(["ls-remote", f"{scheme}://{place}"], budget, max_output=1000)
     assert host.calls == []
+
+
+# Over HTTPS, without a login
+
+
+HTTPS_CONFIG = [*GIT_CONFIG, "-c", "http.followRedirects=false"]
+HTTPS_URL = f"https://github.com/{PROJECT}.git"
+
+
+@pytest.fixture
+def github(tmp_path) -> HttpsHost:
+    return HttpsHost(tmp_path / "github")
+
+
+def test_over_https_git_gets_no_login_and_no_proxy(github, budget, started):
+    kept = {"PATH": github.environ["PATH"], "LANG": "C", "TMPDIR": "/tmp"}
+    dropped = {
+        "HOME": str(github.home),
+        "USER": "fox",
+        "LOGNAME": "fox",
+        "SSH_AUTH_SOCK": "/tmp/agent",
+        "GITHUB_TOKEN": "ab" * 10,
+        "GH_TOKEN": "ab" * 10,
+        "GIT_ASKPASS": "/nowhere/askpass",
+        "GIT_SSH_COMMAND": "false",
+        "GIT_ALLOW_PROTOCOL": "ssh",
+        "http_proxy": "http://proxy.example.test",
+        "https_proxy": "http://proxy.example.test",
+        "HTTPS_PROXY": "http://proxy.example.test",
+        "ALL_PROXY": "http://proxy.example.test",
+    }
+    commit = github.commit(PROJECT, {"a.txt": b"one\n"})
+    commands = Commands(kept | dropped, poll_s=POLL_S, transport="https")
+    listed = commands.git(["ls-remote", HTTPS_URL, "HEAD"], budget, max_output=1000)
+    assert listed.decode() == f"{commit}\tHEAD\n"
+    assert github.url(PROJECT) == HTTPS_URL
+
+    (process,) = started
+    assert process.argv == ["git", *HTTPS_CONFIG, "ls-remote", HTTPS_URL, "HEAD"]
+    assert process.options["env"] == kept | {
+        "HOME": "/nonexistent",
+        "GIT_ALLOW_PROTOCOL": "https",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
+
+
+def test_over_https_there_is_no_ssh_login(github, budget, started):
+    commands = Commands(github.environ, poll_s=POLL_S, transport="https")
+    with pytest.raises(ValueError, match="only the transport ssh"):
+        commands.ssh_login(HOST, budget)
+    assert started == []
+
+
+@pytest.mark.parametrize("scheme", ["ssh", "git", "http", "file"])
+def test_only_https_is_allowed(github, budget, scheme):
+    github.commit(PROJECT, {"a.txt": b"one\n"})
+    github.leave_the_protocols()
+    commands = Commands(github.environ, poll_s=POLL_S, transport="https")
+    place = str(github.repository(PROJECT)) if scheme == "file" else f"{HOST}/fox.git"
+    with _raises("exit", 128):
+        commands.git(["ls-remote", f"{scheme}://{place}"], budget, max_output=1000)
+    # git itself refuses it, before anything is asked.
+    assert github.errors == [f"fatal: transport '{scheme}' not allowed\n"]
 
 
 def test_the_users_git_files_change_no_diff(host, commands, budget):

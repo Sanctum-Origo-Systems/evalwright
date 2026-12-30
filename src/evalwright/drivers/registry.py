@@ -8,6 +8,7 @@ from evalwright.core.clock import SystemClock
 from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.commands import Commands
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.github import GitHubDriver
 from evalwright.drivers.gitlab import GitLabDriver
 
 
@@ -34,18 +35,26 @@ DRIVERS: tuple[SourceDriver, ...] = (_fixture_driver(),)
 """The drivers that every config has. The first one that handles a task's source fetches it."""
 
 
-def drivers(config: Config, commands: Commands | None = None) -> tuple[SourceDriver, ...]:
-    """The source drivers for ``config``: ``DRIVERS``, then one for its GitLab hosts, if any.
+def drivers(
+    config: Config, commands: Commands | None = None, https: Commands | None = None
+) -> tuple[SourceDriver, ...]:
+    """The source drivers for ``config``: ``DRIVERS``, then GitHub's, then GitLab's.
 
-    That one runs git and ssh through ``commands``, which the caller closes. Raises ``ValueError``
-    if there are GitLab hosts but no ``commands``.
+    Each of the last two is only there if its list of hosts isn't empty. GitLab's runs git and ssh
+    through ``commands``, and GitHub's runs git through ``https``, which has that transport. The
+    caller closes both. Raises ``ValueError`` if there are hosts without their ``Commands``.
     """
-    hosts = config.data["drivers"]["gitlab"]["hosts"]
-    if not hosts:
-        return DRIVERS
-    if commands is None:
-        raise ValueError("a config with drivers.gitlab.hosts needs commands")
-    return (*DRIVERS, GitLabDriver(hosts, commands, SystemClock()))
+    settings = config.data["drivers"]
+    found = DRIVERS
+    if settings["github"]["hosts"]:  # github.com: the config allows no other
+        if https is None:
+            raise ValueError("a config with drivers.github.hosts needs https")
+        found = (*found, GitHubDriver(https, SystemClock()))
+    if hosts := settings["gitlab"]["hosts"]:
+        if commands is None:
+            raise ValueError("a config with drivers.gitlab.hosts needs commands")
+        found = (*found, GitLabDriver(hosts, commands, SystemClock()))
+    return found
 
 
 def find(drivers: Sequence[SourceDriver], url: str) -> SourceDriver | None:

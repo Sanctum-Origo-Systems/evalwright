@@ -269,6 +269,28 @@ def test_a_bare_host_is_accepted_in_both_settings(doc, host):
     assert validate(doc) is None
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        *("github.example.test", "*", "*.github.com", "www.github.com", "github.com:443"),
+        *("github.com.", "github.com\n", "g\u0131thub.com", "", 1, None),
+    ],
+    ids=ascii,
+)
+def test_only_github_com_is_accepted_in_the_github_hosts(doc, host):
+    doc["drivers"]["github"]["hosts"] = ["github.com", host]
+    assert _error(doc) == (
+        "config: drivers.github.hosts[1] must be github.com: "
+        "a pull request on another host can't be proven public"
+    )
+
+
+@pytest.mark.parametrize("hosts", [[], ["github.com"], ["GitHub.com"]], ids=str)
+def test_github_com_in_any_letter_case_or_no_host_is_accepted(doc, hosts):
+    doc["drivers"]["github"]["hosts"] = hosts
+    assert validate(doc) is None
+
+
 def test_a_rule_with_a_host_and_a_path_is_refused(doc):
     doc["labels"]["rules"][1]["match"]["host"] = "*.example.test"
     assert _error(doc) == (

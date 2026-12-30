@@ -1,14 +1,18 @@
-"""A stand-in for ``ssh`` and the host behind it, for tests of the GitLab driver.
+"""Stand-ins for ``ssh`` and ``git`` and the hosts behind them, for tests of the drivers.
 
 ``GitHost`` puts a small ``ssh`` script first on ``PATH``. It never opens a connection: it
 serves bare repositories from a temporary folder. What it does is set through files, because
 the environment of the commands under test holds nothing a test could add.
 
 It answers for one host name. Asked for any other, it fails as ``ssh`` does when nothing answers.
+
+``HttpsHost`` does the same for github.com with a ``git`` script, which runs the real git and has
+it read from that folder instead.
 """
 
 import os
 import shlex
+import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
@@ -53,6 +57,39 @@ esac
 exit 98
 """
 
+# Each `ls-remote` and each `fetch` is an ask. `wait` and `exit` hold the number of the first ask
+# that they are for, and `exit` the code too. The working folder is git's, so it isn't changed.
+_GIT_SCRIPT = """#!/bin/sh
+folder={folder}
+n=1
+while ! mkdir "$folder/calls/$n" 2>/dev/null; do n=$((n + 1)); done
+printf '%s\\n' "$@" >"$folder/calls/$n/args"
+env >"$folder/calls/$n/env"
+ask=0
+for arg; do
+  case $arg in ls-remote | fetch) ask=1 ;; esac
+done
+if [ $ask = 1 ]; then
+  while ! mkdir "$folder/asks/$ask" 2>/dev/null; do ask=$((ask + 1)); done
+  if [ -e "$folder/wait" ] && [ $ask -ge "$(cat "$folder/wait")" ]; then
+    exec 3>"$folder/alive"
+    echo waiting >&3
+    read -r _ <"$folder/gate"
+    exec 3>&-
+  fi
+  if [ -e "$folder/exit" ]; then
+    read -r first code <"$folder/exit"
+    if [ $ask -ge "$first" ]; then exit "$code"; fi
+  fi
+fi
+if [ ! -e "$folder/strict" ]; then
+  GIT_ALLOW_PROTOCOL=$GIT_ALLOW_PROTOCOL:file
+  export GIT_ALLOW_PROTOCOL
+fi
+exec {git} -c "url.file://$folder/repos/.insteadOf=https://github.com/" "$@" \\
+  2>"$folder/calls/$n/stderr"
+"""
+
 _GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -79,11 +116,12 @@ class Call:
         return host
 
 
-class GitHost:
-    """The stand-in, its repositories and the environment that finds it."""
+class _Host:
+    """A stand-in, its repositories and the environment that finds it."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, program: str, script: str) -> None:
         self._folder = folder
+        self._real_git = shutil.which("git")
         self.bin = folder / "bin"
         self.home = folder / "home"
         for path in (self.bin, self.home, folder / "calls", folder / "repos"):
@@ -91,19 +129,16 @@ class GitHost:
         self.gate = folder / "gate"  # a FIFO that nothing opens for writing
         os.mkfifo(self.gate)
         os.mkfifo(folder / "alive")
-        ssh = self.bin / "ssh"
-        ssh.write_text(_SCRIPT.format(folder=shlex.quote(str(folder))), encoding="utf-8")
-        ssh.chmod(0o755)
-        self.serve_as(HOST)
+        stand_in = self.bin / program
+        names = {"folder": shlex.quote(str(folder)), "git": shlex.quote(self._real_git)}
+        stand_in.write_text(script.format(**names), encoding="utf-8")
+        stand_in.chmod(0o755)
         self.environ = {
             "PATH": f"{self.bin}:{os.environ.get('PATH', os.defpath)}",
             "HOME": str(self.home),
         }
 
     # Repositories
-
-    def url(self, project: str) -> str:
-        return f"ssh://git@{HOST}/{project}.git"
 
     def repository(self, project: str) -> Path:
         """The bare repository of ``project``, new if there is none."""
@@ -138,32 +173,12 @@ class GitHost:
     def _git(self, repo: Path, *args: str, stdin: bytes = b"") -> str:
         env = {"PATH": self.environ["PATH"], **_GIT_ENV}
         done = subprocess.run(
-            ["git", f"--git-dir={repo}", *args], env=env, input=stdin, capture_output=True
+            [self._real_git, f"--git-dir={repo}", *args], env=env, input=stdin, capture_output=True
         )
         assert done.returncode == 0, done.stderr
         return done.stdout.decode().strip()
 
-    # What the stand-in does. All but ``serve_as`` is only for the host that is served.
-
-    def serve_as(self, name: str) -> None:
-        """Answer for the host ``name`` only, instead of ``HOST``."""
-        (self._folder / "serves").write_text(name, encoding="ascii")
-
-    def exit_with(self, code: int) -> None:
-        """Exit with ``code`` instead of serving."""
-        (self._folder / "exit").write_text(str(code), encoding="ascii")
-
-    def print_to_stderr(self, text: str) -> None:
-        """Print ``text`` to stderr first."""
-        (self._folder / "stderr").write_text(text, encoding="utf-8")
-
-    def start_child(self) -> None:
-        """Start a child that waits and that the stand-in leaves behind. Needs ``once_up``."""
-        (self._folder / "child").touch()
-
-    def wait(self) -> None:
-        """Wait on a FIFO, until killed. Needs ``once_up``."""
-        (self._folder / "wait").touch()
+    # A stand-in that waits
 
     @contextmanager
     def once_up(self, action: Callable[[], object] = lambda: None) -> Iterator[None]:
@@ -203,4 +218,93 @@ class GitHost:
                 ),
             )
             for folder in folders
+        ]
+
+
+class GitHost(_Host):
+    """A GitLab host, with the stand-in for ``ssh``."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(folder, "ssh", _SCRIPT)
+        self.serve_as(HOST)
+
+    def url(self, project: str) -> str:
+        return f"ssh://git@{HOST}/{project}.git"
+
+    # What the stand-in does. All but ``serve_as`` is only for the host that is served.
+
+    def serve_as(self, name: str) -> None:
+        """Answer for the host ``name`` only, instead of ``HOST``."""
+        (self._folder / "serves").write_text(name, encoding="ascii")
+
+    def exit_with(self, code: int) -> None:
+        """Exit with ``code`` instead of serving."""
+        (self._folder / "exit").write_text(str(code), encoding="ascii")
+
+    def print_to_stderr(self, text: str) -> None:
+        """Print ``text`` to stderr first."""
+        (self._folder / "stderr").write_text(text, encoding="utf-8")
+
+    def start_child(self) -> None:
+        """Start a child that waits and that the stand-in leaves behind. Needs ``once_up``."""
+        (self._folder / "child").touch()
+
+    def wait(self) -> None:
+        """Wait on a FIFO, until killed. Needs ``once_up``."""
+        (self._folder / "wait").touch()
+
+
+class HttpsHost(_Host):
+    """github.com, with the stand-in for ``git``. An ask is an ``ls-remote`` or a ``fetch``."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(folder, "git", _GIT_SCRIPT)
+        (folder / "asks").mkdir()
+
+    def url(self, project: str) -> str:
+        return f"https://github.com/{project}.git"
+
+    def repository(self, project: str) -> Path:
+        """Like the other one's. As GitHub does, it serves commits by SHA and without files."""
+        is_new = not (self._folder / "repos" / f"{project}.git").exists()
+        path = super().repository(project)
+        if is_new:
+            with open(path / "config", "a", encoding="ascii") as config:
+                config.write("[uploadpack]\n\tallowFilter = true\n\tallowAnySHA1InWant = true\n")
+        return path
+
+    def pull_request(self, project: str) -> tuple[str, str]:
+        """Pull request 7, whose head is on no branch, as with a fork. Returns head and target."""
+        target = self.commit(project, {"a.txt": b"one\n"})
+        head = self.commit(project, {"a.txt": b"two\n"}, parents=(target,), ref="refs/pull/7/head")
+        return head, target
+
+    # What the stand-in does
+
+    def exit_with(self, code: int, first: int = 1) -> None:
+        """Exit with ``code`` instead of running git, from the ask with the number ``first`` on."""
+        (self._folder / "exit").write_text(f"{first} {code}\n", encoding="ascii")
+
+    def wait(self, first: int = 1) -> None:
+        """Wait on a FIFO, until killed, from the ask ``first`` on. Needs ``once_up``."""
+        (self._folder / "wait").write_text(str(first), encoding="ascii")
+
+    def leave_the_protocols(self) -> None:
+        """Don't allow git to read files. So nothing can be read from here any more."""
+        (self._folder / "strict").touch()
+
+    # What it was asked
+
+    @property
+    def asks(self) -> list[str]:
+        """The command of every ask, in order."""
+        return [arg for call in self.calls for arg in call.args if arg in ("ls-remote", "fetch")]
+
+    @property
+    def errors(self) -> list[str]:
+        """What git printed to stderr, for each call that ran it."""
+        paths = (self._folder / "calls").glob("*/stderr")
+        return [
+            path.read_text(encoding="utf-8")
+            for path in sorted(paths, key=lambda path: int(path.parent.name))
         ]

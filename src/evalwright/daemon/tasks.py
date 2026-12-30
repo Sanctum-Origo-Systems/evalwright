@@ -19,6 +19,7 @@ from evalwright.core.types import GateStatus, LabelReason, TaskState
 from evalwright.daemon.rpc import InvalidParamsError
 from evalwright.drivers.base import SourceDriver, Visibility
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.github import GitHubDriver
 from evalwright.drivers.registry import DRIVERS, find
 from evalwright.security.labels import derive, host_label
 from evalwright.store.repo import append_audit, apply_transition, insert_task_row, transaction
@@ -51,19 +52,21 @@ def add_task(
     row is left. The folder may be, for example after a failed commit or when the daemon was
     stopped. The next task gets the same ID and replaces it.
 
-    Raises ``InvalidParamsError``, before writing anything, for params it can't use and for a
-    fixture that can't be served. Raises ``INVALID_STATE`` if anything but such a leftover is where
-    the new task's folder goes, which is then left as it is.
+    Raises ``InvalidParamsError``, before writing anything, for params it can't use, for a fixture
+    that can't be served and for a pull request on GitHub that can't be read. Raises
+    ``INVALID_STATE`` if anything but such a leftover is where the new task's folder goes, which is
+    then left as it is.
     """
     if params.keys() - _PARAMS:
         # The message doesn't name the key, which may be any text.
         raise InvalidParamsError("a param is not one of class, template, source, text and auth")
     source, driver = _source(params, drivers)
     spec = _spec(params.get("text"))
-    if isinstance(driver, FixtureDriver):  # it reads only local files; others may use the network
-        check = driver.probe(source)
-        if not check.ok:
-            raise InvalidParamsError(f"the fixture can't be served: {check.hint}")
+    # Only these two. The probe of another driver may take as long as the CLI waits for an answer.
+    if isinstance(driver, FixtureDriver):
+        _probe(driver, source, "the fixture can't be served")
+    elif isinstance(driver, GitHubDriver):
+        _probe(driver, source, "the pull request can't be read")
     matched = host_label(_host(source), rules)
     # Asked before the transaction, because a driver may take a while to answer.
     derived = derive(matched, "unknown" if matched else _visibility(driver, source))
@@ -218,9 +221,17 @@ def _source(
         # The message doesn't repeat the source, which may be any text.
         raise InvalidParamsError(
             "no driver handles the source: use fixture://<name>, "
-            "or the URL of a merge request on a host in drivers.gitlab.hosts"
+            "the URL of a pull request on github.com, "
+            "or of a merge request on a host in drivers.gitlab.hosts"
         )
     return driver.canonical(source), driver
+
+
+def _probe(driver: SourceDriver, source: str, problem: str) -> None:
+    """Raise ``InvalidParamsError`` with ``problem`` and the driver's hint if the probe fails."""
+    check = driver.probe(source)
+    if not check.ok:
+        raise InvalidParamsError(f"{problem}: {check.hint}")
 
 
 def _host(source: str) -> str | None:

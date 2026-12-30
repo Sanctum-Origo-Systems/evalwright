@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-from drivers.git_host import HOST, GitHost
+from drivers.git_host import HOST, GitHost, HttpsHost
 
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import Check, FetchResult
@@ -14,6 +14,7 @@ from evalwright.drivers.base import SourceDriver
 from evalwright.drivers.commands import Commands
 from evalwright.drivers.fake import FakeDriver, FakeSource
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.github import GitHubDriver
 from evalwright.drivers.gitlab import GitLabDriver
 
 FIXTURES = Path(__file__).resolve().parents[2] / "evals" / "fixtures"
@@ -62,9 +63,19 @@ def _gitlab(folder: Path) -> Case:
     return Case(driver, f"https://{HOST}/{path}", f"https://other.example.test/{path}")
 
 
+def _github(folder: Path) -> Case:
+    host = HttpsHost(folder / "host")
+    host.pull_request("demo/greeter")
+    commands = Commands(host.environ, poll_s=0.01, transport="https")
+    driver = GitHubDriver(commands, FakeClock(1000))
+    path = "demo/greeter/pull/7"
+    return Case(driver, f"https://github.com/{path}", f"https://git.example.test/{path}")
+
+
 FACTORIES = [
     pytest.param(_fake, id="FakeDriver"),
     pytest.param(_fixture, id="FixtureDriver"),
+    pytest.param(_github, id="GitHubDriver"),
     pytest.param(_gitlab, id="GitLabDriver"),
 ]
 

@@ -1,6 +1,7 @@
-"""Runs ``git`` and ``ssh`` for the GitLab driver, confined as SPEC.md#gitlab-driver says.
+"""Runs ``git`` and ``ssh`` for the drivers of real hosts, confined as SPEC.md says.
 
-Nothing else in the driver starts a process. This module decides the arguments that confine the
+SPEC.md#gitlab-driver has the rules, and SPEC.md#github-driver what is different over HTTPS.
+Nothing else in the drivers starts a process. This module decides the arguments that confine the
 two programs, their environment and their end. It knows nothing about merge requests.
 """
 
@@ -20,8 +21,12 @@ from typing import BinaryIO, Literal
 from evalwright.core.clock import Clock
 
 Kind = Literal["exit", "missing", "timeout", "folder", "memory", "output", "closed"]
+Transport = Literal["ssh", "https"]
 
-_PASSED_ON = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SSH_AUTH_SOCK")
+_PASSED_ON: dict[Transport, tuple[str, ...]] = {
+    "ssh": ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SSH_AUTH_SOCK"),
+    "https": ("PATH", "LANG", "TMPDIR"),
+}
 
 _SSH = (
     "ssh",
@@ -38,14 +43,23 @@ _SSH = (
 _SSH_FAILED = 255  # ssh's own failure; any other code comes from the host
 
 _GIT_ENV = {
-    "GIT_ALLOW_PROTOCOL": "ssh",
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_ATTR_NOSYSTEM": "1",
     "GIT_NO_LAZY_FETCH": "1",
-    # git runs this through a shell, so it's a constant. No word of it needs quotes.
-    "GIT_SSH_COMMAND": " ".join(_SSH),
+}
+_TRANSPORT_ENV: dict[Transport, dict[str, str]] = {
+    "ssh": {
+        "GIT_ALLOW_PROTOCOL": "ssh",
+        # git runs this through a shell, so it's a constant. No word of it needs quotes.
+        "GIT_SSH_COMMAND": " ".join(_SSH),
+    },
+    "https": {
+        "GIT_ALLOW_PROTOCOL": "https",
+        # git reads a login for the host from ~/.netrc, even without a credential helper.
+        "HOME": "/nonexistent",
+    },
 }
 _GIT_CONFIG = (
     # Without it, git reads a file under HOME, even when it reads no config there.
@@ -56,6 +70,10 @@ _GIT_CONFIG = (
     *("-c", "maintenance.auto=false"),
     *("-c", "submodule.recurse=false"),
 )
+_TRANSPORT_CONFIG: dict[Transport, tuple[str, ...]] = {
+    "ssh": (),
+    "https": ("-c", "http.followRedirects=false"),  # no other host is asked
+}
 
 _PROC = "/proc"
 _PS = "/bin/ps"
@@ -128,11 +146,19 @@ class Budget:
 class Commands:
     """Runs ``git`` and ``ssh`` with the few variables of ``environ`` that they may have.
 
+    git reaches a host only over ``transport``. With ``https`` it gets no login of any kind, and
+    ``ssh`` isn't used.
+
     Every method raises ``CommandError``. Nothing is retried.
     """
 
-    def __init__(self, environ: Mapping[str, str], *, poll_s: float = 0.1) -> None:
-        self._env = {name: environ[name] for name in _PASSED_ON if name in environ} | _GIT_ENV
+    def __init__(
+        self, environ: Mapping[str, str], *, poll_s: float = 0.1, transport: Transport = "ssh"
+    ) -> None:
+        passed_on = {name: environ[name] for name in _PASSED_ON[transport] if name in environ}
+        self._transport = transport
+        self._env = passed_on | _GIT_ENV | _TRANSPORT_ENV[transport]
+        self._config = (*_GIT_CONFIG, *_TRANSPORT_CONFIG[transport])
         self._poll_s = poll_s
         self._lock = threading.Lock()  # guards the two below
         self._closed = False
@@ -142,7 +168,11 @@ class Commands:
         """Log in to ``host`` and out again.
 
         A host may refuse a shell with any exit code, so only ssh's own failure counts.
+
+        Raises ``ValueError`` if the transport is ``https``, which has no login.
         """
+        if self._transport != "ssh":
+            raise ValueError("only the transport ssh has a login")
         with self._process([*_SSH, "-T", f"git@{host}"], budget, cwd="/") as process:
             failure = process.end()
         if failure is None or (failure.kind == "exit" and 0 < failure.exit_code < _SSH_FAILED):
@@ -206,7 +236,7 @@ class Commands:
         # the same name.
         git_dir = [] if repo is None else ["--git-dir=."]
         return self._process(
-            ["git", *git_dir, *_GIT_CONFIG, *args],
+            ["git", *git_dir, *self._config, *args],
             budget,
             cwd="/" if repo is None else repo,
             stdin=stdin,
