@@ -75,7 +75,9 @@ mode = "changed-lines"
 # `workers`, which must not be combined with -n. A run over the timeout counts neither as caught nor as
 # missed, and too many of them fail the build: keep the timeout at 3 times the suite or more. In a build
 # it took up to 50 s (2026-12-29).
-test_cmd = "uv run --locked pytest -q -x -n 20"
+# 12 processes and not 20: AutoLoop stops the tests at 4096 MB for all of them together. With 20 they
+# reach 4092 MB, with 12 only 2407 MB, and they take as long (46 s and 44 s, 2026-12-30).
+test_cmd = "uv run --locked pytest -q -x -n 12"
 max_mutants = 60
 timeout = 150
 threshold = 80
