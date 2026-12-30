@@ -272,7 +272,7 @@ A driver for a real host also keeps these rules:
   that holds the link's target, a submodule an empty folder, and a Git LFS file stays a pointer. A
   path that isn't UTF-8, is absolute, has a `..` or `.git` part, or names the same file on this disk
   as another path is `snapshot_unsafe`. So is, before anything is written, a folder that holds a git
-  repository made of ordinary files. Over 50,000 files or 1 GiB is `snapshot_too_large`.
+  repository made of ordinary files. Over 250,000 files or 1 GiB is `snapshot_too_large`.
 - `changed` is the sorted new path of every changed file that isn't deleted.
 - No message, hint, log or audit row holds text or a file path from the source, or what the host
   answered.

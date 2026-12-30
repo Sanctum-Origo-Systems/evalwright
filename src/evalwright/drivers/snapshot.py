@@ -76,7 +76,7 @@ def write_snapshot(
     dest: Path,
     budget: Budget,
     *,
-    max_files: int = 50_000,
+    max_files: int = 250_000,
     max_bytes: int = 1 << 30,
 ) -> None:
     """Write the tree of ``commit``, from the bare repository ``repo``, under the new ``dest``.
@@ -119,7 +119,7 @@ def _read_listing(
             before = parents
             _refuse_repository(entry.path, shared, git_names)
             if len(entries) > max_files or folders > max_files or total > max_bytes:
-                refuse("snapshot_too_large", "the repository has over 50,000 files or 1 GiB")
+                refuse("snapshot_too_large", "the repository has over 250,000 files or 1 GiB")
     return entries
 
 
