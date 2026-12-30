@@ -16,6 +16,11 @@ _CHECK = "review_schema"  # the output check's name in SPEC.md
 _SCHEMA = "review.v1"
 _SEVERITIES = ("blocker", "major", "minor", "nit")  # in the order of review.md
 _MAX_COMMENTS = 200
+_MAX_NAMED_FILES = 3  # in the suggestion
+_SUGGESTION = (
+    "Suggestion for the merge request, worked out from the severities of the model's comments. "
+    "It is not a decision, and it can't know what the model missed:"
+)
 
 
 class OutputCheckError(Exception):
@@ -189,8 +194,17 @@ def _review_md(
     There is no list in it: four spaces would continue an item instead of starting a code block.
     ``dropped`` has the severity of each comment that was left out.
     """
+    ordered = sorted(
+        comments,
+        key=lambda comment: (_SEVERITIES.index(comment.severity), comment.file, comment.line),
+    )
+    # A deleted file has only its old path.
+    unseen = [file.new_path or file.old_path for file in patch if file.binary]
+    suggestion = _suggestion(ordered, dropped, unseen=bool(unseen))
     parts = [
         "# Review",
+        _SUGGESTION,
+        _code_block(f"Suggestion: {suggestion}"),
         _value("Source", meta["source"]),
         _value("Base", meta["base"]),
         _value("Head", meta["head"]),
@@ -204,10 +218,6 @@ def _review_md(
         )
     elif not comments:
         parts.append("There are no comments.")
-    ordered = sorted(
-        comments,
-        key=lambda comment: (_SEVERITIES.index(comment.severity), comment.file, comment.line),
-    )
     for number, comment in enumerate(ordered, start=1):
         parts += [
             f"### Comment {number}: {comment.severity}",
@@ -216,12 +226,44 @@ def _review_md(
             _value("Comment", comment.comment),
             _value("Evidence", comment.evidence),
         ]
-    # A deleted file has only its old path.
-    unseen = [file.new_path or file.old_path for file in patch if file.binary]
     if unseen:
         parts.append("## Changed files that the diff shows without lines")
         parts.append("\n".join(_code_block(_visible_path(path)) for path in unseen))
     return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+def _suggestion(ordered: list[_Comment], dropped: list[str], *, unseen: bool) -> str:
+    """What the severities add up to, by the first rule that fits.
+
+    ``ordered`` is in the order of ``review.md``. ``unseen`` says whether the diff shows a changed
+    file without lines. File names come last, so none of them can add words before the suggestion.
+    """
+    if serious := [comment for comment in ordered if comment.severity in ("blocker", "major")]:
+        return f"request changes ({_reason(serious)})"
+    if minor := [comment for comment in ordered if comment.severity == "minor"]:
+        return f"comment ({_reason(minor)})"
+    if any(severity != "nit" for severity in dropped):
+        return "comment (a comment above a nit was left out)"
+    if unseen:
+        return "comment (the diff shows a changed file without lines)"
+    if ordered:
+        return "approve with comments"
+    # No reason to approve: a review that was talked into silence looks the same.
+    return "none (there is no comment to go by)"
+
+
+def _reason(comments: list[_Comment]) -> str:
+    """How many ``comments`` there are of each severity, and the first of their files."""
+    severities = [comment.severity for comment in comments]
+    counts = ", ".join(
+        f"{severities.count(severity)} {severity}"
+        for severity in _SEVERITIES
+        if severity in severities
+    )
+    files = list(dict.fromkeys(comment.file for comment in comments))  # each once, in order
+    named = ", ".join(_visible_path(file) for file in files[:_MAX_NAMED_FILES])
+    more = len(files) - _MAX_NAMED_FILES
+    return f"{counts}: {named}" + (f" and {more} more" if more > 0 else "")
 
 
 def _value(label: str, text: str) -> str:
