@@ -300,7 +300,9 @@ def _show_lines(task: dict[str, object], clock: Clock, home: Path) -> list[str]:
     if task["state"] == "waiting_gate":
         task_id = task["task_id"]
         is_tampered = task["gate_status"] == "tampered"
-        decide = "the decision has to be made again" if is_tampered else "then decide"
+        decide = "then accept or reject this review draft"
+        if is_tampered:
+            decide = "the decision has to be made again"
         lines += [
             f"read the files in {home}/tasks/{task_id}/artifacts/",
             f"{decide}: evalwright approve {task_id} or evalwright reject {task_id}",

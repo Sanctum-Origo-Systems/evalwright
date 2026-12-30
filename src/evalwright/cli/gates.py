@@ -37,6 +37,10 @@ NOTE_FILE = "gate_note.txt"  # in the task's artifacts/
 
 _NONCE_BYTES = 16
 
+_DRAFT_ONLY = (
+    "you decide on the review draft only: this doesn't approve or reject the merge request"
+)
+
 # A daemon that starts with another public key can't check the stored decisions.
 _OTHER_KEY = (
     "with another key in the config, all earlier decisions are UNVERIFIED until the right key is "
@@ -57,10 +61,12 @@ def add_commands(
     commands: argparse._SubParsersAction, add_flags: Callable[[argparse.ArgumentParser], None]
 ) -> None:
     """Add this module's commands. ``add_flags`` gives a command's parser the global flags."""
-    gates = commands.add_parser("gates", help="list the tasks that wait for your decision")
+    gates = commands.add_parser("gates", help="list the review drafts that wait for your decision")
     add_flags(gates)
     gates.set_defaults(func=_cmd_gates)
-    approve = commands.add_parser("approve", help="sign that you accept a task's draft")
+    approve = commands.add_parser(
+        "approve", help="sign that you accept a task's review draft, not its merge request"
+    )
     approve.add_argument(
         "--edited",
         dest="decision",
@@ -69,7 +75,9 @@ def add_commands(
         default="accepted",
         help="accept it with your own changes to its files",
     )
-    reject = commands.add_parser("reject", help="sign that you reject a task's draft")
+    reject = commands.add_parser(
+        "reject", help="sign that you reject a task's review draft, not its merge request"
+    )
     reject.set_defaults(decision="rejected")
     for command in (approve, reject):
         add_flags(command)
@@ -108,6 +116,7 @@ def _cmd_decide(args: argparse.Namespace) -> int:
     for path, sha256 in hashes.items():
         changed = "" if sha256 == evidence[path] else "  (changed)"
         print(one_line(f"{sha256}  {path}{changed}"), file=sys.stderr, flush=True)
+    print(_DRAFT_ONLY, file=sys.stderr, flush=True)
 
     # An argument may hold bytes that aren't UTF-8. They are kept as they are.
     note = (args.note or "").encode("utf-8", "surrogateescape")
