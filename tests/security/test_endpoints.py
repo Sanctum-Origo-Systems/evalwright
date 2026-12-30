@@ -11,6 +11,10 @@ from evalwright.security.endpoints import Endpoint, allows, choose, endpoints
 
 PUBLIC, WORK, PRIVATE = TaskLabel.PUBLIC, TaskLabel.WORK_CONFIDENTIAL, TaskLabel.PRIVATE
 ENV_VALUE = "fictitious-value"
+NO_PUBLIC = (
+    "no endpoint takes the label public: add it to the labels of one in config.local.yaml, "
+    "restart the daemon, then add the task again"
+)
 
 
 def _endpoint(id_: str, *labels: TaskLabel, classes: tuple[str, ...] | None = None) -> Endpoint:
@@ -41,14 +45,19 @@ def _refusal(
 
 
 def _assert_blocked(
-    candidates: Sequence[Endpoint], label: TaskLabel, class_: str = "mr_review"
+    candidates: Sequence[Endpoint],
+    label: TaskLabel,
+    class_: str = "mr_review",
+    *,
+    hint: str | None = None,
 ) -> None:
+    """``choose`` refuses with ``hint``, by default the one that names the label and the class."""
     passed = Passed(*(endpoint.id for endpoint in candidates))
     error = _refusal(candidates, label, class_, passed)
     assert error.code is ErrorCode.LABEL_BLOCKED
     assert error.data == {
         "check": "endpoint_label",
-        "hint": f"no endpoint in the config allows {label.value} for {class_}",
+        "hint": hint or f"no endpoint in the config allows {label.value} for {class_}",
     }
     assert passed.asked == []
 
@@ -132,7 +141,21 @@ def test_the_label_and_the_class_must_be_allowed_by_the_same_endpoint():
 
 
 def test_no_endpoints_at_all_is_label_blocked():
-    _assert_blocked([], PUBLIC)
+    _assert_blocked([], PUBLIC, hint=NO_PUBLIC)
+
+
+def test_only_a_public_task_that_no_endpoint_takes_gets_the_hint_to_add_the_label():
+    work = _endpoint("work", WORK)
+    _assert_blocked([work], PUBLIC, hint=NO_PUBLIC)
+    _assert_blocked([work], PRIVATE)
+    _assert_blocked([_endpoint("open", PUBLIC)], WORK)
+    # One that has the label, but not the class, needs another change.
+    _assert_blocked([work, _endpoint("research", PUBLIC, classes=("research",))], PUBLIC)
+
+
+def test_a_public_task_runs_on_a_later_endpoint_that_lists_the_label():
+    candidates = [_endpoint("work", WORK), _endpoint("open", PUBLIC)]
+    assert choose(candidates, PUBLIC, "mr_review", Passed("work", "open")) is candidates[1]
 
 
 def test_a_later_endpoint_is_chosen_when_the_first_has_not_passed():

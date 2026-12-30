@@ -53,8 +53,10 @@ use that path in step 4.
    evalwright daemon --foreground
    ```
 
-4. **Sign in for the self-test,** in another terminal. It has a Claude Code config folder of its own,
-   so it doesn't use your usual login. You do this once.
+4. **Sign in for the self-test,** in another terminal. Skip this step if your endpoint has
+   `auth: cloud_profile`, or if your build of Claude Code has its login disabled because it uses a
+   cloud provider. The self-test has a Claude Code config folder of its own, so it doesn't use your
+   usual login. You do this once.
 
    ```sh
    CLAUDE_CONFIG_DIR=~/evalwright/selftest/config claude auth login
@@ -178,6 +180,30 @@ start, without a question. The rules are in [Retention](SPEC.md#retention).
 While no task is running, `cache/` loses its oldest entries if it is over `cache_cap_gb`. If all
 these files together are over `total_cap_gb`, nothing more is deleted, but the daemon's log says so.
 
+### Start again with an empty home
+
+1. Stop the daemon with Ctrl-C.
+2. Move the home folder away and set up a new one. Run this in a terminal: `init` makes a new
+   signing key, as in step 2 of [First run](#first-run).
+
+   ```sh
+   mv ~/evalwright ~/evalwright-old
+   evalwright init
+   ```
+
+3. Copy your own config over, if you have one:
+
+   ```sh
+   cp ~/evalwright-old/config.local.yaml ~/evalwright/
+   ```
+
+4. Start the daemon and repeat the self-test: steps 3 to 5 of [First run](#first-run). The new folder
+   doesn't have the self-test's login, so sign in again unless step 4 says to skip it.
+
+The old folder keeps its reviews and copies of the source code, and nothing deletes them while no
+daemon runs on it. When you no longer need it, delete it yourself. To look at it or decide on a draft
+in it, use `--home ~/evalwright-old` with every command, the daemon included.
+
 ### Update and uninstall
 
 To update, run this in the checkout, then restart the daemon. Until then it starts no more tasks.
@@ -217,6 +243,7 @@ after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
 |---|---|---|
 | `SELFTEST_REQUIRED` | No passed self-test for this version of Claude Code and these settings. Not retried. | Run `evalwright doctor --live`, then add the task again. |
 | `PREFLIGHT_FAILED` | A check before the run failed, such as the login to the host. Not retried. | Do what `fail_reason` says, then add the task again. |
+| `LABEL_BLOCKED` | No endpoint takes the task's label. An endpoint takes only the labels that it lists: one with `work_confidential` alone doesn't take a `public` task. Not retried. | `public`: add it to the endpoint's `labels`. `private`: the host has no rule yet, see [Your own merge requests](#your-own-merge-requests). Restart the daemon, then add the task again. |
 | `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
 | `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `harness_exit`, or `error` and no `error_code` | Claude Code ended with an error that has no code. Retried, except at its limit of turns. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |

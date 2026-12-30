@@ -8,6 +8,12 @@ from evalwright.config.load import Config
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 
+# It names no endpoint: which one may take public tasks is the user's choice.
+_NO_PUBLIC = (
+    "no endpoint takes the label public: add it to the labels of one in config.local.yaml, "
+    "restart the daemon, then add the task again"
+)
+
 
 @dataclass(frozen=True)
 class Endpoint:
@@ -57,13 +63,14 @@ def choose(
     """
     allowed = [endpoint for endpoint in endpoints if allows(endpoint, label, class_)]
     if not allowed:
+        hint = f"no endpoint in the config allows {label} for {class_}"
+        listed = any(label in endpoint.labels for endpoint in endpoints)
+        if label == TaskLabel.PUBLIC and not listed:
+            hint = _NO_PUBLIC
         raise EvalwrightError(
             ErrorCode.LABEL_BLOCKED,
             "no endpoint allows the task",
-            {
-                "check": "endpoint_label",
-                "hint": f"no endpoint in the config allows {label} for {class_}",
-            },
+            {"check": "endpoint_label", "hint": hint},
         )
     for endpoint in allowed:
         if passed(endpoint):
