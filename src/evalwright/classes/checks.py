@@ -2,6 +2,10 @@
 
 Whoever wrote the change may have steered the harness, so nothing in a review is trusted: not its
 form, not the places it names and not its text, which could load an image where it's shown.
+
+That goes for an earlier review of the same change too. ``read_review`` reads it for the daemon,
+``earlier_review_json`` writes what the runner reads with ``read_earlier_review``, and
+``check_review`` shows its comments.
 """
 
 import json
@@ -16,6 +20,7 @@ from evalwright.core.patch import FilePatch
 
 _CHECK = "review_schema"  # the output check's name in SPEC.md
 _SCHEMA = "review.v1"
+_EARLIER_SCHEMA = "earlier_review.v1"
 _SEVERITIES = ("blocker", "major", "minor", "nit")  # in the order of review.md
 _MAX_COMMENTS = 200
 _MAX_NAMED_FILES = 3  # in the suggestion
@@ -28,6 +33,12 @@ _REPLY = (
     "Copy what is between the two lines of `~~~~`:"
 )
 _NO_REPLY = "There is none: a comment names a folder of this computer."
+_EARLIER = (
+    "These are in the `review.json` of task {task_id}, whose draft you accepted. "
+    "Their lines are those of the\n"
+    "earlier version. Whether they are fixed isn't worked out here: "
+    "compare them with the comments above."
+)
 _REPLY_WIDTH = 96  # characters of a line in the reply, without its indentation
 _CODE_CONTEXT = 2  # lines of code shown before and after that of a comment
 _CODE_WIDTH = 160  # characters of a line of code, with the "…" of one that was cut
@@ -61,6 +72,17 @@ class _Comment(NamedTuple):
     evidence: str
 
 
+@dataclass(frozen=True)
+class EarlierReview:
+    """The comments of an earlier review of the same change, or that there is none."""
+
+    task_id: int | None = None  # None if there is no such review, and then no comments
+    comments: tuple[_Comment, ...] = ()
+
+
+NO_EARLIER_REVIEW = EarlierReview()
+
+
 def check_review(
     raw: bytes | None,
     patch: Sequence[FilePatch],
@@ -68,12 +90,14 @@ def check_review(
     *,
     snapshot: str = "",
     private: Sequence[str] = (),
+    earlier: EarlierReview = NO_EARLIER_REVIEW,
 ) -> CheckedReview:
     """Check ``raw``, the harness's ``review.json``, and write both files from what stays of it.
 
     ``raw`` is None if there is no such file. ``patch`` and ``meta`` must be from before the
     harness started. ``snapshot``, the task's ``work/files/`` with its last ``/``, is removed from
     the reply to copy. If one of the ``private`` folders is in it after that, there is no reply.
+    ``earlier`` only adds a section to ``review.md``.
     Raises ``OutputCheckError`` if ``raw`` isn't a valid review of the source.
     """
     comments = _read_comments(raw, meta["source"])
@@ -91,38 +115,87 @@ def check_review(
             dropped.append(comment.severity)
     return CheckedReview(
         review_json=_review_json(kept, meta),
-        review_md=_review_md(kept, dropped, patch, lines, meta, snapshot, private),
+        review_md=_review_md(kept, dropped, patch, lines, meta, snapshot, private, earlier),
         comments=len(kept),
         anchors_dropped=len(dropped),
     )
 
 
+# The earlier review
+
+
+def read_review(raw: bytes, source: str, task_id: int) -> EarlierReview | None:
+    """The task's ``review.json``, or None if it isn't a valid review of ``source``."""
+    comments = _read_comments(raw, source)
+    return None if comments is None else EarlierReview(task_id, tuple(comments))
+
+
+def earlier_review_json(earlier: EarlierReview) -> bytes:
+    """``earlier`` as ``earlier_review.v1`` (SPEC.md#source-drivers)."""
+    return _to_json(
+        {
+            "schema": _EARLIER_SCHEMA,
+            "task_id": earlier.task_id,
+            "comments": [comment._asdict() for comment in earlier.comments],
+        }
+    )
+
+
+def read_earlier_review(raw: bytes) -> EarlierReview | None:
+    """What ``earlier_review_json`` wrote, or None if ``raw`` isn't valid."""
+    value = _parse(raw)
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {"schema", "task_id", "comments"}
+        or value["schema"] != _EARLIER_SCHEMA
+        or not _are_comments(value["comments"])
+    ):
+        return None
+    task_id = value["task_id"]
+    if task_id is None:
+        return None if value["comments"] else NO_EARLIER_REVIEW
+    if type(task_id) is not int or task_id < 1:  # not isinstance(): in Python True is an int
+        return None
+    return EarlierReview(task_id, tuple(_Comment(**comment) for comment in value["comments"]))
+
+
 # Reading
+
+
+def _parse(raw: bytes) -> object:
+    """The JSON value in ``raw``, or None if it isn't valid JSON in UTF-8."""
+    try:
+        # Decoded here because json.loads() would also take UTF-16 and UTF-32 bytes.
+        return json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_refuse_constant
+        )
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply
+        return None
 
 
 def _read_comments(raw: bytes | None, source: object) -> list[_Comment] | None:
     """The comments of ``raw``, or None if it isn't a valid review of ``source``."""
     if raw is None:
         return None
-    try:
-        # Decoded here because json.loads() would also take UTF-16 and UTF-32 bytes.
-        review = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_refuse_constant
-        )
-    except (ValueError, RecursionError):  # RecursionError: nested too deeply
-        return None
+    review = _parse(raw)
     if (
         not isinstance(review, dict)
         or review.keys() != {"schema", "source", "comments"}
         or review["schema"] != _SCHEMA
         or not isinstance(review["source"], str)
         or review["source"] != source
-        or not isinstance(review["comments"], list)
-        or len(review["comments"]) > _MAX_COMMENTS
-        or not all(_is_comment(comment) for comment in review["comments"])
+        or not _are_comments(review["comments"])
     ):
         return None
     return [_Comment(**comment) for comment in review["comments"]]
+
+
+def _are_comments(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= _MAX_COMMENTS
+        and all(_is_comment(comment) for comment in value)
+    )
 
 
 def _is_comment(value: object) -> bool:
@@ -191,13 +264,18 @@ def _visible_path(path: str) -> str:
 
 
 def _review_json(comments: list[_Comment], meta: Mapping[str, object]) -> bytes:
-    review = {
-        "schema": _SCHEMA,
-        "source": meta["source"],
-        "comments": [comment._asdict() for comment in comments],
-    }
+    return _to_json(
+        {
+            "schema": _SCHEMA,
+            "source": meta["source"],
+            "comments": [comment._asdict() for comment in comments],
+        }
+    )
+
+
+def _to_json(value: Mapping[str, object]) -> bytes:
     # In ASCII, so an invisible character in the source or a path, which stay as they are, shows.
-    return (json.dumps(review, indent=2) + "\n").encode("ascii")
+    return (json.dumps(value, indent=2) + "\n").encode("ascii")
 
 
 def _review_md(
@@ -208,6 +286,7 @@ def _review_md(
     meta: Mapping[str, object],
     snapshot: str,
     private: Sequence[str],
+    earlier: EarlierReview,
 ) -> bytes:
     """The review for a reader. Text that isn't from this code is only in indented code blocks.
 
@@ -215,10 +294,7 @@ def _review_md(
     ``dropped`` has the severity of each comment that was left out. ``lines`` has the ``new_lines``
     of each file in ``patch``, by its new path.
     """
-    ordered = sorted(
-        comments,
-        key=lambda comment: (_SEVERITIES.index(comment.severity), comment.file, comment.line),
-    )
+    ordered = _in_order(comments)
     # A deleted file has only its old path.
     unseen = [file.new_path or file.old_path for file in patch if file.binary]
     suggestion = _suggestion(ordered, dropped, unseen=bool(unseen))
@@ -251,9 +327,34 @@ def _review_md(
     if unseen:
         parts.append("## Changed files that the diff shows without lines")
         parts.append("\n".join(_code_block(_visible_path(path)) for path in unseen))
+    if earlier.task_id is not None:
+        parts += _earlier_section(earlier)
     if ordered:
         parts += ["## Reply to copy", _reply(ordered, lines, snapshot, private)]
     return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+def _in_order(comments: Sequence[_Comment]) -> list[_Comment]:
+    """``comments`` in the order of ``review.md``."""
+    return sorted(
+        comments,
+        key=lambda comment: (_SEVERITIES.index(comment.severity), comment.file, comment.line),
+    )
+
+
+def _earlier_section(earlier: EarlierReview) -> list[str]:
+    """The parts of ``review.md`` that show the earlier review's comments."""
+    parts = ["## Comments of the earlier review", _EARLIER.format(task_id=earlier.task_id)]
+    if not earlier.comments:
+        parts.append("It had no comments.")
+    for number, comment in enumerate(_in_order(earlier.comments), start=1):
+        parts += [
+            f"### Earlier comment {number}: {comment.severity}",
+            _value("File", _visible_path(comment.file)),
+            f"Line: {comment.line}",  # without code: the diff only has that of the new version
+            _value("Comment", comment.comment),
+        ]
+    return parts
 
 
 def _suggestion(ordered: list[_Comment], dropped: list[str], *, unseen: bool) -> str:

@@ -61,6 +61,7 @@ GROUP, GROUP_STARTED_AT = 4242, 777
 OLD_GROUP = 4000
 SOURCE = "fixture://lazy-dog"
 META = {"schema": "meta.v1", "source": SOURCE, "base": "main", "head": "add-fox"}
+NO_EARLIER = {"schema": "earlier_review.v1", "task_id": None, "comments": []}
 PATCH = """\
 diff --git a/app.py b/app.py
 new file mode 100644
@@ -197,6 +198,7 @@ class Attempt:
         (self.task_dir / "work/files/app.py").write_text("x = 1\n")
         (self.task_dir / "work/diff.patch").write_text(PATCH)
         (self.task_dir / "work/meta.json").write_text(json.dumps(META))
+        (self.task_dir / "work/earlier_review.json").write_text(json.dumps(NO_EARLIER))
         (home / "evidence").mkdir()
         self.clock = FakeClock(START)
         self.client = FakeClient(self.clock)
@@ -804,6 +806,7 @@ def test_a_fixture_task_records_its_scope_before_and_after(attempt):
         "spec.md",
         "work",
         "work/diff.patch",
+        "work/earlier_review.json",
         "work/files",
         "work/files/app.py",
         "work/meta.json",
@@ -2517,6 +2520,34 @@ def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
         assert in_both(attempt, name) == expected
 
 
+def change_earlier(path: Path) -> None:
+    other = {"task_id": 4, "comments": [comment(1, DROPPED)]}
+    path.write_text(json.dumps(NO_EARLIER | other))
+
+
+def delete_earlier(path: Path) -> None:
+    path.unlink()
+
+
+@pytest.mark.parametrize("spoil", [change_earlier, delete_earlier])
+def test_what_the_harness_does_to_the_earlier_review_does_not_change_the_draft(attempt, spoil):
+    path = attempt.task_dir / "work/earlier_review.json"
+    earlier = {"task_id": 3, "comments": [comment(12, "The fox is late.")]}
+    path.write_text(json.dumps(NO_EARLIER | earlier))
+    attempt.harness.on_start = lambda task: spoil(path)
+    finish = attempt.run()
+    assert finish["outcome"] == "ok"
+    assert finish["scores"] == scores(comments=0, anchors_dropped=0)
+    assert in_both(attempt, "review.json") == REVIEW["review.json"]
+    review_md = in_both(attempt, "review.md")
+    section = review_md.removeprefix(REVIEW["review.md"])
+    assert section != review_md  # what comes before it is as without an earlier review
+    assert section.startswith("\n## Comments of the earlier review\n")
+    assert "`review.json` of task 3," in section
+    assert section.endswith("\nLine: 12\n\nComment:\n\n    The fox is late.\n")
+    assert DROPPED not in section
+
+
 def no_review(path: Path) -> None:
     pass
 
@@ -2624,7 +2655,7 @@ def is_cut_off(path: Path) -> None:
 
 
 @pytest.mark.parametrize("fixture", [False, True])
-@pytest.mark.parametrize("name", ["diff.patch", "meta.json"])
+@pytest.mark.parametrize("name", ["diff.patch", "meta.json", "earlier_review.json"])
 @pytest.mark.parametrize("spoil", [is_missing, is_a_link, is_cut_off])
 def test_without_a_readable_source_the_harness_is_not_started(attempt, spoil, name, fixture):
     attempt.change(fixture=fixture)
@@ -2673,7 +2704,7 @@ def test_a_checked_fixture_review_passes_the_schema_grader(attempt):
 def test_a_class_without_a_review_runs_without_reading_the_source(attempt, monkeypatch):
     attempt.change(class_outputs=("review.md",))
     attempt.harness.outputs = {"review.md": "# Notes\n", "review.json": HALF}
-    for name in ["diff.patch", "meta.json"]:
+    for name in ["diff.patch", "meta.json", "earlier_review.json"]:
         (attempt.task_dir / "work" / name).unlink()
     read = []
     for name in ["read_work_file", "read_class_output"]:

@@ -143,6 +143,10 @@ git doesn't have the title and description. Copy them into a file and name it wi
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/7 --about about.txt
 ```
 
+To look at a change again after its fix, add the same URL again. If you accepted the earlier draft,
+the new `review.md` also shows its comments, in a section of their own. It doesn't say which of them
+are fixed. A rejected draft isn't shown, nor one whose files are already deleted.
+
 More is in SPEC.md, under [Config](SPEC.md#config),
 [Labels and endpoints](SPEC.md#labels-and-endpoints), [GitHub driver](SPEC.md#github-driver) and
 [GitLab driver](SPEC.md#gitlab-driver).

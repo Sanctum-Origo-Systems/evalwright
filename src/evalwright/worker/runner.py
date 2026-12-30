@@ -31,7 +31,13 @@ from evalwright.adapters.base import (
 )
 from evalwright.adapters.sandbox_gate import SandboxGate, SandboxState
 from evalwright.adapters.trajectory_counters import summarize
-from evalwright.classes.checks import CheckedReview, OutputCheckError, check_review
+from evalwright.classes.checks import (
+    CheckedReview,
+    EarlierReview,
+    OutputCheckError,
+    check_review,
+    read_earlier_review,
+)
 from evalwright.cli.client import ClientError
 from evalwright.cli.launch import process_start_time
 from evalwright.core.clock import Clock
@@ -139,11 +145,11 @@ def run_attempt(
     ``cancelled``. If the harness's version or policy hash isn't the context's, or the task folder
     can't be made ready, the harness isn't started either and the outcome is ``error``, for the
     version and the hash with ``SELFTEST_REQUIRED``. For a class with a review, the folder isn't
-    ready either if the diff or ``meta.json`` in ``work/`` can't be read. Otherwise ``_classify``
-    judges how the run ended. A run is stopped first if the task is cancelled, if ``run_spec`` asks
-    for the sandbox and it isn't confirmed, or if the run isn't over at the wall-clock cap. An
-    ``ok`` run becomes an ``error`` if its review fails the check or its class outputs can't be
-    staged safely.
+    ready either if the diff, ``meta.json`` or ``earlier_review.json`` in ``work/`` can't be read.
+    Otherwise ``_classify`` judges how the run ended. A run is stopped first if the task is
+    cancelled, if ``run_spec`` asks for the sandbox and it isn't confirmed, or if the run isn't over
+    at the wall-clock cap. An ``ok`` run becomes an ``error`` if its review fails the check or its
+    class outputs can't be staged safely.
 
     If the sandbox isn't confirmed, a heartbeat tells the daemon before the harness is stopped. Then
     the daemon knows it even if this process ends before the finish.
@@ -417,15 +423,16 @@ def _first_heartbeat(daemon: _Daemon, wait: Callable[[float], object]) -> dict[s
 
 
 class _SourceError(Exception):
-    """The task's diff or ``meta.json`` can't be parsed. It holds nothing of either."""
+    """A file that preflight left for the check can't be parsed. It holds nothing of the file."""
 
 
 @dataclass(frozen=True)
 class _Source:
-    """What a review is checked against, as it was before the harness started."""
+    """What a review is checked against and shown with, as it was before the harness started."""
 
     patch: tuple[FilePatch, ...]
     meta: Mapping[str, object]
+    earlier: EarlierReview
 
 
 def _prepare(ctx: AttemptContext) -> tuple[dict[str, str] | None, _Source | None]:
@@ -442,9 +449,13 @@ def _prepare(ctx: AttemptContext) -> tuple[dict[str, str] | None, _Source | None
 
 
 def _read_source(task_dir: Path) -> _Source:
-    """Read the diff and ``meta.json``. Raises ``OSError`` or ``_SourceError`` if it can't."""
+    """Read the diff, ``meta.json`` and ``earlier_review.json``.
+
+    Raises ``OSError`` or ``_SourceError`` if it can't.
+    """
     diff = read_work_file(task_dir, "diff.patch")
     raw_meta = read_work_file(task_dir, "meta.json")
+    earlier = read_earlier_review(read_work_file(task_dir, "earlier_review.json"))
     try:
         patch, meta = parse_patch(diff), json.loads(raw_meta.decode("utf-8"))
     except (PatchError, ValueError, RecursionError):  # RecursionError: nested too deeply
@@ -454,7 +465,9 @@ def _read_source(task_dir: Path) -> _Source:
         isinstance(meta.get(key), str) for key in ("source", "base", "head")
     ):
         raise _SourceError
-    return _Source(patch, meta)
+    if earlier is None:
+        raise _SourceError
+    return _Source(patch, meta, earlier)
 
 
 def _check_review(ctx: AttemptContext, source: _Source) -> CheckedReview:
@@ -474,6 +487,7 @@ def _check_review(ctx: AttemptContext, source: _Source) -> CheckedReview:
         # Not that of work/files itself: the harness may have replaced it.
         snapshot=f"{os.path.realpath(task_dir)}/work/files/",
         private=(*homes, *map(os.path.realpath, homes)),
+        earlier=source.earlier,
     )
 
 

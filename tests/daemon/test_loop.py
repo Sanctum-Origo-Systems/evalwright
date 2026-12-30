@@ -3,6 +3,7 @@
 Most tests call ``run`` in the test's own thread, with a ``wait`` that does the test's next step.
 """
 
+import base64
 import fcntl
 import json
 import subprocess
@@ -14,6 +15,8 @@ from importlib import resources
 
 import loop_processes
 import pytest
+from daemon.test_earlier import Home as DecidedHome
+from daemon.test_earlier import Signer, review
 from loop_processes import PASSING, ReviewHarness, pass_self_test
 from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
 
@@ -24,7 +27,7 @@ from evalwright.classes.loader import class_spec
 from evalwright.config.load import load
 from evalwright.core.clock import FakeClock
 from evalwright.core.types import TaskLabel
-from evalwright.daemon import selftests, server
+from evalwright.daemon import earlier, selftests, server
 from evalwright.daemon.context import build_context
 from evalwright.daemon.leases import FakeSpawner
 from evalwright.daemon.loop import EndpointChooser, SchedulerLoop, open_scheduler
@@ -573,6 +576,45 @@ def test_a_source_with_a_git_folder_is_refused_after_the_fetch(make_home):
     task = home.store.get_task(task_id)
     assert task.state == "failed"
     assert task.fail_reason == "no_git_in_work: the source holds a .git entry"
+    assert not (home.config.home / f"tasks/{task_id}/work/earlier_review.json").exists()
+
+
+def test_a_retry_looks_for_an_earlier_review_again(make_home, tmp_path):
+    decided = DecidedHome(tmp_path, make_home().conn)
+    home = make_home(json.dumps({"signing": {"public_key": decided.signer.public_key}}))
+    first = decided.add(source=FIXTURE_URL, raw=review("x", source=FIXTURE_URL))
+    task_id = home.add_task()
+    path = home.config.home / f"tasks/{task_id}/work/earlier_review.json"
+    found = []
+
+    def purge_and_retry():
+        found.append(json.loads(path.read_bytes())["task_id"])
+        home.write(f"UPDATE tasks SET purged_at = 1 WHERE id = {first}")
+        home.write("DELETE FROM leases")
+        home.write("UPDATE attempts SET state = 'error'")
+        home.write(f"UPDATE tasks SET state = 'queued' WHERE id = {task_id}")
+
+    home.run(purge_and_retry)
+    found.append(json.loads(path.read_bytes())["task_id"])
+    assert found == [first, None]
+    assert len(home.spawner.spawns) == 2
+
+
+def test_an_earlier_review_that_cannot_be_checked_fails_the_task(make_home, tmp_path, monkeypatch):
+    def fail(*args, **options):
+        raise OSError(MARKER)
+
+    monkeypatch.setattr(earlier, "decision_status", fail)
+    home = make_home()
+    DecidedHome(tmp_path, home.conn).add(source=FIXTURE_URL)
+    task_id = home.add_task()
+    home.run()
+    task = home.store.get_task(task_id)
+    assert (task.state, task.fail_code) == ("failed", "PREFLIGHT_FAILED")
+    assert task.fail_reason == "earlier_review: the earlier reviews can't be checked"
+    [(meta,)] = home.rows("SELECT meta FROM audit WHERE action = 'preflight_failed'")
+    assert json.loads(meta)["check"] == "earlier_review"
+    assert home.spawner.spawns == []
 
 
 def test_a_harness_updated_during_the_fetch_is_refused(make_home):
@@ -819,6 +861,74 @@ def test_an_added_task_runs_to_its_gate(short_tmp):
         assert daemon.store.get_task(task_id).state == "waiting_gate"
         gates = daemon.conn.execute("SELECT task_id, status FROM gates").fetchall()
         assert gates == [(task_id, "open")]
+
+
+def test_a_second_review_shows_the_comments_of_the_accepted_first(short_tmp):
+    signer = Signer()
+    (short_tmp / "config.yaml").write_text(
+        json.dumps({"signing": {"public_key": signer.public_key}})
+    )
+    finished = threading.Semaphore(0)
+    runners = []
+
+    def after_call(method):
+        loop.wake()
+        if method == "worker.finish":
+            finished.release()
+
+    def launch(argv, **options):
+        runner = subprocess.Popen([argv[0], loop_processes.__file__, "comment-worker"], **options)
+        runners.append(runner)
+        return runner
+
+    def review_md():
+        """The draft of a task that is added now, runs to its gate and is accepted."""
+        task_id = _add(daemon)["result"]["task_id"]
+        assert finished.acquire(timeout=WAIT_S), "the worker did not finish"
+        assert runners[-1].wait(WAIT_S) == 0
+        [gate] = daemon.call("gate.list")["result"]["gates"]
+        assert (gate["task_id"], gate["status"]) == (task_id, "open")
+        text = (daemon.task_dir(task_id) / "artifacts/review.md").read_text(encoding="utf-8")
+        payload, signature = signer.sign(
+            task_id, gate["gate_id"], gate["artifacts"], "accepted", NOW
+        )
+        sig = base64.b64encode(signature).decode("ascii")
+        decided = daemon.call("gate.decide", payload=payload.decode(), sig=sig)["result"]
+        assert (decided["task_id"], decided["state"]) == (task_id, "done")
+        return text
+
+    with serve(short_tmp, after_call=after_call) as daemon:
+        (short_tmp / "evidence").mkdir()  # as ``evalwright init`` does
+        config, harness = daemon.config, ReviewHarness()
+        pass_self_test(daemon.store, config)
+        spawner = ProcessSpawner(
+            partial(build_context, config=config, harness=harness),
+            config.socket_path(),
+            popen=launch,
+        )
+        parts = (config, daemon.clock, harness, spawner)
+        loop = SchedulerLoop(
+            partial(open_scheduler, *parts, drivers=(fixture_driver(),)),
+            NEVER_S,
+            db_path=config.db_path(),
+        )
+        with in_thread(loop):
+            try:
+                first, second = review_md(), review_md()
+            finally:
+                for runner in runners:
+                    runner.kill()
+
+    heading, reply = "\n## Comments of the earlier review\n", "\n## Reply to copy\n"
+    assert heading not in first
+    before, rest = second.split(heading)
+    section, after = rest.split(reply)
+    assert "`review.json` of task 1," in section
+    assert section.endswith(
+        "### Earlier comment 1: major\n\nFile:\n\n    src/greet.py\n\nLine: 25\n\n"
+        f"Comment:\n\n    {loop_processes.ON_THE_DIFF}\n"
+    )
+    assert before + reply + after == first
 
 
 def test_the_next_task_starts_soon_after_a_worker_is_killed(short_tmp):
