@@ -25,7 +25,7 @@ SECONDS = 30
 FILE, EXECUTABLE, LINK, SUBMODULE, TREE = "100644", "100755", "120000", "160000", "40000"
 SUBMODULE_COMMIT = "ab" * 20
 HINTS = {
-    "snapshot_too_large": "the repository has over 50,000 files or 1 GiB",
+    "snapshot_too_large": "the repository has over 250,000 files or 1 GiB",
     "snapshot_unsafe": "a file name in the repository can't be used here",
 }
 GIT_FOLDER_HINT = "the change holds a git repository made of ordinary files"
@@ -432,7 +432,7 @@ def test_the_limits_without_arguments(repo, write, commands, dest):
     blob = b"100644 blob " + b"ab" * 20
     commit = repo.files("a")
     commands.change["ls-tree"] = lambda _: b"".join(
-        b"%s 1\t%d\0" % (blob, n) for n in range(50_001)
+        b"%s 1\t%d\0" % (blob, n) for n in range(250_001)
     )
     with _refuses("snapshot_too_large"):
         write(commit)
