@@ -96,7 +96,7 @@ def test_every_render_denies(tools, rule):
 
 
 @both_tool_lists
-@pytest.mark.parametrize("home", ["/srv/evalwright", "/opt/other"])
+@pytest.mark.parametrize("home", ["/srv/evalwright", "/opt/other", "/srv/fox/.evalwright"])
 def test_reads_of_the_keys_folder_are_denied_under_the_given_home(tools, home):
     deny = _settings(tools, home=Path(home))["permissions"]["deny"]
     assert [rule for rule in deny if "keys" in rule] == [f"Read(/{home}/keys/**)"]

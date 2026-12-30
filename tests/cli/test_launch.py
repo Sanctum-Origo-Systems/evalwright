@@ -456,12 +456,11 @@ def test_global_flags_before_the_separator_are_evalwrights(tmp_path, calls, befo
     assert calls[-1] == ("execvp", "prog", child_argv)
 
 
-def test_global_flags_after_the_separator_are_only_the_childs(tmp_path, monkeypatch, calls):
-    monkeypatch.setenv("HOME", str(tmp_path))
+def test_global_flags_after_the_separator_are_only_the_childs(tmp_path, calls):
     child_argv = ["prog", "--home", "/child", "--debug"]
     argv = ["launch", str(tmp_path / "harness.pgid"), "--", *child_argv]
     args = build_parser().parse_args(argv)
-    assert (args.home, args.debug) == (tmp_path / "evalwright", False)
+    assert (args.home, args.debug) == (None, False)
     with pytest.raises(Exec):
         main(argv)
     assert calls[-1] == ("execvp", "prog", child_argv)

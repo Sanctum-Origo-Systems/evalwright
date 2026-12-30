@@ -995,7 +995,7 @@ def assert_refused(doctor, harness, store, claude):
         assert (code, out, doctor.announced) == (1, [], None)
         [line] = err
         assert line.startswith(f"evalwright: the running daemon has {named}, ")
-        assert "evalwright daemon --foreground" in line
+        assert line.endswith("then start evalwright daemon --foreground with the same home")
         _, _, debug = doctor(*flags, "--debug")
         assert MARKER not in f"{line}{debug}"
         assert (harness.tested, harness.runs, rows(store), claude.calls) == ([], [], [], [])

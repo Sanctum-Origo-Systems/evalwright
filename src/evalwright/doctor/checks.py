@@ -37,7 +37,7 @@ from evalwright.security.secrets import find_secrets
 MIN_PYTHON = (3, 13)
 
 _NO_CONFIG = "the config can't be loaded: fix what the config check reports, then try again"
-_START = "start it with evalwright daemon --foreground and the same --home"
+_START = "start it with evalwright daemon --foreground and the same home"
 _NO_CLAUDE = "claude isn't on PATH: install Claude Code, or add its folder to PATH"
 _LAUNCHER = 'claude is a launcher or another build, see "Launchers" in SECURITY.md'
 

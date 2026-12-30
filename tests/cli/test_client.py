@@ -124,7 +124,8 @@ def test_no_daemon_is_exit_3(short_tmp, run_main, capsys, stale):
         call("daemon.ping", {}, home=short_tmp)
     assert caught.value.exit_code == 3
     assert run_main() == 3
-    assert "evalwright daemon --foreground" in _one_line(capsys)
+    hint = "start one with evalwright daemon --foreground and the same home"
+    assert _one_line(capsys).rstrip("\n").endswith(f": {hint}")
 
 
 def test_debug_shows_the_stack_trace(run_main, capsys):
