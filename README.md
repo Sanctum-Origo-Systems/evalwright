@@ -11,7 +11,7 @@ A local agent runtime that drafts code reviews and leaves every decision to you.
 
 You queue a task from the terminal. evalwright runs it with an existing agent harness, such as
 Claude Code in headless mode, on your own machine, confined to the task's own folder. The draft
-then waits at a gate that only you can decide: approving it is a signed action. evalwright never
+then waits at a gate that only you can decide: accepting it is a signed action. evalwright never
 posts, pushes or sends anything on its own.
 
 - **Local first.** The control plane and the workers run on the same machine. No server, no
@@ -83,18 +83,17 @@ use that path in step 4.
    stop.
 
 7. **Decide.** `gates` lists the tasks that wait for you. Read the draft in
-   `~/evalwright/tasks/1/artifacts/review.md`, then accept the draft with `approve` or turn
-   it down with `reject`. This is about the draft only: neither approves or rejects the merge
-   request, and neither posts anything. Both ask for the passphrase, or on macOS for access to the
-   keychain.
+   `~/evalwright/tasks/1/artifacts/review.md`, then decide with `accept` or `reject`. This is
+   about the draft only: neither approves or rejects the merge request, and neither posts anything.
+   Both ask for the passphrase, or on macOS for access to the keychain.
 
    ```sh
    evalwright gates
-   evalwright approve 1
+   evalwright accept 1
    ```
 
-   To reject the draft instead, run `evalwright reject 1`. If you changed its files yourself, approve
-   it with `evalwright approve 1 --edited`.
+   To reject the draft instead, run `evalwright reject 1`. If you changed its files yourself, accept
+   it with `evalwright accept 1 --edited`.
 
 ### Your own merge requests
 

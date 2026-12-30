@@ -140,7 +140,7 @@ never print artifact content or a secret.
 Commands, with the FR that builds each: `init` (FR-2), `daemon --foreground` (FR-6),
 `add research|plan "<text>"` and `add mr <url> [--target <branch>]` (FR-11, FR-12, FR-13),
 `status`, `show <id>`,
-`cancel <id>` (FR-13), `gates`, `approve <id> [--edited] [--note]`, `reject <id> [--note]`
+`cancel <id>` (FR-13), `gates`, `accept <id> [--edited] [--note]`, `reject <id> [--note]`
 (FR-14; `<id>` is always a task ID, and the CLI finds the task's gate), `label <id> <label>`
 (FR-10), `pin`/`unpin <id>`, `clean [--dry-run]` (FR-7), `audit <id>`, `audit --verify` (FR-15),
 `doctor [--live [--endpoint <id>]] [--only <check>]` (FR-3), `reset` (FR-19), `eval` (FR-18),
@@ -396,7 +396,7 @@ they never open a user gate.
 - Every transition is one SQLite transaction that checks the old state, updates it and writes
   the audit row. Zero rows updated is `INVALID_STATE`.
 - A gate decision is `accepted`, `edited` (accepted after the user changed the draft by hand,
-  `evalwright approve <id> --edited`) or `rejected` (`evalwright reject <id>`). All three are
+  `evalwright accept <id> --edited`) or `rejected` (`evalwright reject <id>`). All three are
   signed and end in `done`; the decision row says which.
 - **Tampered gates.** `gate.list`, `task.show`, dispatch and a sweep before a purge
   ([Retention](#retention)) re-verify stored decisions. One that names the configured key and fails

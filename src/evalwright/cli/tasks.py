@@ -305,7 +305,7 @@ def _show_lines(task: dict[str, object], clock: Clock, home: Path) -> list[str]:
             decide = "the decision has to be made again"
         lines += [
             f"read the files in {home}/tasks/{task_id}/artifacts/",
-            f"{decide}: evalwright approve {task_id} or evalwright reject {task_id}",
+            f"{decide}: evalwright accept {task_id} or evalwright reject {task_id}",
         ]
     # Escaped before it is wrapped: an escape is longer than its character.
     return [piece for line in lines for piece in _wrap(one_line(line))]
