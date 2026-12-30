@@ -4,7 +4,7 @@ A local agent runtime that drafts code reviews and leaves every decision to you.
 
 > **Status: pre-alpha.** It installs from a checkout, reviews a merge request with Claude Code and
 > takes your signed decision on the draft: see [First run](#first-run). Interfaces may still change.
-> Not there yet: GitHub pull requests, research and plan tasks, and the eval command.
+> Not there yet: research and plan tasks, and the eval command.
 
 ## What it is
 
@@ -95,9 +95,17 @@ use that path in step 4.
 
 ### Your own merge requests
 
-Besides the made-up one, only merge requests on a GitLab host work today. They are read with git over
-SSH, so `ssh -T git@<host>` has to work without a question. Name the host in
-`~/evalwright/config.local.yaml`, then restart the daemon:
+**A pull request on GitHub** needs no login and no setup, but its repository has to be public:
+
+```sh
+evalwright add mr https://github.com/owner/repository/pull/1
+```
+
+git reads it without any login of yours. That this works proves that the code is public, so the task
+gets the label `public`. A pull request of a private repository isn't added.
+
+**A merge request on a GitLab host** is read with git over SSH, so `ssh -T git@<host>` has to work
+without a question. Name the host in `~/evalwright/config.local.yaml`, then restart the daemon:
 
 ```yaml
 drivers:
@@ -118,10 +126,10 @@ replaces the whole list in `config.yaml`.
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/1
 ```
 
-The change is compared with the project's default branch. For another target, add
+On both, the change is compared with the project's default branch. For another target, add
 `?target=<branch>` to the URL and put it in quotes. More is in SPEC.md, under
-[Config](SPEC.md#config), [Labels and endpoints](SPEC.md#labels-and-endpoints) and
-[GitLab driver](SPEC.md#gitlab-driver).
+[Config](SPEC.md#config), [Labels and endpoints](SPEC.md#labels-and-endpoints),
+[GitHub driver](SPEC.md#github-driver) and [GitLab driver](SPEC.md#gitlab-driver).
 
 ### A cloud provider instead of a login
 

@@ -136,7 +136,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
         # Made after the check of PATH, which also makes its entries absolute.
         commands = Commands(os.environ)
-        drivers = registry.drivers(config, commands)
+        https = Commands(os.environ, transport="https")
+        drivers = registry.drivers(config, commands, https)
         store = SqliteStore(conn, clock)
         # One for both, so that the daily sweep and an ``evalwright clean`` wait for each other.
         sweep = Sweep(config, clock, stopping=lambda: loop.stopping())
@@ -191,9 +192,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                 daemon.serve_forever(on_ready=on_ready, signals=signals)
             finally:
                 # The loop first: a fetch that ends because the daemon stops must not fail its
-                # task. Both under the handlers: a second signal can't end the process in between.
+                # task. All under the handlers: a second signal can't end the process in between.
                 loop.stop()
                 commands.close()
+                https.close()
     return 0
 
 

@@ -17,6 +17,7 @@ from evalwright.drivers import registry
 from evalwright.drivers.commands import Commands
 from evalwright.drivers.fake import FakeDriver, FakeSource
 from evalwright.drivers.fixture import FixtureDriver
+from evalwright.drivers.github import GitHubDriver
 from evalwright.drivers.gitlab import GitLabDriver
 from evalwright.drivers.registry import DRIVERS, drivers, find
 
@@ -87,9 +88,29 @@ def test_the_only_registered_driver_serves_the_committed_fixtures():
     assert driver.probe("fixture://mr-none-check").ok is True
 
 
-def test_the_default_config_has_the_registered_drivers(tmp_path):
+GITHUB_URL = "https://github.com/fox-team/brown-fox/pull/7"
+
+
+def _https() -> Commands:
+    return Commands({}, transport="https")
+
+
+def test_a_config_without_hosts_has_the_registered_drivers(tmp_path):
+    (tmp_path / "config.yaml").write_text("drivers: { github: { hosts: [] } }")
     assert drivers(load(tmp_path)) is DRIVERS
-    assert drivers(load(tmp_path), Commands({})) is DRIVERS
+    assert drivers(load(tmp_path), Commands({}), _https()) is DRIVERS
+
+
+def test_the_default_config_has_a_driver_for_github_after_the_registered_ones(tmp_path):
+    *others, github = drivers(load(tmp_path), https=_https())
+    assert tuple(others) == DRIVERS
+    assert isinstance(github, GitHubDriver)
+    assert find([*others, github], GITHUB_URL) is github
+
+
+def test_github_hosts_without_https_are_an_error(tmp_path):
+    with pytest.raises(ValueError, match="needs https"):
+        drivers(load(tmp_path), Commands({}))
 
 
 def _gitlab_config(home: Path, gitlab: str) -> Config:
@@ -101,8 +122,9 @@ def _gitlab_config(home: Path, gitlab: str) -> Config:
 @pytest.mark.parametrize("cli", ["", "cli: /nonexistent/glab, "], ids=["default", "other"])
 def test_the_gitlab_hosts_of_the_config_get_a_driver_after_the_others(tmp_path, cli):
     config = _gitlab_config(tmp_path, f"{{ {cli}hosts: [gitlab.example.test, code.example.test] }}")
-    *others, gitlab = drivers(config, Commands({}))
+    *others, github, gitlab = drivers(config, Commands({}), _https())
     assert tuple(others) == DRIVERS
+    assert isinstance(github, GitHubDriver)
     assert isinstance(gitlab, GitLabDriver)
     path = "fox-team/brown-fox/-/merge_requests/7"
     for host, handled in [("gitlab", True), ("code", True), ("other", False)]:
@@ -112,7 +134,7 @@ def test_the_gitlab_hosts_of_the_config_get_a_driver_after_the_others(tmp_path, 
 def test_gitlab_hosts_without_commands_are_an_error(tmp_path):
     config = _gitlab_config(tmp_path, "{ hosts: [gitlab.example.test] }")
     with pytest.raises(ValueError, match="needs commands"):
-        drivers(config)
+        drivers(config, https=_https())
 
 
 # The fixture in the package

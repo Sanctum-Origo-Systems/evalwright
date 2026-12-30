@@ -50,11 +50,24 @@ def parse(url: str, hosts: Iterable[str]) -> MergeRequestRef | None:
     # Some non-ASCII letters have an ASCII lower case, such as the Kelvin sign.
     if not any(entry.isascii() and entry.lower() == host for entry in hosts):
         return None
-    query = (match["rest"] or "").partition("#")[0].partition("?")[2]
+    try:
+        target = read_target(match["rest"] or "")
+    except ValueError:
+        return None
+    return MergeRequestRef(host, match["project"], int(match["number"]), target)
+
+
+def read_target(rest: str) -> str | None:
+    """The branch that ``?target=`` names in ``rest``, which is what follows the number in a URL.
+
+    Raises ``ValueError``, whose message holds nothing of ``rest``, for a name that isn't allowed
+    and for more than one.
+    """
+    query = rest.partition("#")[0].partition("?")[2]
     fields = [field.partition("=") for field in query.split("&")]
     targets = [value for key, _, value in fields if key == "target"]
-    if len(targets) > 1 or not all(_BRANCH.fullmatch(target) for target in targets):
-        return None
-    return MergeRequestRef(
-        host, match["project"], int(match["number"]), targets[0] if targets else None
-    )
+    if len(targets) > 1:
+        raise ValueError("the URL has more than one target")
+    if targets and _BRANCH.fullmatch(targets[0]) is None:
+        raise ValueError("the target isn't a branch name that is allowed")
+    return targets[0] if targets else None

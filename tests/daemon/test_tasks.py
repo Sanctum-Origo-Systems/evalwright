@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from drivers.git_host import HttpsHost
 from task_daemon import FIXTURE_URL, FIXTURES, NOW, fixture_driver, serve
 
 from evalwright.config.load import load
@@ -401,7 +402,8 @@ def _serve_gitlab(home, hosts=(GITLAB,), **config):
     """Serve on ``home`` with the drivers of a config that has these GitLab hosts."""
     config = {"drivers": {"gitlab": {"hosts": list(hosts)}}} | config
     (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")  # JSON is YAML too
-    return serve(home, drivers=registry.drivers(load(home), Commands(os.environ)))
+    https = Commands(os.environ, transport="https")
+    return serve(home, drivers=registry.drivers(load(home), Commands(os.environ), https))
 
 
 HOST_RULE = {"id": "ours", "match": {"host": GITLAB}, "label": "work_confidential"}
@@ -447,11 +449,72 @@ def test_a_source_that_no_driver_handles_has_one_fixed_message(short_tmp, starte
         assert response["error"] == {
             "code": INVALID_PARAMS,
             "message": "no driver handles the source: use fixture://<name>, "
-            "or the URL of a merge request on a host in drivers.gitlab.hosts",
+            "the URL of a pull request on github.com, "
+            "or of a merge request on a host in drivers.gitlab.hosts",
         }
         _assert_nothing_added(daemon)
         assert daemon.audit() == []
     assert started == []
+
+
+# A pull request on GitHub
+
+
+PULL_URL = "https://github.com/fox-team/brown-fox/pull/7"
+
+
+@pytest.fixture
+def github(tmp_path):
+    """The stand-in for github.com, with the pull request of ``PULL_URL``."""
+    host = HttpsHost(tmp_path / "host")
+    host.pull_request("fox-team/brown-fox")
+    return host
+
+
+def _serve_github(home, github):
+    https = Commands(github.environ, poll_s=0.01, transport="https")
+    return serve(home, drivers=registry.drivers(load(home), https=https))
+
+
+def test_a_pull_request_is_public_after_a_probe_and_a_proof(short_tmp, github):
+    with _serve_github(short_tmp, github) as daemon:
+        result = daemon.call("task.add", **MR | {"source": f"{PULL_URL}/files"})["result"]
+        _assert_labelled(daemon, result, "public", "proof:public")
+        assert _rows(daemon, "SELECT source, source_key FROM tasks") == [(PULL_URL, PULL_URL)]
+    probe, proof = github.calls
+    assert "--symref" in probe.args
+    assert proof.args[-3:] == ["ls-remote", "--heads", github.url("fox-team/brown-fox")]
+
+
+@pytest.mark.parametrize("label", ["work_confidential", "private"])
+def test_with_a_host_rule_a_pull_request_is_only_probed(short_tmp, github, label):
+    _write_rules(short_tmp, ("ours", {"host": "GitHub.com"}, label))
+    with _serve_github(short_tmp, github) as daemon:
+        result = daemon.call("task.add", **MR | {"source": PULL_URL})["result"]
+        _assert_labelled(daemon, result, label, "ours")
+    (probe,) = github.calls
+    assert "--symref" in probe.args
+
+
+@pytest.mark.parametrize("rules", [[], [("ours", {"host": "github.com"}, "private")]], ids=len)
+def test_a_pull_request_that_cannot_be_read_adds_nothing(short_tmp, github, rules):
+    _write_rules(short_tmp, *rules)
+    with _serve_github(short_tmp, github) as daemon:
+        response = daemon.call("task.add", **MR | {"source": PULL_URL.replace("/7", "/8")})
+        assert response["error"] == {
+            "code": INVALID_PARAMS,
+            "message": "the pull request can't be read: no such pull request",
+        }
+        _assert_nothing_added(daemon)
+        assert daemon.audit() == []
+    assert github.asks == ["ls-remote"]
+
+
+def test_invalid_params_are_refused_before_github_is_asked(short_tmp, github):
+    with _serve_github(short_tmp, github) as daemon:
+        response = daemon.call("task.add", **MR | {"source": PULL_URL, "text": 7})
+        assert response["error"]["code"] == INVALID_PARAMS
+    assert github.calls == []
 
 
 # A task that is refused

@@ -157,6 +157,12 @@ def _bare_host(value: object, path: str, *, glob: bool = False) -> None:
         raise _refuse(path, f"must have only letters, digits, '.', '-', '_'{also}: {right}")
 
 
+def _github_host(value: object, path: str) -> None:
+    if not isinstance(value, str) or value.lower() != "github.com":
+        problem = "must be github.com: a pull request on another host can't be proven public"
+        raise _refuse(path, problem)
+
+
 def _any(value: object, path: str) -> None:
     """Any value, for a key that is checked elsewhere."""
 
@@ -238,7 +244,7 @@ _document = _mapping(
         ),
         "drivers": _mapping(
             {
-                "github": _mapping({"cli": _string, "hosts": _list_of(_string)}),
+                "github": _mapping({"cli": _string, "hosts": _list_of(_github_host)}),
                 "gitlab": _mapping({"cli": _string, "hosts": _list_of(_bare_host)}),
             }
         ),

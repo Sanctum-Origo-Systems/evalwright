@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from evalwright.core.clock import Clock
 from evalwright.core.types import Check, FetchResult
@@ -14,7 +14,7 @@ from evalwright.drivers.base import Visibility, refuse
 from evalwright.drivers.commands import Budget, CommandError, Commands
 from evalwright.drivers.gitlab_diff import read_diff
 from evalwright.drivers.gitlab_repos import fetch_files, read_history, scratch
-from evalwright.drivers.gitlab_url import MergeRequestRef, parse
+from evalwright.drivers.gitlab_url import parse
 from evalwright.drivers.snapshot import write_snapshot
 from evalwright.worker.folders import SOURCE_FOLDER
 
@@ -35,7 +35,23 @@ _NOT_IN_A_REF = re.compile(rb"[\x00-\x20\x7f]")  # git allows none of these in a
 _HIDDEN = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 _NOT_HANDLED = "use the URL of a merge request on a host in drivers.gitlab.hosts"
-_BAD_BRANCH = "the name of the target branch can't be used here"
+BAD_BRANCH = "the name of the target branch can't be used here"
+
+
+class ChangeRef(Protocol):
+    """One merge or pull request, as ``MergeRequestRef`` describes it."""
+
+    @property
+    def canonical(self) -> str: ...
+
+    @property
+    def remote(self) -> str: ...
+
+    @property
+    def head_ref(self) -> str: ...
+
+    @property
+    def target(self) -> str | None: ...
 
 
 @dataclass(frozen=True)
@@ -62,7 +78,7 @@ class UnusableBranch(MissingRef):
         super().__init__("target")
 
 
-def read_revisions(commands: Commands, ref: MergeRequestRef, budget: Budget) -> Revisions:
+def read_revisions(commands: Commands, ref: ChangeRef, budget: Budget) -> Revisions:
     """List the refs of the project once. Raises ``CommandError`` or ``MissingRef``.
 
     If both refs are missing, as in an empty repository, ``target`` is the one named. A default
@@ -112,8 +128,11 @@ def _missing_hint(error: MissingRef) -> str:
     return "no such target branch: name it with --target"
 
 
-def _failure(error: CommandError, host: str) -> tuple[str, str]:
-    """The check and the hint for a command that failed during a fetch."""
+def fetch_failure(error: CommandError, unreadable: str) -> tuple[str, str]:
+    """The check and the hint for a command that failed during a fetch.
+
+    ``unreadable`` is the hint if no limit was passed: then git couldn't read the source.
+    """
     match error.kind:
         case "timeout":
             return "fetch_timeout", f"the fetch took over {_FETCH_SECONDS} s: try again"
@@ -121,8 +140,7 @@ def _failure(error: CommandError, host: str) -> tuple[str, str]:
             return "fetch_too_large", "the repository is over 1 GiB"
         case "memory":
             return "fetch_too_large", "git needs too much memory for this repository"
-    login = f"check your login with: ssh -T git@{host}"
-    return _FETCH, f"git couldn't read the merge request: {login}"
+    return _FETCH, unreadable
 
 
 class GitLabDriver:
@@ -177,10 +195,7 @@ class GitLabDriver:
         return "unknown"
 
     def fetch(self, url: str, dest: Path) -> FetchResult:
-        """Write the merge request into the folder ``dest``, all of it from one head commit.
-
-        The folder above ``dest`` is the task's. It holds the scratch repositories meanwhile.
-        ``meta.json`` is written last: without it, what is there is incomplete.
+        """Write the merge request into the folder ``dest``, as ``fetch_change`` says.
 
         Raises ``PREFLIGHT_FAILED``, or ``OSError`` if something can't be written or removed.
         """
@@ -188,42 +203,50 @@ class GitLabDriver:
         if ref is None:
             refuse(_FETCH, _NOT_HANDLED)
         try:
-            return self._fetch(ref, dest)
+            return fetch_change(self._commands, self._clock, ref, dest)
         except UnusableBranch:
-            refuse(_FETCH, _BAD_BRANCH)
+            refuse(_FETCH, BAD_BRANCH)
         except MissingRef as error:
             refuse(_FETCH, _missing_hint(error))
         except CommandError as error:
-            refuse(*_failure(error, ref.host))
+            login = f"check your login with: ssh -T git@{ref.host}"
+            refuse(*fetch_failure(error, f"git couldn't read the merge request: {login}"))
 
-    def _fetch(self, ref: MergeRequestRef, dest: Path) -> FetchResult:
-        commands, task_dir = self._commands, dest.parent
-        result = FetchResult(dest / "meta.json", dest / "diff.patch", dest / "files")
-        budget = Budget(
-            self._clock, _FETCH_SECONDS, folder=task_dir / SOURCE_FOLDER, max_bytes=_MAX_SCRATCH
-        )
-        with scratch(task_dir, commands, budget) as repos:
-            revisions = read_revisions(commands, ref, budget)
-            head, branch = revisions.head, revisions.branch
-            if len(branch.encode("utf-8")) > _MAX_BRANCH or _HIDDEN.search(branch):
-                raise UnusableBranch
-            history = read_history(commands, ref.remote, revisions, repos.commits, budget)
-            fetch_files(commands, ref.remote, history.base, head, repos.files, budget)
-            diff = read_diff(commands, repos.files, history.base, head, budget)
-            write_snapshot(commands, repos.files, head, result.files, budget)
-        meta = {
-            "schema": "meta.v1",
-            "source": ref.canonical,
-            "title": "",  # git doesn't have it
-            "body": history.messages,
-            "base": branch,
-            "head": head,
-            "changed": list(diff.changed),
-        }
-        _write_new(result.diff, diff.patch)
-        text = json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
-        _write_new(result.meta, text.encode("utf-8"))
-        return result
+
+def fetch_change(commands: Commands, clock: Clock, ref: ChangeRef, dest: Path) -> FetchResult:
+    """Write a merge or pull request into the folder ``dest``, all of it from one head commit.
+
+    The folder above ``dest`` is the task's. It holds the scratch repositories meanwhile.
+    ``meta.json`` is written last: without it, what is there is incomplete.
+
+    Raises ``MissingRef``, ``CommandError``, ``PREFLIGHT_FAILED`` for what was read but is refused,
+    or ``OSError`` if something can't be written or removed.
+    """
+    task_dir = dest.parent
+    result = FetchResult(dest / "meta.json", dest / "diff.patch", dest / "files")
+    budget = Budget(clock, _FETCH_SECONDS, folder=task_dir / SOURCE_FOLDER, max_bytes=_MAX_SCRATCH)
+    with scratch(task_dir, commands, budget) as repos:
+        revisions = read_revisions(commands, ref, budget)
+        head, branch = revisions.head, revisions.branch
+        if len(branch.encode("utf-8")) > _MAX_BRANCH or _HIDDEN.search(branch):
+            raise UnusableBranch
+        history = read_history(commands, ref.remote, revisions, repos.commits, budget)
+        fetch_files(commands, ref.remote, history.base, head, repos.files, budget)
+        diff = read_diff(commands, repos.files, history.base, head, budget)
+        write_snapshot(commands, repos.files, head, result.files, budget)
+    meta = {
+        "schema": "meta.v1",
+        "source": ref.canonical,
+        "title": "",  # git doesn't have it
+        "body": history.messages,
+        "base": branch,
+        "head": head,
+        "changed": list(diff.changed),
+    }
+    _write_new(result.diff, diff.patch)
+    text = json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+    _write_new(result.meta, text.encode("utf-8"))
+    return result
 
 
 def _write_new(path: Path, content: bytes) -> None:
