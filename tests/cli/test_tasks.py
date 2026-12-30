@@ -570,7 +570,10 @@ def test_show_prints_no_decision_for_any_other_task(short_tmp, daemon, run, stat
 
 @pytest.mark.parametrize(
     ("gate", "decide"),
-    [("open", "then decide"), ("tampered", "the decision has to be made again")],
+    [
+        ("open", "then accept or reject this review draft"),
+        ("tampered", "the decision has to be made again"),
+    ],
 )
 def test_show_ends_with_how_to_decide_on_a_waiting_task(short_tmp, daemon, run, gate, decide):
     _insert_ended_task(daemon, 40, state="waiting_gate", gate=gate)
@@ -580,6 +583,19 @@ def test_show_ends_with_how_to_decide_on_a_waiting_task(short_tmp, daemon, run, 
         f"read the files in {short_tmp}/tasks/40/artifacts/",
         f"{decide}: evalwright approve 40 or evalwright reject 40",
     ]
+
+
+def test_show_of_a_merge_request_ends_with_a_decision_on_the_draft(short_tmp, run):
+    url = "https://gitlab.example.com/group/project/-/merge_requests/1"
+    result = _shown_task(source=url, state="waiting_gate", gate_status="open")
+    with fake_daemon(short_tmp / "evalwright.sock", saying(_response(result=result))):
+        code, out, err = run("show", "1", "--home", short_tmp)
+    assert (code, err) == (0, "")
+    lines = out.splitlines()
+    assert f"  source: {url}" in lines
+    assert lines[-1] == (
+        "then accept or reject this review draft: evalwright approve 1 or evalwright reject 1"
+    )
 
 
 @pytest.mark.parametrize(

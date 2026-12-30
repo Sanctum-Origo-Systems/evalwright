@@ -80,8 +80,10 @@ use that path in step 4.
    stop.
 
 7. **Decide.** `gates` lists the tasks that wait for you. Read the draft in
-   `~/evalwright/tasks/1/artifacts/review.md`, then approve or reject it. Both ask for the
-   passphrase, or on macOS for access to the keychain, and neither posts anything.
+   `~/evalwright/tasks/1/artifacts/review.md`, then accept the draft with `approve` or turn
+   it down with `reject`. This is about the draft only: neither approves or rejects the merge
+   request, and neither posts anything. Both ask for the passphrase, or on macOS for access to the
+   keychain.
 
    ```sh
    evalwright gates
