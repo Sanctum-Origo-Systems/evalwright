@@ -2,9 +2,10 @@
 
 A local agent runtime that drafts code reviews and leaves every decision to you.
 
-> **Status: pre-alpha.** It installs from a checkout, reviews a merge request with Claude Code and
-> takes your signed decision on the draft: see [First run](#first-run). Interfaces may still change.
-> Not there yet: research and plan tasks, and the eval command.
+> **Status: 0.1, the first version.** It installs from a checkout, reviews a GitLab merge request or
+> a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
+> [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, and
+> the commands `eval` and `reset`.
 
 ## What it is
 
@@ -218,9 +219,8 @@ after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
 | `PREFLIGHT_FAILED` | A check before the run failed, such as the login to the host. Not retried. | Do what `fail_reason` says, then add the task again. |
 | `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
 | `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
-| `error`, and no `error_code` | Claude Code ended with an error, for example because your login is missing. Retried, except at its limit of turns. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. If it says `Not logged in`, run `claude auth login`. |
-| `harness_exit` | Claude Code ended with an error. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
-| `provider_error: 400` | The model's provider refused the call, here with the HTTP status 400. Retried. | 401, 403 or no number: sign in again. 400 or 404: check `ANTHROPIC_MODEL`. 429 or 5xx: wait for the retry. |
+| `harness_exit`, or `error` and no `error_code` | Claude Code ended with an error that has no code. Retried, except at its limit of turns. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
+| `provider_error: 400` | The model's provider refused the call, here with the HTTP status 400. Retried. | 401, 403 or no number: sign in again, with `claude auth login` or to your cloud provider. 400 or 404: check `ANTHROPIC_MODEL`. 429 or 5xx: wait for the retry. |
 | `artifact_unsafe` | A draft file was a link, not a regular file or over 1 MiB, so it wasn't kept. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `timeout` | The run was stopped at the time limit, 45 minutes by default. Not retried. | Add the task again. If that fails too, the change may be too large for one review. |
 | `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look for an error in the daemon's terminal: `evalwright --debug daemon --foreground` shows its cause. `~/evalwright/logs/daemon.log` has the times when the daemon started and stopped. |

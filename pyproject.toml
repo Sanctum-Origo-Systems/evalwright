@@ -1,7 +1,7 @@
 [project]
 name = "evalwright"
-version = "0.0.1"
-description = "A local agent runtime with built-in evals."
+version = "0.1.0"
+description = "A local agent runtime that drafts code reviews and leaves every decision to you."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
