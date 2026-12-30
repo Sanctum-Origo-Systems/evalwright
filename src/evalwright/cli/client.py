@@ -13,6 +13,8 @@ from evalwright.config.schema import ConfigError
 from evalwright.core.errors import ErrorCode, EvalwrightError
 
 DEFAULT_HOME = "~/evalwright"
+HOME_VARIABLE = "EVALWRIGHT_HOME"
+"""Names the home if ``--home`` isn't given. Only ``main`` reads it, never ``call``."""
 
 MAX_ANSWER_BYTES = 16 * 1_048_576
 """The longest answer line, counting its newline."""
@@ -116,7 +118,7 @@ def _exchange(path: Path, request: bytes, timeout: float | None) -> bytes:
         except (FileNotFoundError, ConnectionRefusedError) as error:
             raise DaemonNotRunningError(
                 f"no daemon is running on {path}: "
-                "start one with evalwright daemon --foreground and the same --home"
+                "start one with evalwright daemon --foreground and the same home"
             ) from error
         except OSError as error:
             raise ClientError(

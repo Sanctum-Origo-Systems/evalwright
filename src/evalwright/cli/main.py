@@ -37,6 +37,7 @@ from evalwright.classes.loader import class_names, class_spec
 from evalwright.cli import clean, doctor, gates, tasks
 from evalwright.cli.client import (
     DEFAULT_HOME,
+    HOME_VARIABLE,
     ClientError,
     DaemonNotRunningError,
     call,
@@ -363,7 +364,7 @@ def _check_daemon(
     if difference is not None:
         raise SelfTestError(
             f"the running daemon has {difference}, so the result would not count: stop it, "
-            "then start evalwright daemon --foreground with the same --home"
+            "then start evalwright daemon --foreground with the same home"
         )
 
 
@@ -660,6 +661,22 @@ def _home(text: str) -> Path:
     return Path(os.path.expanduser(text)).absolute()
 
 
+def _home_not_given(environ: Mapping[str, str]) -> Path:
+    """The home without ``--home``: the one that ``HOME_VARIABLE`` names, or else the default.
+
+    Raises ``_UsageError`` if the value is wrong. With the default, the command would silently use
+    another home, and a relative path would be another one in each folder.
+    """
+    text = environ.get(HOME_VARIABLE)
+    if text is None:
+        return _home(DEFAULT_HOME)
+    if text.startswith("~/"):  # a shell leaves it as it is inside quotes
+        text = os.path.expanduser(text)
+    if not os.path.isabs(text):
+        raise _UsageError(f"{HOME_VARIABLE} is empty or not an absolute path: correct or unset it")
+    return Path(text)
+
+
 def _cmd_launch(args: argparse.Namespace) -> int:
     return launch(args.pgid_file, args.child_argv)
 
@@ -722,10 +739,10 @@ def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
     )
     parser.add_argument(
         "--home",
-        type=_home,  # argparse applies it to the default too
-        default=DEFAULT_HOME if top else argparse.SUPPRESS,
+        type=_home,
+        default=None if top else argparse.SUPPRESS,  # for None, main() calls _home_not_given()
         metavar="<path>",
-        help="the evalwright home folder (default: ~/evalwright)",
+        help=f"the evalwright home folder (default: {HOME_VARIABLE}, or else {DEFAULT_HOME})",
     )
 
 
@@ -826,6 +843,8 @@ def main(
     args.which = which
     args.run = run
     try:
+        if args.home is None:
+            args.home = _home_not_given(os.environ)
         return args.func(args)
     # Every failure is one line; --debug adds the stack trace.
     except (Exception, KeyboardInterrupt) as error:

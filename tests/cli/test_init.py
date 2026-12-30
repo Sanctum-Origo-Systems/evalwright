@@ -618,10 +618,9 @@ def test_global_flags_parse_alike_before_and_after_the_command(command):
 
 
 @pytest.mark.parametrize("command", ["init", "version"])
-def test_global_flags_not_given(command, short_tmp, monkeypatch):
-    monkeypatch.setenv("HOME", str(short_tmp))
+def test_global_flags_not_given(command):
     args = build_parser().parse_args([command])
-    assert (args.home, args.debug, args.json) == (short_tmp / "evalwright", False, False)
+    assert (args.home, args.debug, args.json) == (None, False, False)
 
 
 def test_version_json_with_every_flag_around_it(capsys):
@@ -657,3 +656,83 @@ def test_an_empty_home_is_a_usage_error(short_tmp, monkeypatch, capsys):
         main(["--home", "", "init"])
     assert exc.value.code == 2
     assert list(short_tmp.iterdir()) == []
+
+
+# The home that EVALWRIGHT_HOME names
+
+WRONG_HOMES = ["", "rel/home", "./x", "~nobody-here/x"]
+WRONG_HOME_LINE = (
+    "evalwright: EVALWRIGHT_HOME is empty or not an absolute path: correct or unset it\n"
+)
+
+
+@pytest.fixture
+def user_home(short_tmp, monkeypatch):
+    """An empty folder that is the user's home and the current folder."""
+    folder = short_tmp / "user"
+    folder.mkdir()
+    monkeypatch.setenv("HOME", str(folder))
+    monkeypatch.chdir(folder)
+    return folder
+
+
+@pytest.mark.parametrize("command", ["status", "init", "doctor"])
+@pytest.mark.parametrize(
+    ("variable", "flag", "expected"),
+    [
+        ("{tmp}/v", None, "v"),
+        (None, "{tmp}/f", "f"),
+        ("{tmp}/v", "{tmp}/f", "f"),
+        (None, None, "user/evalwright"),
+        ("~/.evalwright", None, "user/.evalwright"),
+        *((wrong, "{tmp}/f", "f") for wrong in WRONG_HOMES),
+    ],
+    ids=["variable", "flag", "both", "neither", "tilde", *(f"flag, {x!r}" for x in WRONG_HOMES)],
+)
+def test_the_flag_comes_before_the_variable_and_that_before_the_default(
+    short_tmp, user_home, monkeypatch, capsys, command, variable, flag, expected
+):
+    home = short_tmp / expected
+    if variable is not None:
+        monkeypatch.setenv("EVALWRIGHT_HOME", variable.format(tmp=short_tmp))
+    flags = [] if flag is None else ["--home", flag.format(tmp=short_tmp)]
+    if command == "status":
+        assert _main(*flags, "status") == 3
+        assert f"no daemon is running on {home}/evalwright.sock: " in _error(capsys)
+        assert [*short_tmp.rglob("*")] == [user_home]
+    elif command == "init":
+        assert _main(*flags, "init") == 0
+        assert [*short_tmp.rglob("config.yaml")] == [home / "config.yaml"]
+        assert capsys.readouterr().out.splitlines()[0] == f"{home}: created"
+    else:
+        home.mkdir(mode=0o700)  # the only home there is, so the check fails for any other
+        assert _main(*flags, "doctor", "--only", "home_mode") == 0
+        assert capsys.readouterr() == ("PASS home_mode\n", "")
+
+
+@pytest.mark.parametrize("value", WRONG_HOMES)
+@pytest.mark.parametrize(
+    "argv", [["status"], ["init"], ["doctor"], ["daemon", "--foreground"]], ids=lambda x: x[0]
+)
+def test_a_wrong_value_of_the_variable_is_a_usage_error(
+    short_tmp, user_home, monkeypatch, capsys, argv, value
+):
+    monkeypatch.setenv("EVALWRIGHT_HOME", value)
+    tty, claude = _user(), FakeClaude()
+    assert _main(*argv, tty=tty, claude=claude) == 2
+    assert capsys.readouterr() == ("", WRONG_HOME_LINE)
+    assert (tty.prompts, claude.calls) == (0, 0)
+    assert [*short_tmp.rglob("*")] == [user_home]
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["status", "--help"]], ids=["top", "command"])
+@pytest.mark.parametrize("value", [*WRONG_HOMES, "/x/h"])
+def test_help_works_with_any_value_and_names_the_variable(monkeypatch, capsys, argv, value):
+    monkeypatch.setenv("EVALWRIGHT_HOME", value)
+    monkeypatch.setenv("COLUMNS", "200")  # so that no text is wrapped
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 0
+    out, err = capsys.readouterr()
+    assert "the evalwright home folder (default: EVALWRIGHT_HOME, or else ~/evalwright)\n" in out
+    assert err == ""
