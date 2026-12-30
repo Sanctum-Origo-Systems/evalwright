@@ -374,9 +374,10 @@ def test_signing_key_fails_without_a_key_store(tmp_path):
     assert "config" in hint
 
 
-def test_sweep_job_is_skipped_until_phase_4(tmp_path):
-    result = checks.sweep_job(_ctx(tmp_path))
-    assert "Phase 4" in _not_passed(result, "sweep_job", Status.SKIP)
+def test_sweep_job_is_skipped_and_says_who_sweeps(tmp_path):
+    hint = _not_passed(checks.sweep_job(_ctx(tmp_path)), "sweep_job", Status.SKIP)
+    assert "the daemon runs the daily sweep" in hint
+    assert "logs/daemon.log" in hint
 
 
 @pytest.mark.parametrize("name", ["uv", "source_tools"])

@@ -272,7 +272,9 @@ def _ask_daemon(ctx: DoctorContext, name: str) -> _Outcome:
 
 @as_check
 def sweep_job(ctx: DoctorContext) -> _Outcome:
-    return Status.SKIP, "not checked: the daily sweep job comes with Phase 4"
+    return Status.SKIP, (
+        "not checked: the daemon runs the daily sweep, and logs/daemon.log says if it failed"
+    )
 
 
 @as_check

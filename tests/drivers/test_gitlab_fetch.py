@@ -37,7 +37,7 @@ NO_HEAD = (
     "fetch_source",
     "no such merge request, or it was closed or merged over 14 days ago",
 )
-NO_TARGET = ("fetch_source", "no such target branch: name it with --target")
+NO_TARGET = ("fetch_source", "no such target branch: name it with ?target=<branch> in the URL")
 BAD_BRANCH = ("fetch_source", "the name of the target branch can't be used here")
 NOT_HANDLED = (
     "fetch_source",
@@ -45,11 +45,11 @@ NOT_HANDLED = (
 )
 EMPTY = (
     "diff_empty",
-    "the merge request changes nothing against its target branch: name another one with --target",
+    "nothing changes against the target branch: name another one with ?target=<branch> in the URL",
 )
 NO_MERGE_BASE = (
     "no_merge_base",
-    "the merge request and its target branch share no commit: name the right one with --target",
+    "no shared commit with the target branch: name the right one with ?target=<branch> in the URL",
 )
 
 type Files = dict[str, bytes | tuple[str, bytes]]  # content, or mode and content

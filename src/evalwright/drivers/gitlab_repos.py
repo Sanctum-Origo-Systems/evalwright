@@ -24,7 +24,7 @@ _MAX_SHA_LINE = 100
 _CHUNK = 1 << 16
 
 _NO_MERGE_BASE = (
-    "the merge request and its target branch share no commit: name the right one with --target"
+    "no shared commit with the target branch: name the right one with ?target=<branch> in the URL"
 )
 
 

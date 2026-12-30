@@ -91,7 +91,7 @@ def parse(url: str) -> PullRequestRef | None:
 def _missing_hint(error: MissingRef) -> str:
     if error.what == "head":
         return "no such pull request"
-    return "no such target branch: name it with --target"
+    return "no such target branch: name it with ?target=<branch> in the URL"
 
 
 class GitHubDriver:

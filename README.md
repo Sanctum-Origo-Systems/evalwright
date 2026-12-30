@@ -59,11 +59,13 @@ use that path in step 4.
    CLAUDE_CONFIG_DIR=~/evalwright/selftest/config claude auth login
    ```
 
-5. **Run the self-test.** It checks that Claude Code stays confined, in up to 18 short runs that cost
-   money or use your quota. Repeat it after each update of Claude Code. It has passed if every
-   check says `held`.
+5. **Run the self-test.** The first command only checks the setup and costs nothing: correct what it
+   says `FAIL` for. The second one is the self-test. It checks that Claude Code stays confined, in up
+   to 18 short runs that cost money or use your quota. Repeat it after each update of Claude Code. It
+   has passed if every check says `held`.
 
    ```sh
+   evalwright doctor
    evalwright doctor --live
    ```
 
@@ -176,16 +178,30 @@ start, without a question. The rules are in [Retention](SPEC.md#retention).
 While no task is running, `cache/` loses its oldest entries if it is over `cache_cap_gb`. If all
 these files together are over `total_cap_gb`, nothing more is deleted, but the daemon's log says so.
 
+### Update and uninstall
+
+To update, run this in the checkout, then restart the daemon. Until then it starts no more tasks.
+
+```sh
+git pull
+uv tool install --python 3.13 .
+```
+
+To uninstall, stop the daemon and run `uv tool uninstall evalwright`. The home folder stays until you
+delete it, with your tasks and the key that signs your decisions. On macOS the key is the item
+`evalwright` in the login keychain, and stays there too.
+
 ### If the self-test fails
 
-If it says `no answer from the model`, it stopped at the first run that got none. What to check:
+If it says `no answer from the model`, it stopped at the first run that got none. To see the model's
+own error, run `evalwright --debug doctor --live`, which stops there too. What to check:
 
 - **The login has expired.** Sign in to the profile that is in the endpoint's `env`, which may not be
   the one that your terminal uses.
 - **A fresh login doesn't help.** Look in your provider's own credentials file for a section with the
   same name as the profile. With some providers, old keys there win over the login.
 - **The model is refused.** Set `ANTHROPIC_MODEL` in the endpoint's `env`.
-- **To see the error itself,** make one small call with the same variables:
+- **`--debug` shows no error text.** Make one small call with the same variables:
   `claude -p "Reply with ok" --max-turns 1 --setting-sources "" --tools Read`.
 
 If `claude` on your PATH is a launcher and not Claude Code itself, read
@@ -203,9 +219,10 @@ after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
 | `PREFLIGHT_FAILED` | A check before the run failed, such as the login to the host. Not retried. | Do what `fail_reason` says, then add the task again. |
 | `TRAJECTORY_INCOMPLETE` | Claude Code ended without a final result, or the source files couldn't be read. Retried. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. |
 | `gate_request` | The run ended without a draft to decide on. A review that is missing or malformed says `review_schema` instead. Retried. | Wait for the retry. If all of them fail, add the task again. |
+| `error`, and no `error_code` | Claude Code ended with an error, for example because your login is missing. Retried, except at its limit of turns. | Look for its error at the end of `~/evalwright/tasks/<id>/run/harness.jsonl`. If it says `Not logged in`, run `claude auth login`. |
 | `artifact_unsafe` | A draft file was a link, not a regular file or over 1 MiB, so it wasn't kept. Retried. | Wait for the retry. If all of them fail, add the task again. |
 | `timeout` | The run was stopped at the time limit, 45 minutes by default. Not retried. | Add the task again. If that fails too, the change may be too large for one review. |
-| `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look for an error in the daemon's terminal. `~/evalwright/logs/daemon.log` has the times when the daemon started and stopped. |
+| `worker_lost` | The process that ran the task is gone, for example because the daemon was stopped. Retried. | Keep the daemon running. If it happens again, look for an error in the daemon's terminal: `evalwright --debug daemon --foreground` shows its cause. `~/evalwright/logs/daemon.log` has the times when the daemon started and stopped. |
 
 All codes are in [Error codes](SPEC.md#error-codes), and the rules for a retry in
 [Leases, retries and caps](SPEC.md#leases-retries-and-caps). `evalwright doctor` without `--live`

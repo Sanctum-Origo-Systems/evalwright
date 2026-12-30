@@ -21,7 +21,7 @@ _MAX_PATCH = 5 * 1024 * 1024
 _MAX_LISTING = 10 * 1024 * 1024
 
 _EMPTY = (
-    "the merge request changes nothing against its target branch: name another one with --target"
+    "nothing changes against the target branch: name another one with ?target=<branch> in the URL"
 )
 _TOO_MANY_FILES = "over 1,000 changed files: is the target branch right?"
 _TOO_MANY_BYTES = "over 5 MiB of changes: is the target branch right?"
