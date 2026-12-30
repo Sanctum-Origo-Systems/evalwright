@@ -66,6 +66,9 @@ class StreamTrajectory(Trajectory):
     complete: int  # 0 when the stream has no final `result` event, else 1
     caps_hit: Literal["turns"] | None  # "turns" means the turn cap, whatever the exit code
     hooks: Mapping[str, tuple[Mapping[str, object], ...]]  # call ID -> the call's hook lines
+    # `provider_error`, or `provider_error_<HTTP status>`, if the run ended because the model's
+    # provider refused the call. It never has any of the harness's own text.
+    provider_error: str | None = None
 
     @property
     def error_code(self) -> ErrorCode | None:
@@ -123,7 +126,14 @@ def to_trajectory(
     lines = add_retries(lines, calls)
     summary = summarize(lines, calls, source="claude_stream", complete=complete)
     hooks = _join(hook_lines, index)
-    return StreamTrajectory(tuple(lines), complete, summary["caps_hit"], hooks, summary=summary)
+    return StreamTrajectory(
+        tuple(lines),
+        complete,
+        summary["caps_hit"],
+        hooks,
+        provider_error=_provider_error(events),
+        summary=summary,
+    )
 
 
 def read_usage(harness_jsonl: Path, harness_version: str) -> Usage:
@@ -197,10 +207,30 @@ def _last(events: list[_Line], kind: str, subtype: str | None = None) -> _Line |
     return None
 
 
+def _provider_error(events: list[_Line]) -> str | None:
+    """The ``provider_error`` of the run with these events.
+
+    Without a status, the last ``assistant`` event has to say that there was an error. A status
+    that is there but isn't an HTTP status says nothing.
+    """
+    result = _final_result(events)
+    if result is None or result.get("is_error") is not True:
+        return None
+    status = result.get("api_error_status")
+    if _is_http_status(status):
+        return f"provider_error_{status}"
+    failed = (_last(events, "assistant") or {}).get("error") is not None
+    return "provider_error" if status is None and failed else None
+
+
+def _is_http_status(status: object) -> bool:
+    return type(status) is int and 100 <= status <= 599
+
+
 def _cause(status: object, category: object) -> str:
     """The parts that can be shown, or an empty string."""
     parts = []
-    if type(status) is int and 100 <= status <= 599:
+    if _is_http_status(status):
         parts.append(f"API error {status}")
     if isinstance(category, str) and _CATEGORY.fullmatch(category):
         parts.append(category)

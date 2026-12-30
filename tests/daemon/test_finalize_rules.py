@@ -432,6 +432,45 @@ def test_a_task_that_fails_says_why(ending, why):
     assert (result.fail_code, result.fail_reason) == (None, None)
 
 
+@pytest.mark.parametrize(
+    ("ending", "reason"),
+    [
+        ({"error_code": "provider_error"}, "provider_error"),
+        ({"error_code": "provider_error_100"}, "provider_error: 100"),
+        ({"error_code": "provider_error_400"}, "provider_error: 400"),
+        ({"error_code": "provider_error_599"}, "provider_error: 599"),
+        ({"error_code": "provider_error_400", "caps_hit": "turns"}, "turn_cap"),
+        ({"error_code": "provider_error_400", "outcome": TIMEOUT}, "wall_clock_cap"),
+        # No code of a runner's. They are read as the name of a check, or as text.
+        ({"error_code": "provider_error_99"}, "output_check: provider_error_99"),
+        ({"error_code": "provider_error_600"}, "output_check: provider_error_600"),
+        ({"error_code": "provider_error_"}, "output_check: provider_error_"),
+        ({"error_code": "other_provider_error_400"}, "output_check: other_provider_error_400"),
+        ({"error_code": "provider_error_400\n"}, "harness_exit"),
+        ({"error_code": "provider_error_400 fox"}, "harness_exit"),
+    ],
+)
+def test_a_task_that_the_provider_failed_says_so(ending, reason):
+    args = {"outcome": ERROR, "gate_artifacts": None, "attempt": 4} | ending
+
+    result = decide_finish(**real(**args))
+
+    assert result.task_state is TaskState.FAILED
+    assert (result.fail_code, result.fail_reason) == (None, reason)
+
+
+@pytest.mark.parametrize("code", ["provider_error", "provider_error_400", "provider_error_529"])
+@pytest.mark.parametrize(("attempt", "delay"), [(1, 60), (2, 300), (3, 1500)])
+def test_a_provider_error_is_retried_like_any_other_exit(code, attempt, delay):
+    args = {"outcome": ERROR, "gate_artifacts": None, "attempt": attempt}
+
+    result = decide_finish(**real(**args, error_code=code))
+
+    assert (result.task_state, result.not_before) == (TaskState.QUEUED, NOW + delay)
+    assert (result.error_code, result.fail_reason) == (code, None)
+    assert replace(result, error_code=None) == decide_finish(**real(**args))
+
+
 @pytest.mark.parametrize("attempt", [1, 2, 3, 4])
 @pytest.mark.parametrize("caps_hit", [None, "turns", "wall_clock"])
 @pytest.mark.parametrize("gate", [GATE, OUTSIDE, ()])

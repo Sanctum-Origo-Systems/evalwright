@@ -10,6 +10,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import runpy
 import signal
 import subprocess
@@ -21,6 +22,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from daemon.test_finish_routing import Served
+from selftest_agent import API_ERROR, REFUSED_BY_THE_PROVIDER
+from task_daemon import serve
 
 from evalwright.adapters import claude_code
 from evalwright.adapters.base import (
@@ -32,15 +36,16 @@ from evalwright.adapters.base import (
     Usage,
 )
 from evalwright.adapters.claude_code import ClaudeCode
-from evalwright.adapters.claude_stream import read_usage, to_trajectory
+from evalwright.adapters.claude_stream import StreamTrajectory, read_usage, to_trajectory
 from evalwright.adapters.fake import FakeHarness, FakeScript
 from evalwright.adapters.sandbox_gate import SandboxGate
-from evalwright.cli.client import ClientError, DaemonNotRunningError
+from evalwright.cli.client import ClientError, DaemonNotRunningError, call
 from evalwright.cli.launch import process_start_time
-from evalwright.cli.main import build_parser
+from evalwright.cli.main import build_parser, main
 from evalwright.config.load import Config
 from evalwright.core.clock import FakeClock
 from evalwright.core.errors import ErrorCode, EvalwrightError
+from evalwright.core.types import TaskLabel
 from evalwright.daemon.finish_params import parse_finish
 from evalwright.mcp.worker_server import server_from_env
 from evalwright.worker import folders, runner
@@ -1400,6 +1405,107 @@ def test_an_empty_summary_does_not_change_a_timeout(attempt):
     finish = attempt.run()
     assert_failed(attempt, finish, "timeout", None)
     assert (finish["trajectory"]["complete"], finish["trajectory"]["caps_hit"]) == (0, "wall_clock")
+
+
+REFUSED = "provider_error_400"
+
+
+def refused(attempt: Attempt, exit_code: int = 1, code: str | None = REFUSED, **summary) -> None:
+    """Have the harness end like ``ends``, with this ``provider_error`` in its trajectory."""
+    summary = {**SUMMARY, **summary}
+    trajectory = StreamTrajectory(
+        EVENTS, summary["complete"], summary["caps_hit"], {}, code, summary=summary
+    )
+    attempt.harness.play(exit_code=exit_code, trajectory=trajectory)
+
+
+@pytest.mark.parametrize("code", [REFUSED, "provider_error", None])
+def test_an_error_without_a_code_gets_that_of_the_provider(attempt, code):
+    refused(attempt, code=code)
+    finish = attempt.run()
+    assert_failed(attempt, finish, "error", code)
+    assert finish["trajectory"] == SUMMARY
+
+
+def test_a_killed_harness_gets_no_provider_error(attempt, monkeypatch):
+    refused(attempt)
+    monkeypatch.setattr(attempt.harness, "status", lambda handle: RunStatus("killed"))
+    assert_failed(attempt, attempt.run(), "error", None)
+
+
+def test_an_incomplete_run_keeps_its_code_after_a_provider_error(attempt):
+    refused(attempt, complete=0)
+    assert_failed(attempt, attempt.run(), "error", INCOMPLETE)
+
+
+def test_a_failed_output_check_keeps_its_code_after_a_provider_error(attempt):
+    refused(attempt, exit_code=0)
+    attempt.harness.outputs = {}
+    assert_failed(attempt, attempt.run(), "error", "review_schema")
+
+
+def test_a_timeout_and_a_cancel_get_no_provider_error(attempt):
+    never_ends(attempt, 30)
+    refused(attempt)
+    assert_failed(attempt, attempt.run(), "timeout", None)
+    attempt.next()
+    cancelled_later(attempt)
+    assert_failed(attempt, attempt.run(), "cancelled", None)
+
+
+def test_a_task_that_the_provider_refuses_says_so_and_nothing_more(short_tmp, capfd, caplog):
+    """From the harness's stream, over a real daemon, to ``evalwright show``."""
+    caplog.set_level(0)
+    attempt = Attempt(short_tmp)
+    with serve(short_tmp) as daemon:
+        served = Served(daemon)
+        attempt.clock = served.clock
+        attempt.client = SimpleNamespace(call=partial(call, home=short_tmp, timeout=30))
+        lines = tuple(map(json.dumps, REFUSED_BY_THE_PROVIDER))
+        attempt.harness.play(clock=served.clock, duration_s=0, exit_code=1, lines=lines)
+        attempt.harness.trajectory = lambda handle: to_trajectory(
+            handle.task_dir / "run/harness.jsonl", handle.task_dir / "run/hooks.jsonl"
+        )
+        task_id = served.store.insert_task(
+            owner="user",
+            class_="mr_review",
+            template="mr",
+            spec_path="spec.md",
+            spec_sha256="a" * 64,
+            label=TaskLabel.PRIVATE,
+        )
+        for delay_s in (60, 300, 1500, None):
+            served.scheduler.tick()
+            spawned = served.spawner.spawns[-1]
+            attempt.change(
+                attempt_id=spawned.attempt.id,
+                n=spawned.attempt.n,
+                runner_token=spawned.runner_token,
+                run_spec=dataclasses.replace(
+                    attempt.ctx.run_spec, evidence_dir=Path(spawned.attempt.evidence_dir)
+                ),
+            )
+            attempt.run_only()
+            now = served.clock.now()
+            [(state, not_before)] = served.conn.execute("SELECT state, not_before FROM tasks")
+            if delay_s is not None:
+                assert (state, not_before) == ("queued", now + delay_s)
+                served.clock.advance(delay_s)
+        assert state == "failed"
+        assert len(served.spawner.spawns) == 4
+        assert main(["show", str(task_id), "--home", str(short_tmp)]) == 0
+        rows = [*served.work().values(), served.audit()]
+
+    out, err = capfd.readouterr()
+    shown = out.splitlines()
+    assert "  fail_reason: provider_error: 400" in shown
+    assert shown.count("  error_code: provider_error_400") == 4
+    account = re.search(r"\d{12}", API_ERROR)[0]
+    for text in (API_ERROR, account):
+        assert text not in repr(rows)
+        assert text not in out + err + caplog.text
+        found = [name for name, data in tree(short_tmp).items() if text.encode() in (data or b"")]
+        assert found == ["tasks/7/run/harness.jsonl"]  # the harness's own
 
 
 def imported(module: Path) -> set[str]:
