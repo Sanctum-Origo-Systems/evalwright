@@ -54,6 +54,12 @@ SUGGESTION = (
     "Suggestion for the merge request, worked out from the severities of the model's comments. "
     "It is not a decision, and it can't know what the model missed:"
 )
+REPLY = (
+    "Nothing is posted. Read it and change it first: what you post is yours. "
+    "Copy what is between the two lines of `~~~~`:"
+)
+REPLY_HEADING = "\n\n## Reply to copy\n\n"
+NO_REPLY = "There is none: a comment names a folder of this computer.\n"
 
 # A line of it that isn't in a code block would do something in Markdown.
 MARKDOWN = "\n".join(
@@ -375,9 +381,46 @@ Evidence: none
     fox.py
     old.bin
     to.bin
+
+## Reply to copy
+
+<reply>
+
+~~~~
+Comments on this change: 1 blocker, 3 major, 1 minor, 1 nit.
+
+Blocker:
+
+    b.py:2
+    Deletes everything.
+
+Major:
+
+    a.py:6
+    The dog is lazy.
+
+    b.py:1
+    The fox is late.
+
+    b.py:2
+    Never
+    <empty>
+    ends.
+
+Minor:
+
+    a.py:6
+    Füchse.
+
+Nit:
+
+    a.py:5
+    Typo.
+~~~~
 """
     # An empty line in a code block is four spaces, which an editor would strip above.
     expected = expected.replace("<empty>", "").replace("<suggestion>", SUGGESTION)
+    expected = expected.replace("<reply>", REPLY)
     assert checked.review_md.decode() == expected
 
 
@@ -469,11 +512,11 @@ def test_every_value_stands_only_in_code_blocks(value):
     inside = [line for line in checked.review_md.decode().splitlines() if line.startswith("    ")]
     # A path is on one line: the comment's and the binary file's.
     path = value.replace("\n", "<U+000A>").replace("\u2028", "<U+2028>")
-    for shown_path in (path, path + "2"):
+    for shown_path in (path, path + "2", path + ":1"):  # the last one is in the reply
         inside.remove("    " + shown_path)
     for line in filter(None, value.splitlines()):
-        # The source, two branches, a comment and its evidence.
-        assert sum(shown.startswith("    " + line) for shown in inside) == 5
+        # The source, two branches, a comment and its evidence, and the comment in the reply.
+        assert sum(shown.startswith("    " + line) for shown in inside) == 6
 
 
 # The suggestion
@@ -605,6 +648,194 @@ def test_a_file_name_cannot_make_a_suggestion_of_its_own():
     assert checked.review_json == _json_of(comment)
 
 
+# The reply to copy
+
+HOSTILE = [
+    "/merge",
+    "/approve",
+    "@all look",
+    "~~~~",
+    "```",
+    "![x](https://fox.invalid/x.png)",
+    "<img src=x>",
+    "",
+    "/close",
+]
+SNAPSHOT = "/home/example/evalwright/tasks/7/work/files/"
+PRIVATE = ("/home/example", "/srv/evalwright")
+
+
+def _section(checked: CheckedReview) -> str:
+    """What stands under the heading of the reply, up to the end of the file."""
+    _, section = checked.review_md.decode().split(REPLY_HEADING)
+    return section
+
+
+def _reply(checked: CheckedReview) -> str:
+    """What is between the two lines of ``~~~~``."""
+    section = _section(checked)
+    start, end = f"{REPLY}\n\n~~~~\n", "\n~~~~\n"
+    assert section.startswith(start) and section.endswith(end)
+    return section.removeprefix(start).removesuffix(end)
+
+
+def _replied(*comments: object, snapshot=SNAPSHOT, private=PRIVATE) -> CheckedReview:
+    return check_review(_review(*comments), PATCH, META, snapshot=snapshot, private=private)
+
+
+def _one_major(*lines: str) -> str:
+    """The reply with one comment on line 5 of ``a.py``, which has these lines."""
+    block = "\n".join("    " + line for line in ["a.py:5", *lines])
+    return f"Comments on this change: 1 major.\n\nMajor:\n\n{block}"
+
+
+def test_the_markdown_ends_with_a_reply_to_copy():
+    path = "src/example.py"
+    checked = _check(
+        _comment(file=path, line=20, severity="nit", comment="The lazy dog has two names."),
+        _comment(
+            file=path,
+            line=12,
+            comment="The quick brown fox is not checked for None.",
+            evidence="src/example.py:1-12",
+        ),
+        _comment(file=path, line=99, comment=MARKER),
+        patch=(FilePatch(path, path, False, {12: b"", 20: b""}),),
+    )
+    assert checked.review_md.decode().endswith(
+        """
+
+## Reply to copy
+
+Nothing is posted. Read it and change it first: what you post is yours. Copy what is between the \
+two lines of `~~~~`:
+
+~~~~
+Comments on this change: 1 major, 1 nit.
+
+Major:
+
+    src/example.py:12
+    The quick brown fox is not checked for None.
+
+Nit:
+
+    src/example.py:20
+    The lazy dog has two names.
+~~~~
+"""
+    )
+
+
+@pytest.mark.parametrize("comments", [[], [_comment(line=99)]], ids=["none", "all left out"])
+def test_without_a_comment_that_stayed_there_is_no_reply(comments):
+    markdown = _check(*comments, patch=PATCH + BINARY).review_md.decode()
+    assert "Reply to copy" not in markdown
+    assert "~~~~" not in markdown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("\n".join(HOSTILE), id="newlines"),
+        pytest.param("\u2028".join(HOSTILE), id="U+2028"),
+        pytest.param("\n\n" + "\n".join(HOSTILE), id="empty lines first"),
+        pytest.param("\t" + "\n".join(HOSTILE), id="tab first"),
+    ],
+)
+def test_each_line_of_a_comment_is_indented_in_the_reply(text):
+    reply = _reply(_check(_comment(comment=text)))
+    assert reply == _one_major(*text.splitlines())
+    # What isn't indented is from this code, and an empty line comes before the block.
+    outside = [line for line in reply.split("\n") if not line.startswith("    ")]
+    assert outside == ["Comments on this change: 1 major.", "", "Major:", ""]
+
+
+@pytest.mark.parametrize(
+    ("line_break", "shown"), [("\n", "<U+000A>"), ("\u2028", "<U+2028>")], ids=["newline", "U+2028"]
+)
+def test_a_file_name_stands_on_one_line_in_the_reply(line_break, shown):
+    lines = ["a.py", *HOSTILE]  # a path that starts with a slash isn't valid
+    name = line_break.join(lines)
+    checked = _check(_on(name, "major"), patch=_files(name))
+    assert _reply(checked) == (
+        f"Comments on this change: 1 major.\n\nMajor:\n\n    {shown.join(lines)}:1\n    Slow."
+    )
+
+
+def test_the_folder_of_the_snapshot_is_removed_from_the_reply_only():
+    text = f"See {SNAPSHOT}src/a.py. Not {SNAPSHOT}b.py."
+    checked = _replied(_comment(comment=text))
+    assert _reply(checked) == _one_major("See src/a.py. Not b.py.")
+    assert _kept(checked) == [_comment(comment=text)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See /home/example/notes.",
+        "See /srv/evalwright/config.yaml.",
+        f"See {SNAPSHOT}a.py and {SNAPSHOT.removesuffix('files/')}diff.patch.",
+    ],
+    ids=["user's home", "evalwright home", "beside the snapshot"],
+)
+def test_a_private_folder_in_any_comment_leaves_only_a_sentence(text):
+    checked = _replied(_comment(), _comment(file="b.py", line=1, severity="nit", comment=text))
+    assert _section(checked) == NO_REPLY
+    assert checked.comments == 2
+
+
+def test_a_private_folder_in_a_file_name_leaves_only_a_sentence():
+    name = "docs/home/example/a.py"
+    checked = check_review(
+        _review(_on(name, "major")), _files(name), META, private=["/home/example"]
+    )
+    assert _section(checked) == NO_REPLY
+
+
+def test_a_private_folder_is_found_where_its_line_would_be_broken():
+    text = "x" * 85 + " /home/the example/notes"
+    checked = _replied(_comment(comment=text), private=["/home/the example"])
+    assert _section(checked) == NO_REPLY
+
+
+def test_a_private_folder_that_is_not_in_the_reply_does_not_matter():
+    checked = _replied(
+        _comment(evidence="/home/example/notes"),
+        _comment(line=99, comment="/home/example/notes"),
+    )
+    assert _reply(checked) == _one_major("Slow.")
+
+
+def test_a_home_that_names_no_folder_does_not_matter():
+    checked = _replied(_comment(comment="See b/a.py."), private=["", "/"])
+    assert _reply(checked) == _one_major("See b/a.py.")
+
+
+def test_a_long_line_is_broken_at_spaces_in_the_reply_only():
+    text = " ".join(["The quick-brown fox."] * 15)[:300]
+    checked = _check(_comment(comment=text))
+    lines = [line.removeprefix("    ") for line in _reply(checked).split("\n")[5:]]
+    assert " ".join(lines) == text
+    assert len(lines) == 4
+    assert max(map(len, lines)) <= 96
+    assert f"\n\nComment:\n\n    {text}\n" in checked.review_md.decode()
+
+
+@pytest.mark.parametrize(
+    ("text", "lines"),
+    [
+        pytest.param("a" * 200, ["a" * 200], id="a word"),
+        pytest.param(f"See {'a' * 200} now", ["See", "a" * 200, "now"], id="a word in a line"),
+        pytest.param(f"{'a' * 48} {'b' * 47}", [f"{'a' * 48} {'b' * 47}"], id="96 characters"),
+        pytest.param(f"{'a' * 48} {'b' * 48}", ["a" * 48, "b" * 48], id="97 characters"),
+        pytest.param(f"One\n{' ' * 97}\ntwo", ["One", "", "two"], id="only spaces"),
+    ],
+)
+def test_what_a_line_is_broken_into(text, lines):
+    assert _reply(_check(_comment(comment=text))) == _one_major(*lines)
+
+
 # Characters
 
 
@@ -643,9 +874,10 @@ def test_a_path_is_shown_with_the_code_points_of_what_a_text_would_lose(path, sh
     checked = _check(_comment(file=path), patch=patch)
     assert [comment["file"] for comment in _kept(checked)] == [path]  # still the file's own name
     assert checked.review_json.isascii()
-    markdown = checked.review_md.decode()
-    assert f"\n\nFile:\n\n    {shown}\n\nLine: 5\n" in markdown
-    assert markdown.endswith(f"\n\n{UNSEEN}\n\n    to/{shown}\n")
+    review, reply = checked.review_md.decode().split(REPLY_HEADING)
+    assert f"\n\nFile:\n\n    {shown}\n\nLine: 5\n" in review
+    assert review.endswith(f"\n\n{UNSEEN}\n\n    to/{shown}")
+    assert f"\n\n    {shown}:5\n    Slow.\n" in reply
 
 
 def test_carriage_returns_become_newlines():

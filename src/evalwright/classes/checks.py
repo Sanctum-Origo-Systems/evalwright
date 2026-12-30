@@ -5,6 +5,7 @@ form, not the places it names and not its text, which could load an image where 
 """
 
 import json
+import textwrap
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -21,6 +22,12 @@ _SUGGESTION = (
     "Suggestion for the merge request, worked out from the severities of the model's comments. "
     "It is not a decision, and it can't know what the model missed:"
 )
+_REPLY = (
+    "Nothing is posted. Read it and change it first: what you post is yours. "
+    "Copy what is between the two lines of `~~~~`:"
+)
+_NO_REPLY = "There is none: a comment names a folder of this computer."
+_REPLY_WIDTH = 96  # characters of a line in the reply, without its indentation
 
 
 class OutputCheckError(Exception):
@@ -52,12 +59,19 @@ class _Comment(NamedTuple):
 
 
 def check_review(
-    raw: bytes | None, patch: Sequence[FilePatch], meta: Mapping[str, object]
+    raw: bytes | None,
+    patch: Sequence[FilePatch],
+    meta: Mapping[str, object],
+    *,
+    snapshot: str = "",
+    private: Sequence[str] = (),
 ) -> CheckedReview:
     """Check ``raw``, the harness's ``review.json``, and write both files from what stays of it.
 
     ``raw`` is None if there is no such file. ``patch`` and ``meta`` must be from before the
-    harness started. Raises ``OutputCheckError`` if ``raw`` isn't a valid review of the source.
+    harness started. ``snapshot``, the task's ``work/files/`` with its last ``/``, is removed from
+    the reply to copy. If one of the ``private`` folders is in it after that, there is no reply.
+    Raises ``OutputCheckError`` if ``raw`` isn't a valid review of the source.
     """
     comments = _read_comments(raw, meta["source"])
     if comments is None:
@@ -74,7 +88,7 @@ def check_review(
             dropped.append(comment.severity)
     return CheckedReview(
         review_json=_review_json(kept, meta),
-        review_md=_review_md(kept, dropped, patch, meta),
+        review_md=_review_md(kept, dropped, patch, meta, snapshot, private),
         comments=len(kept),
         anchors_dropped=len(dropped),
     )
@@ -188,6 +202,8 @@ def _review_md(
     dropped: list[str],
     patch: Sequence[FilePatch],
     meta: Mapping[str, object],
+    snapshot: str,
+    private: Sequence[str],
 ) -> bytes:
     """The review for a reader. Text that isn't from this code is only in indented code blocks.
 
@@ -229,6 +245,8 @@ def _review_md(
     if unseen:
         parts.append("## Changed files that the diff shows without lines")
         parts.append("\n".join(_code_block(_visible_path(path)) for path in unseen))
+    if ordered:
+        parts += ["## Reply to copy", _reply(ordered, snapshot, private)]
     return ("\n\n".join(parts) + "\n").encode("utf-8")
 
 
@@ -254,16 +272,64 @@ def _suggestion(ordered: list[_Comment], dropped: list[str], *, unseen: bool) ->
 
 def _reason(comments: list[_Comment]) -> str:
     """How many ``comments`` there are of each severity, and the first of their files."""
+    files = list(dict.fromkeys(comment.file for comment in comments))  # each once, in order
+    named = ", ".join(_visible_path(file) for file in files[:_MAX_NAMED_FILES])
+    more = len(files) - _MAX_NAMED_FILES
+    return f"{_counts(comments)}: {named}" + (f" and {more} more" if more > 0 else "")
+
+
+def _counts(comments: list[_Comment]) -> str:
     severities = [comment.severity for comment in comments]
-    counts = ", ".join(
+    return ", ".join(
         f"{severities.count(severity)} {severity}"
         for severity in _SEVERITIES
         if severity in severities
     )
-    files = list(dict.fromkeys(comment.file for comment in comments))  # each once, in order
-    named = ", ".join(_visible_path(file) for file in files[:_MAX_NAMED_FILES])
-    more = len(files) - _MAX_NAMED_FILES
-    return f"{counts}: {named}" + (f" and {more} more" if more > 0 else "")
+
+
+def _reply(ordered: list[_Comment], snapshot: str, private: Sequence[str]) -> str:
+    """What the reader can post, between two lines of ``~~~~``, or a sentence that there is none.
+
+    Paths and texts are in indented code blocks in the posted comment too. So GitLab runs no
+    command there, and makes no link, image or mention. The indentation also keeps a line of
+    ``~~~~`` from ending the reply.
+    """
+    entries = [
+        (
+            comment.severity,
+            f"{_visible_path(comment.file)}:{comment.line}",
+            comment.comment.replace(snapshot, ""),
+        )
+        for comment in ordered
+    ]
+    # Before the lines are broken: a folder's name may hold a space. "/" would be in most paths.
+    folders = [folder for folder in private if folder not in ("", "/")]
+    if any(folder in place or folder in text for _, place, text in entries for folder in folders):
+        return _NO_REPLY
+    parts = [_REPLY, f"~~~~\nComments on this change: {_counts(ordered)}."]
+    heading = None
+    for severity, place, text in entries:
+        if severity != heading:
+            parts.append(f"{severity.capitalize()}:")
+            heading = severity
+        lines = [part for line in text.splitlines() for part in _broken(line)]
+        parts.append(_code_block("\n".join([place, *lines])))
+    return "\n\n".join(parts) + "\n~~~~"
+
+
+def _broken(line: str) -> list[str]:
+    """``line`` in parts of at most ``_REPLY_WIDTH``, broken at spaces. A longer word is whole."""
+    if len(line) <= _REPLY_WIDTH:
+        return [line]
+    parts = textwrap.wrap(
+        line,
+        _REPLY_WIDTH,
+        expand_tabs=False,
+        replace_whitespace=False,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    return parts or [""]  # the line was only spaces
 
 
 def _value(label: str, text: str) -> str:

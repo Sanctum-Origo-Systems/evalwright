@@ -2316,6 +2316,26 @@ def test_only_the_checked_review_is_staged_and_shown(attempt, capfd, caplog, fix
     assert_nowhere(DROPPED, attempt, capfd, caplog)
 
 
+def test_the_reply_to_copy_has_no_path_of_the_snapshot(attempt, monkeypatch):
+    monkeypatch.setenv("HOME", str(attempt.home.parent))  # the evalwright home is in it, as usual
+    text = f"See {attempt.task_dir}/work/files/app.py."
+    attempt.harness.outputs = {"review.json": review_of(comment(1, text))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith("\n\n    app.py:1\n    See app.py.\n~~~~\n")
+    assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(comment(1, text)))
+
+
+@pytest.mark.parametrize("folder", ["user", "evalwright"])
+def test_there_is_no_reply_to_copy_with_a_home_in_it(attempt, monkeypatch, folder):
+    monkeypatch.setenv("HOME", "/home/example")
+    home = {"user": "/home/example", "evalwright": attempt.home}[folder]
+    attempt.harness.outputs = {"review.json": review_of(comment(1, f"See {home}/notes."))}
+    assert attempt.run()["outcome"] == "ok"
+    assert in_both(attempt, "review.md").endswith(
+        "\n\n## Reply to copy\n\nThere is none: a comment names a folder of this computer.\n"
+    )
+
+
 def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
     def on_start(task):
         longer = PATCH.replace("+1 @@", "+1,2 @@") + "+y = 2\n"
