@@ -2427,7 +2427,9 @@ def test_the_reply_to_copy_has_no_path_of_the_snapshot(attempt, monkeypatch):
     text = f"See {attempt.task_dir}/work/files/app.py."
     attempt.harness.outputs = {"review.json": review_of(comment(1, text))}
     assert attempt.run()["outcome"] == "ok"
-    assert in_both(attempt, "review.md").endswith("\n\n    app.py:1\n    See app.py.\n~~~~\n")
+    assert in_both(attempt, "review.md").endswith(
+        "\n\n    app.py:1\n    > x = 1\n    See app.py.\n~~~~\n"
+    )
     assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(comment(1, text)))
 
 
@@ -2445,7 +2447,10 @@ def test_there_is_no_reply_to_copy_with_a_home_in_it(attempt, monkeypatch, folde
 @pytest.mark.parametrize(
     ("text", "ending"),
     [
-        ("See {real}/tasks/7/work/files/app.py.", "\n\n    app.py:1\n    See app.py.\n~~~~\n"),
+        (
+            "See {real}/tasks/7/work/files/app.py.",
+            "\n\n    app.py:1\n    > x = 1\n    See app.py.\n~~~~\n",
+        ),
         (
             "See {real}/config.yaml.",
             "\n\nThere is none: a comment names a folder of this computer.\n",

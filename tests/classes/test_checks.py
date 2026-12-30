@@ -294,6 +294,11 @@ File:
 
 Line: 2
 
+Code:
+
+      1  one
+    > 2  two
+
 Comment:
 
     Deletes everything.
@@ -307,6 +312,12 @@ File:
     a.py
 
 Line: 6
+
+Code:
+
+      4  four
+      5  cinq
+    > 6  six
 
 Comment:
 
@@ -324,6 +335,11 @@ File:
 
 Line: 1
 
+Code:
+
+    > 1  one
+      2  two
+
 Comment:
 
     The fox is late.
@@ -337,6 +353,11 @@ File:
     b.py
 
 Line: 2
+
+Code:
+
+      1  one
+    > 2  two
 
 Comment:
 
@@ -356,6 +377,12 @@ File:
 
 Line: 6
 
+Code:
+
+      4  four
+      5  cinq
+    > 6  six
+
 Comment:
 
     Füchse.
@@ -369,6 +396,12 @@ File:
     a.py
 
 Line: 5
+
+Code:
+
+      4  four
+    > 5  cinq
+      6  six
 
 Comment:
 
@@ -392,21 +425,25 @@ Comments on this change: 1 blocker, 3 major, 1 minor, 1 nit.
 Blocker:
 
     b.py:2
+    > two
     Deletes everything.
 
 Major:
 
     a.py:6
+    > six
     The dog is lazy.
 
 Major:
 
     b.py:1
+    > one
     The fox is late.
 
 Major:
 
     b.py:2
+    > two
     Never
     <empty>
     ends.
@@ -414,11 +451,13 @@ Major:
 Minor:
 
     a.py:6
+    > six
     Füchse.
 
 Nit:
 
     a.py:5
+    > cinq
     Typo.
 ~~~~
 """
@@ -689,7 +728,7 @@ def _replied(*comments: object, snapshot=SNAPSHOT, private=PRIVATE) -> CheckedRe
 
 def _one_major(*lines: str) -> str:
     """The reply with one comment on line 5 of ``a.py``, which has these lines."""
-    block = "\n".join("    " + line for line in ["a.py:5", *lines])
+    block = "\n".join("    " + line for line in ["a.py:5", "> cinq", *lines])
     return f"Comments on this change: 1 major.\n\nMajor:\n\n{block}"
 
 
@@ -819,7 +858,7 @@ def test_a_home_that_names_no_folder_does_not_matter():
 def test_a_long_line_is_broken_at_spaces_in_the_reply_only():
     text = " ".join(["The quick-brown fox."] * 15)[:300]
     checked = _check(_comment(comment=text))
-    lines = [line.removeprefix("    ") for line in _reply(checked).split("\n")[5:]]
+    lines = [line.removeprefix("    ") for line in _reply(checked).split("\n")[6:]]
     assert " ".join(lines) == text
     assert len(lines) == 4
     assert max(map(len, lines)) <= 96
@@ -838,6 +877,163 @@ def test_a_long_line_is_broken_at_spaces_in_the_reply_only():
 )
 def test_what_a_line_is_broken_into(text, lines):
     assert _reply(_check(_comment(comment=text))) == _one_major(*lines)
+
+
+# The code of a comment
+
+
+def _with_code(lines: dict[int, bytes], line: int, **options: object) -> CheckedReview:
+    """The review with one comment, on ``line`` of a file with these ``lines``."""
+    patch = (FilePatch("a.py", "a.py", False, lines),)
+    comment = _comment(line=line)
+    checked = check_review(_review(comment), patch, META, **options)
+    assert checked.review_json == _json_of(comment)  # nothing of the code is in it
+    return checked
+
+
+def _code_rows(checked: CheckedReview) -> list[str]:
+    """The lines between ``Code:`` and ``Comment:``, each of which must be in the code block."""
+    _, rest = checked.review_md.decode().split("\n\nCode:\n\n")
+    rows = rest.split("\n\nComment:\n\n")[0].split("\n")
+    assert all(row.startswith("    ") for row in rows)
+    return [row.removeprefix("    ") for row in rows]
+
+
+def _replied_code(checked: CheckedReview) -> list[str]:
+    """What stands between the place and the text of the one comment in the reply."""
+    start, end = "Comments on this change: 1 major.\n\nMajor:\n\n    a.py:", "\n    Slow."
+    reply = _reply(checked)
+    assert reply.startswith(start) and reply.endswith(end)
+    _, *lines = reply.removeprefix(start).removesuffix(end).split("\n")
+    assert all(line.startswith("    ") for line in lines)
+    return [line.removeprefix("    ") for line in lines]
+
+
+def test_a_comment_is_shown_with_its_code():
+    path = "src/example.py"
+    lines = {11: b"name = find(animal)", 12: b"return name.strip()", 13: b""}
+    text = "`find` returns None for an animal without a name, so this raises. Check for None first."
+    checked = _check(
+        _comment(file=path, line=12, comment=text), patch=(FilePatch(path, path, False, lines),)
+    )
+    markdown = checked.review_md.decode()
+    in_the_review = """
+
+Line: 12
+
+Code:
+
+      11  name = find(animal)
+    > 12  return name.strip()
+      13
+
+Comment:
+
+"""
+    in_the_reply = """
+
+    src/example.py:12
+    > return name.strip()
+    `find` returns None for an animal without a name, so this raises. Check for None first.
+~~~~
+"""
+    assert in_the_review in markdown
+    assert markdown.endswith(in_the_reply)
+
+
+@pytest.mark.parametrize(
+    ("line", "rows"),
+    [
+        pytest.param(7, ["> 7  l7", "  8  l8", "  9  l9"], id="first of a hunk"),
+        pytest.param(
+            9, ["   7  l7", "   8  l8", ">  9  l9", "  10  l10"], id="one before the last"
+        ),
+        pytest.param(10, ["   8  l8", "   9  l9", "> 10  l10"], id="before the gap"),
+        pytest.param(12, ["> 12  l12", "  13  l13", "  14  l14"], id="after the gap"),
+        pytest.param(
+            14,
+            ["  12  l12", "  13  l13", "> 14  l14", "  15  l15", "  16  l16"],
+            id="in the middle",
+        ),
+        pytest.param(16, ["  14  l14", "  15  l15", "> 16  l16"], id="last of a hunk"),
+        pytest.param(99, ["> 99  l99"], id="alone"),
+    ],
+)
+def test_only_lines_without_a_gap_are_shown(line, rows):
+    # Line 11 is missing, so 10 and 12 are each within two lines of the other.
+    lines = {n: f"l{n}".encode() for n in (7, 8, 9, 10, 12, 13, 14, 15, 16, 99)}
+    checked = _with_code(lines, line)
+    assert _code_rows(checked) == rows
+    assert _replied_code(checked) == [f"> l{line}"]
+
+
+@pytest.mark.parametrize(
+    ("code", "shown"),
+    [
+        pytest.param(b"/merge", "/merge", id="command"),
+        pytest.param(b"~~~~", "~~~~", id="tildes"),
+        pytest.param(b"```", "```", id="backticks"),
+        pytest.param(
+            b"![x](https://fox.invalid/x.png)", "![x](https://fox.invalid/x.png)", id="image"
+        ),
+        pytest.param("a\u202eb".encode(), "ab", id="right-to-left"),
+        pytest.param(b"a\tb", "a\tb", id="tab"),
+        pytest.param(b"a\xff\xfeb", "a\ufffd\ufffdb", id="not utf-8"),
+        pytest.param(b"x" * 5000, "x" * 159 + "…", id="5,000 characters"),
+        pytest.param("ü".encode() * 160, "ü" * 160, id="160 characters"),
+        pytest.param("ü".encode() * 161, "ü" * 159 + "…", id="161 characters"),
+        pytest.param("\u200b".encode() * 200 + b"fox", "fox", id="cut only once cleaned"),
+        pytest.param(b"one" + b" two" * 30, "one" + " two" * 30, id="over the reply's width"),
+        pytest.param(b"a\r", "a", id="carriage return at the end"),
+        pytest.param(b"a\r/merge", "a /merge", id="carriage return"),
+        pytest.param("a\u2028/merge\u2029~~~~".encode(), "a /merge ~~~~", id="U+2028, U+2029"),
+    ],
+)
+def test_a_line_of_code_stays_one_line_of_its_code_block(code, shown):
+    checked = _with_code({1: code, 2: code, 3: code}, 2)
+    assert _code_rows(checked) == [f"  1  {shown}", f"> 2  {shown}", f"  3  {shown}"]
+    assert _replied_code(checked) == [f"> {shown}"]
+    # The same lines as for harmless code, so none of them comes from this one.
+    assert _outside(checked) == _outside(_with_code({1: b"x", 2: b"x", 3: b"x"}, 2))
+
+
+@pytest.mark.parametrize(
+    ("code", "shown"),
+    [
+        pytest.param("    fox", "    fox", id="spaces"),
+        pytest.param("\t\tfox", "\t\tfox", id="tabs"),
+        pytest.param(" " * 200 + "fox", " " * 159 + "…", id="over 160 characters"),
+    ],
+)
+def test_the_indentation_of_the_code_is_removed_only_in_the_reply(code, shown):
+    checked = _with_code({1: code.encode()}, 1)
+    assert _code_rows(checked) == [f"> 1  {shown}"]
+    assert _replied_code(checked) == ["> fox"]
+
+
+@pytest.mark.parametrize("code", [b"", b"  \t", b"\r", "\u200b".encode()])
+def test_an_empty_line_of_code_is_a_number_in_the_review_and_left_out_of_the_reply(code):
+    checked = _with_code({1: b"one", 2: code}, 2)
+    assert _code_rows(checked) == ["  1  one", "> 2"]
+    assert _replied_code(checked) == []
+
+
+def test_the_folder_of_the_snapshot_is_removed_from_the_code_in_the_reply_only():
+    code = f"open('{SNAPSHOT}b.py')"
+    checked = _with_code({1: code.encode()}, 1, snapshot=SNAPSHOT, private=PRIVATE)
+    assert _code_rows(checked) == [f"> 1  {code}"]
+    assert _replied_code(checked) == ["> open('b.py')"]
+
+
+@pytest.mark.parametrize("before", ["", "x" * 145], ids=["whole", "cut inside its name"])
+def test_a_private_folder_in_the_code_leaves_only_a_sentence(before):
+    code = f"{before} /home/example/notes"
+    assert _section(_with_code({1: code.encode()}, 1, private=PRIVATE)) == NO_REPLY
+
+
+def test_a_private_folder_in_the_code_around_a_line_does_not_matter():
+    checked = _with_code({1: b"/home/example/notes", 2: b"fox"}, 2, private=PRIVATE)
+    assert _replied_code(checked) == ["> fox"]
 
 
 # Characters
