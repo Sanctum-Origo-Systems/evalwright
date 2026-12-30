@@ -1,7 +1,7 @@
 # Security policy
 
-evalwright is pre-alpha and has no release yet, so there is no supported version. Reports are
-still welcome, about the design as much as the code.
+evalwright is at an early stage: only the newest version is supported. Reports are welcome, about the
+design as much as the code.
 
 ## Reporting a vulnerability
 

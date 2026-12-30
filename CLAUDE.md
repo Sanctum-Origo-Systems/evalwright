@@ -1,7 +1,7 @@
 # evalwright: conventions for every builder
 
 ## What this repo is
-A local agent runtime with built-in evals. Pre-alpha. SPEC.md holds the contracts. Issues cite
+A local agent runtime that drafts code reviews. Early (0.x). SPEC.md holds the contracts. Issues cite
 it with `Spec: SPEC.md#<section>` lines instead of pasting spec text. A contract change is its own
 pull request, never a side effect of a feature: if a task seems to need one, stop and say so.
 

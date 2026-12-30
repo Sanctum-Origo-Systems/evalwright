@@ -731,7 +731,9 @@ def _global_flags(parser: argparse.ArgumentParser, top: bool) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = _CommandParser(
-        prog="evalwright", description="A local agent runtime with built-in evals."
+        prog="evalwright",
+        description="A local agent runtime that drafts code reviews and leaves every decision "
+        "to you.",
     )
     _global_flags(parser, top=True)
     commands = parser.add_subparsers(dest="command", metavar="<command>")

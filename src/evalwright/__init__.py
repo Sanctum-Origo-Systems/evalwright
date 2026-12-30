@@ -1,4 +1,4 @@
-"""evalwright: a local agent runtime with built-in evals."""
+"""evalwright: a local agent runtime that drafts code reviews and leaves every decision to you."""
 
 from importlib.metadata import version as _version
 

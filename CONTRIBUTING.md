@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest. evalwright is pre-alpha: the interfaces are still being decided, so
+Thanks for your interest. evalwright is at an early stage: the interfaces can still change, so
 outside pull requests can't be taken yet. Issues with questions or ideas are welcome.
 
 When contributions open up:
