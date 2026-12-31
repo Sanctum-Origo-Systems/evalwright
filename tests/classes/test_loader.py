@@ -140,8 +140,13 @@ answer in the code around it:
 Report an answer only if you can name the case and what happens then.
 
 Check each comment of the earlier review against the code as it is now. If the problem is still
-there, report it again, at its line in the new diff. If it is fixed, or if the comment was wrong,
+there, report it again, at its line in the snapshot. If it is fixed, or if the comment was wrong,
 leave it out. Then review the change as if there were no earlier review.
+
+Then open every file that you comment on in the snapshot, also a new file that the diff shows whole,
+and take the line numbers of your comments from there. The numbers shown beside the lines when you
+read the diff are positions in the diff, not lines of the changed file. With such a number, a
+comment points at the wrong code.
 
 Write the review to `/fox/artifacts/review.json`, as one JSON object in exactly this form:
 
@@ -153,9 +158,11 @@ Write the review to `/fox/artifacts/review.json`, as one JSON object in exactly 
 - `schema` is always "review.v1".
 - `source` is copied from the metadata file, character for character.
 - `comments` is a list of at most 200 comments. It is empty if you found nothing.
-- `file` is a path relative to the snapshot folder, with no `..` and no leading `/`.
-- `line` is a line number in that file at the head revision, a whole number of at least 1. Choose an
-  added or context line of the diff: a comment on any other line is dropped.
+- `file` is a path relative to the snapshot folder, with no `..` and no leading `/`. Choose a file
+  that the diff changes: a comment on any other file is dropped. If the problem shows in another
+  file, comment on the change that causes it, and name the other file in `comment`.
+- `line` is the line number in that file in the snapshot, a whole number of at least 1. Choose an
+  added or context line of the diff: beside a comment on any other line, the review shows no code.
 - `severity` is one of these. It says how much harm the case does, not how sure you are.
   - "blocker": in normal use it loses or corrupts data, or the change doesn't do what it is for; or
     input from outside can run code, read secrets or get past a check that should stop it.
@@ -168,7 +175,8 @@ Write the review to `/fox/artifacts/review.json`, as one JSON object in exactly 
   - "nit": not a real issue, such as style.
 - `comment` is a string for the author of the change: what is wrong, why, and what to change. It is
   never empty.
-- `evidence` is a string that says where the code shows it, as path:first-last. It may be empty.
+- `evidence` is a string that says where the code shows it, as path:first-last, with line numbers of
+  the same kind as `line`. It may be empty.
 
 Write no other file.
 """
