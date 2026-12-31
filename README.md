@@ -136,8 +136,8 @@ replaces the whole list in `config.yaml`.
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/1
 ```
 
-On both, the change is compared with the project's default branch. For another target, add
-`?target=<branch>` to the URL and put it in quotes.
+On both, the change is compared with the project's default branch. If it goes into
+another branch, name that one with `--target <branch>`.
 
 git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
 `--about -` to give them on stdin. Without `--about`, the reviewer sees only the commit messages.
