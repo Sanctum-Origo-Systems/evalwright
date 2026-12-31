@@ -177,15 +177,31 @@ def read_earlier_review(raw: bytes) -> EarlierReview | None:
 # Reading
 
 
+def json_error(raw: bytes) -> str | None:
+    """Why the check can't read ``raw`` as JSON, or None if it can. It quotes nothing of ``raw``."""
+    try:
+        _load(raw)
+    except json.JSONDecodeError as error:
+        return f"line {error.lineno}, column {error.colno}"
+    except (ValueError, RecursionError):
+        return "it isn't UTF-8, repeats a key, or has a value that can't be read"
+    return None
+
+
 def _parse(raw: bytes) -> object:
     """The JSON value in ``raw``, or None if it isn't valid JSON in UTF-8."""
     try:
-        # Decoded here because json.loads() would also take UTF-16 and UTF-32 bytes.
-        return json.loads(
-            raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_refuse_constant
-        )
-    except (ValueError, RecursionError):  # RecursionError: nested too deeply
+        return _load(raw)
+    except (ValueError, RecursionError):
         return None
+
+
+def _load(raw: bytes) -> object:
+    """The JSON value in ``raw``. Raises ``ValueError``, or ``RecursionError`` if it's too deep."""
+    # Decoded here because json.loads() would also take UTF-16 and UTF-32 bytes.
+    return json.loads(
+        raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_refuse_constant
+    )
 
 
 def _read_comments(raw: bytes | None, source: object) -> list[_Comment] | None:

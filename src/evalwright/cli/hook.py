@@ -2,7 +2,10 @@
 
 The harness runs this with the event as one JSON object on stdin (SPEC.md#claude-code-adapter).
 A ``PreToolUse`` hook blocks the call only by exiting 2, so every failure there exits 2 as well.
-Input may hold private content: messages are fixed texts that never quote it.
+A ``PostToolUse`` hook tells the model if the ``review.json`` it just wrote isn't valid JSON, while
+it can still correct it. The runner's own check comes later and trusts nothing of this one.
+Input may hold private content: messages are fixed texts that never quote it. What the model is told
+has at most a line and a column number besides, since the harness passes it on as its own message.
 """
 
 import json
@@ -12,12 +15,19 @@ import sys
 from pathlib import Path
 
 from evalwright.adapters.claude_settings import _COVERED_TOOLS
+from evalwright.classes.checks import json_error
 from evalwright.core.clock import Clock
+from evalwright.worker.folders import UnsafeOutputError, read_class_output
 
 EVENTS = ("PreToolUse", "PostToolUse", "SubagentStop")
 
 _MAX_ID_CHARS = 200
 _OWN_TOOLS = "mcp__evalwright__"
+_REVIEW_JSON = "review.json"
+_INVALID_JSON = (
+    "artifacts/review.json is not valid JSON ({error}), so the review would be lost. Correct the "
+    'file and change nothing else in the review. A quotation mark inside a text is written as \\".'
+)
 
 
 class _HookError(Exception):
@@ -27,19 +37,25 @@ class _HookError(Exception):
 def hook(event: str, clock: Clock) -> int:
     """Handle the event on stdin and return the exit code the harness acts on.
 
-    0 is success. A denied call, or any failure on ``PreToolUse``, is 2. Any other failure is 1.
+    0 is success, also if there is something to tell the model. A denied call, or any failure on
+    ``PreToolUse``, is 2. Any other failure is 1.
     """
     try:
-        denied = _handle(event, clock)
+        answer = _handle(event, clock)
     except _HookError as error:
         return _fail(event, str(error))
     except Exception as error:  # whatever went wrong, a call that wasn't checked must not run
         return _fail(event, f"unexpected {type(error).__name__}")
-    return 0 if denied is None else _deny(denied)
+    if answer is None:
+        return 0
+    return _deny(answer) if event == "PreToolUse" else _tell(answer)
 
 
 def _handle(event: str, clock: Clock) -> str | None:
-    """Check and log one event. Returns why the call is denied, or None."""
+    """Check and log one event. Returns why the call is denied, or what to tell the model after it.
+
+    None if there is neither.
+    """
     data = _read_event()
     task_dir = _find_task_dir(_required(data, "cwd"))
     allow, deny = _read_rules(task_dir / "run" / "settings.json")
@@ -64,7 +80,7 @@ def _handle(event: str, clock: Clock) -> str | None:
             failed = isinstance(response, dict) and response.get("is_error") is True
             line["status"] = "error" if failed else "ok"
     _append(task_dir / "run" / "hooks.jsonl", line)
-    return denied
+    return _invalid_review(task_dir, data) if event == "PostToolUse" else denied
 
 
 def _read_event() -> dict[str, object]:
@@ -147,6 +163,27 @@ def _matches(name: str, tool: str) -> bool:
     return name == tool
 
 
+def _invalid_review(task_dir: Path, data: dict[str, object]) -> str | None:
+    """What to tell the model if this call left a ``review.json`` that isn't valid JSON, or None.
+
+    Whatever else is wrong with the file is only the runner's to report, after the run.
+    """
+    tool_input = data.get("tool_input")
+    path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    if data["tool_name"] not in _COVERED_TOOLS["Edit"] or not isinstance(path, str):
+        return None
+    try:
+        # A symlink above the task folder can make the harness's spelling of the path another one.
+        written = os.path.realpath(os.path.join(_required(data, "cwd"), path))
+        if written != os.path.realpath(task_dir / "artifacts" / _REVIEW_JSON):
+            return None
+        raw = read_class_output(task_dir, _REVIEW_JSON)
+    except (UnsafeOutputError, OSError, ValueError):  # ValueError: a null byte in the path
+        return None
+    error = None if raw is None else json_error(raw)
+    return None if error is None else _INVALID_JSON.format(error=error)
+
+
 def _append(path: Path, line: dict[str, object]) -> None:
     """Add one line in a single write, so that hooks running at once don't mix their lines."""
     data = (json.dumps(line) + "\n").encode()
@@ -179,6 +216,13 @@ def _deny(reason: str) -> int:
     _print("stderr", f"evalwright hook: {reason}")
     _print("stdout", json.dumps({"hookSpecificOutput": decision}))
     return 2
+
+
+def _tell(text: str) -> int:
+    """Have the harness pass ``text`` on to the model. The call has already run."""
+    answer = {"hookEventName": "PostToolUse", "additionalContext": text}
+    _print("stdout", json.dumps({"hookSpecificOutput": answer}))
+    return 0
 
 
 def _print(name: str, line: str) -> None:
