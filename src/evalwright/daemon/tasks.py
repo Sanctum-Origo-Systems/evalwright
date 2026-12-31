@@ -2,6 +2,7 @@
 
 SPEC.md#task-lifecycle, SPEC.md#labels-and-endpoints and SPEC.md#retention. The spec's text is only
 ever in ``spec.md`` in the task folder. The store holds that file's path and sha256.
+``evals.py`` adds the tasks of an eval run with ``insert_task_in``.
 """
 
 import hashlib
@@ -21,7 +22,7 @@ from evalwright.drivers.base import SourceDriver, Visibility
 from evalwright.drivers.fixture import FixtureDriver
 from evalwright.drivers.github import GitHubDriver
 from evalwright.drivers.registry import DRIVERS, find
-from evalwright.security.labels import derive, host_label
+from evalwright.security.labels import Derived, derive, host_label
 from evalwright.store.repo import append_audit, apply_transition, insert_task_row, transaction
 
 _CLASS = "mr_review"  # the only class and template so far
@@ -67,44 +68,78 @@ def add_task(
         _probe(driver, source, "the fixture can't be served")
     elif isinstance(driver, GitHubDriver):
         _probe(driver, source, "the pull request can't be read")
-    matched = host_label(_host(source), rules)
-    # Asked before the transaction, because a driver may take a while to answer.
-    derived = derive(matched, "unknown" if matched else _visibility(driver, source))
-    label, rule = derived.label, derived.rule
+    # Before the transaction, because a driver may take a while to answer.
+    derived = label_of(source, driver, rules=rules)
     with transaction(conn):
         now = clock.now()  # read under the write lock, which may take a while to get
-        task_id = insert_task_row(
-            conn,
-            at=now,
-            owner=owner,
-            class_=_CLASS,
-            template=_TEMPLATE,
-            spec_path="",  # it holds the task's ID, so it is set below
-            spec_sha256=hashlib.sha256(spec).hexdigest(),
-            label=label,
-            source=source,
-            source_key=source,
+        task_id = insert_task_in(
+            conn, home, at=now, owner=owner, source=source, spec=spec, derived=derived
         )
-        folder = home / "tasks" / str(task_id)
-        _remove_leftover(folder)
-        _make_folder(folder)
-        try:
-            spec_path = folder / "spec.md"
-            _write_synced(spec_path, spec)
-            conn.execute("UPDATE tasks SET spec_path = ? WHERE id = ?", (str(spec_path), task_id))
-            conn.execute(
-                "INSERT INTO labels (task_id, to_label, reason, rule, at) VALUES (?, ?, ?, ?, ?)",
-                (task_id, label, LabelReason.DERIVED, rule, now),
-            )
-            for action, meta in (("queued", {}), ("label_set", {"label": label, "rule": rule})):
-                append_audit(conn, at=now, task_id=task_id, actor=_ACTOR, action=action, meta=meta)
-        except BaseException:
-            # Only under the write lock: without it, another call may have got the same ID and
-            # made its own folder here. Some errors make SQLite roll back, and so unlock, by itself.
-            if conn.in_transaction:
-                _remove_leftover(folder)
-            raise
-    return {"task_id": task_id, "label": label}
+    return {"task_id": task_id, "label": derived.label}
+
+
+def label_of(
+    source: str, driver: SourceDriver, *, rules: Sequence[Mapping[str, object]]
+) -> Derived:
+    """The label of a new task with this canonical source. It may ask the driver, so it may block.
+
+    ``rules``, and when the driver is asked, are as for ``add_task``.
+    """
+    matched = host_label(_host(source), rules)
+    return derive(matched, "unknown" if matched else _visibility(driver, source))
+
+
+def insert_task_in(
+    conn: sqlite3.Connection,
+    home: Path,
+    *,
+    at: int,
+    owner: str,
+    source: str,
+    spec: bytes,
+    derived: Derived,
+    eval_run_id: int | None = None,
+) -> int:
+    """Add a queued task with its folder, label and audit rows, and return its ID.
+
+    It is part of the caller's transaction on ``conn``, and committing is up to the caller. If it
+    raises, the caller must roll back. Raises ``INVALID_STATE`` as ``add_task`` does, and
+    ``RuntimeError`` if no transaction is open.
+    """
+    label, rule = derived.label, derived.rule
+    task_id = insert_task_row(
+        conn,
+        at=at,
+        owner=owner,
+        class_=_CLASS,
+        template=_TEMPLATE,
+        spec_path="",  # it holds the task's ID, so it is set below
+        spec_sha256=hashlib.sha256(spec).hexdigest(),
+        label=label,
+        source=source,
+        source_key=source,
+        eval_run_id=eval_run_id,
+    )
+    folder = home / "tasks" / str(task_id)
+    _remove_leftover(folder)
+    _make_folder(folder)
+    try:
+        spec_path = folder / "spec.md"
+        _write_synced(spec_path, spec)
+        conn.execute("UPDATE tasks SET spec_path = ? WHERE id = ?", (str(spec_path), task_id))
+        conn.execute(
+            "INSERT INTO labels (task_id, to_label, reason, rule, at) VALUES (?, ?, ?, ?, ?)",
+            (task_id, label, LabelReason.DERIVED, rule, at),
+        )
+        for action, meta in (("queued", {}), ("label_set", {"label": label, "rule": rule})):
+            append_audit(conn, at=at, task_id=task_id, actor=_ACTOR, action=action, meta=meta)
+    except BaseException:
+        # Only under the write lock: without it, another call may have got the same ID and
+        # made its own folder here. Some errors make SQLite roll back, and so unlock, by itself.
+        if conn.in_transaction:
+            _remove_leftover(folder)
+        raise
+    return task_id
 
 
 def cancel_task(

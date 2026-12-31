@@ -6,8 +6,8 @@ protocol. This module joins them, looks up tokens and writes the ``refused`` aud
 What ``worker.finish`` does is in ``finalize.py``, and what ``task.add``, ``task.cancel`` and
 ``task.pin`` do in ``tasks.py``. What ``task.list`` and ``task.show`` return is in
 ``task_views.py``, and what ``gate.list`` and ``gate.decide`` do in ``gates.py``. What
-``clean.plan`` and ``clean.run`` return is in ``cleaning.py``. The checks of ``doctor.daemon`` are
-in ``doctor.py``.
+``clean.plan`` and ``clean.run`` return is in ``cleaning.py``, and what ``eval.run`` and
+``eval.report`` do in ``evals.py``. The checks of ``doctor.daemon`` are in ``doctor.py``.
 """
 
 import contextlib
@@ -28,6 +28,7 @@ from evalwright.core.types import Identity
 from evalwright.daemon import peer, rpc
 from evalwright.daemon.cleaning import plan_clean, run_clean
 from evalwright.daemon.doctor import DaemonContext, run_checks
+from evalwright.daemon.evals import eval_report, start_eval_run
 from evalwright.daemon.finalize import finalize
 from evalwright.daemon.gates import decide_gate, list_gates, verify_decided
 from evalwright.daemon.identities import UNSIGNED_USER, resolve
@@ -70,9 +71,10 @@ class Daemon:
     A call with a token is made as that token's identity, any other as the unsigned ``user``.
 
     ``store`` is for the methods to come. Its SQLite connection only works in the thread that
-    opened it, so tokens are looked up, tasks added, read, cancelled and pinned, gates listed and
-    decided, old files deleted, leases extended, attempts finished and audit rows written through
-    connections of their own to ``config.db_path()``, whose schema must already be migrated.
+    opened it, so tokens are looked up, tasks added, read, cancelled and pinned, eval runs started
+    and reported, gates listed and decided, old files deleted, leases extended, attempts finished
+    and audit rows written through connections of their own to ``config.db_path()``, whose schema
+    must already be migrated.
 
     ``drivers`` are the source drivers for new tasks. The first that handles a source is used.
 
@@ -147,6 +149,8 @@ class Daemon:
                     ("clean.run", self._run_clean),
                     ("daemon.ping", self._ping),
                     ("doctor.daemon", self._run_doctor),
+                    ("eval.report", self._report_eval),
+                    ("eval.run", self._run_eval),
                     ("gate.decide", self._decide_gate),
                     ("gate.list", self._list_gates),
                     ("task.add", self._add_task),
@@ -323,6 +327,15 @@ class Daemon:
 
     def _run_doctor(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         return run_checks(self._doctor)
+
+    def _run_eval(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            home = self._config.home
+            return start_eval_run(conn, self._clock, home, params, owner=identity.owner)
+
+    def _report_eval(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
+        with contextlib.closing(db.connect(self._config.db_path())) as conn:
+            return eval_report(conn, params)
 
     def _decide_gate(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:

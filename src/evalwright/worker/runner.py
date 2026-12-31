@@ -126,6 +126,7 @@ class AttemptContext:
     # holds the answer key.
     fixture_dir: Path | None = None
     graders_file: Path | None = None
+    recording: Path | None = None  # the folder of the recorded run to replay, instead of a new one
 
 
 def run_attempt(

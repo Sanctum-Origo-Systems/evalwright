@@ -27,6 +27,7 @@ from typing import NoReturn
 
 from evalwright.adapters.base import Harness
 from evalwright.adapters.claude_code import ClaudeCode
+from evalwright.adapters.replay import ReplayHarness
 from evalwright.cli.client import call
 from evalwright.cli.text import one_line
 from evalwright.config.load import Config
@@ -78,7 +79,7 @@ def main(
     os.environ.update(env)
 
     clock = clock or SystemClock()
-    harness = harness or ClaudeCode(ctx.home, dict(os.environ), clock)
+    harness = harness or _harness(ctx, clock)
     client = client or SocketClient(ctx.home, socket_path)
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -86,6 +87,13 @@ def main(
         signal.signal(signal.SIGHUP, _stop)
     graders = grading_hook(ctx)  # it loads their code, so it comes before the harness starts
     run_attempt(ctx, harness, client, clock, wait, graders=graders)
+
+
+def _harness(ctx: AttemptContext, clock: Clock) -> Harness:
+    """What the attempt runs in: a replay if the daemon named a recording, else Claude Code."""
+    if ctx.recording is not None:
+        return ReplayHarness(ctx.recording, clock=clock)
+    return ClaudeCode(ctx.home, dict(os.environ), clock)
 
 
 def _stop(signum: int, frame: FrameType | None) -> NoReturn:

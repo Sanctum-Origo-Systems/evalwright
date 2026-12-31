@@ -47,8 +47,9 @@ CTX = AttemptContext(
     heartbeat_s=60,
     fixture_dir=Path("/example/evals/fixtures/mr-none-check"),
     graders_file=Path("/example/evals/graders.py"),
+    recording=Path("/example/replay/mr-none-check/pass"),
 )
-OPTIONAL = [("attempt", "fixture_dir"), ("attempt", "graders_file")]
+OPTIONAL = [("attempt", "fixture_dir"), ("attempt", "graders_file"), ("attempt", "recording")]
 ATTEMPT_FIELDS = [("attempt", field.name) for field in dataclasses.fields(AttemptContext)]
 RUN_SPEC_FIELDS = [("attempt", "run_spec", field.name) for field in dataclasses.fields(RunSpec)]
 FIELDS = [("attempt",), ("socket_path",), *ATTEMPT_FIELDS, *RUN_SPEC_FIELDS]
@@ -88,7 +89,7 @@ def test_the_context_the_home_and_the_socket_path_come_back_with_their_types():
     assert type(ctx.run_spec) is RunSpec
     paths = [ctx.home, socket_path]
     paths += [ctx.run_spec.task_dir, ctx.run_spec.mcp_config, ctx.run_spec.evidence_dir]
-    paths += [ctx.fixture_dir, ctx.graders_file]
+    paths += [ctx.fixture_dir, ctx.graders_file, ctx.recording]
     assert all(isinstance(path, Path) for path in paths)
     assert type(ctx.run_spec.allowed_tools) is tuple
     assert type(ctx.class_outputs) is tuple
@@ -113,12 +114,13 @@ def test_empty_and_unusual_values_come_back_equal():
     assert ctx.class_outputs == ctx.run_spec.allowed_tools == ()
 
 
-def test_a_context_without_the_grading_paths_comes_back_without_them():
-    original = dataclasses.replace(CTX, fixture_dir=None, graders_file=None)
+def test_a_context_without_the_optional_paths_comes_back_without_them():
+    original = dataclasses.replace(CTX, fixture_dir=None, graders_file=None, recording=None)
     ctx, _ = read_context(write_context(original, SOCKET))
     assert ctx == original
     assert ctx.fixture_dir is None
     assert ctx.graders_file is None
+    assert ctx.recording is None
 
 
 def test_no_repr_of_what_is_read_has_the_token():

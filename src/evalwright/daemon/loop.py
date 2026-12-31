@@ -22,6 +22,7 @@ from evalwright.daemon.leases import Spawner
 from evalwright.daemon.listener import _lock
 from evalwright.daemon.log import log
 from evalwright.daemon.preflight import Preflight, fetch_source, no_git_in_work
+from evalwright.daemon.replays import REPLAY_DIR, replayed_version
 from evalwright.daemon.scheduler import Scheduler
 from evalwright.daemon.selftests import SelfTestKey, endpoint_sha256, passing_id
 from evalwright.drivers.base import SourceDriver
@@ -189,16 +190,19 @@ def open_scheduler(
     *,
     drivers: Sequence[SourceDriver] = DRIVERS,
     installation_changed: Callable[[], bool] = lambda: False,
+    replay_dir: Path = REPLAY_DIR,
 ) -> Iterator[Scheduler]:
     """A ``Scheduler`` on a database connection of its own, which is closed when the block ends.
 
     Tasks run in ``harness``, each on the endpoint of ``config`` that an ``EndpointChooser`` picks.
+    Only those of an eval run with the mode ``replay`` don't: they replay what is in ``replay_dir``.
     ``drivers`` fetch their sources. Until a fetch returns, no other task starts and no lease
     expires, so a driver must limit its own fetch time. ``installation_changed`` is the argument of
     ``Scheduler`` with that name.
     """
     with closing(db.connect(config.db_path())) as conn:
-        chooser = EndpointChooser(config, SqliteStore(conn, clock), harness)
+        store = SqliteStore(conn, clock)
+        chooser = EndpointChooser(config, store, harness)
         key = config.data["signing"]["public_key"]
         checks = [
             partial(fetch_source, drivers=drivers),
@@ -217,6 +221,7 @@ def open_scheduler(
             harness_version=harness.version,
             tested_version=chooser.tested_version,
             selftest_id=chooser.selftest_id,
+            replayed_version=partial(replayed_version, store, replay_dir=replay_dir),
             installation_changed=installation_changed,
             rng=secrets.token_bytes,
         )

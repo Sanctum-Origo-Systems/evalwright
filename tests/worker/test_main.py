@@ -29,6 +29,7 @@ from evalwright.adapters import claude_config
 from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
 from evalwright.adapters.claude_code import ClaudeCode, policy_hash
 from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.adapters.replay import ReplayHarness
 from evalwright.classes.checks import NO_EARLIER_REVIEW, earlier_review_json
 from evalwright.cli.client import ClientError
 from evalwright.core.clock import FakeClock, SystemClock
@@ -310,6 +311,17 @@ def test_by_default_it_runs_claude_code_and_calls_the_socket_from_stdin(
     assert request["method"] == "worker.heartbeat"
     assert request["params"] == {"attempt_id": 41}
     assert not (ctx.home / "config.yaml").exists()
+
+
+def test_with_a_recording_it_replays_that_one(ctx, run_main, monkeypatch, tmp_path):
+    received = []
+    monkeypatch.setattr(entry, "run_attempt", lambda *args, graders: received.append(args[1]))
+    clock = FakeClock(START)
+    run_main(dataclasses.replace(ctx, recording=tmp_path / "recording"), clock=clock)
+    [harness] = received
+    assert type(harness) is ReplayHarness
+    assert harness._recording == tmp_path / "recording"
+    assert harness._clock is clock
 
 
 def test_a_call_that_gets_no_answer_ends_at_the_time_limit(short_tmp, monkeypatch, no_hang):

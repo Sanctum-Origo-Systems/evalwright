@@ -28,6 +28,7 @@ from evalwright.core.types import (
 from evalwright.daemon.identities import issue_tokens_in
 from evalwright.daemon.leases import FailReason, Leases, Spawner
 from evalwright.daemon.preflight import Preflight
+from evalwright.daemon.replays import REPLAY
 from evalwright.store.repo import (
     SqliteStore,
     append_audit,
@@ -57,7 +58,8 @@ class _Failure(NamedTuple):
 class _Ready(NamedTuple):
     """What a task that passed preflight runs with."""
 
-    endpoint: str  # its ID in the config
+    endpoint: str  # its ID in the config, or ``REPLAY``
+    harness: str  # ``REPLAY`` for a task that replays, which has no endpoint and no self-test
     harness_version: str
     selftest_id: int | None  # the passing self-test that the endpoint was chosen by
 
@@ -107,6 +109,11 @@ class Scheduler:
     ``SELFTEST_REQUIRED``. ``selftest_id()`` is the ID of that self-test's row, or None. The attempt
     keeps it.
 
+    ``replayed_version(task)`` is the recorded harness version if the task replays a recording, else
+    None. It is called once for each dispatch, before ``choose_endpoint`` and outside a transaction.
+    What it raises fails the task. For a task that replays, none of the functions above is called:
+    no harness starts, so there is no endpoint to choose and no self-test to look for.
+
     ``stops_within(seconds)`` waits until the daemon is stopping, but no longer than that, and
     returns whether it is. The loop sets it. By default it says no at once.
 
@@ -129,6 +136,7 @@ class Scheduler:
         harness_version: Callable[[], str],
         tested_version: Callable[[], str | None] = lambda: None,
         selftest_id: Callable[[], int | None] = lambda: None,
+        replayed_version: Callable[[Task], str | None] = lambda task: None,
         installation_changed: Callable[[], bool] = lambda: False,
         rng: Callable[[int], bytes],
     ) -> None:
@@ -146,6 +154,7 @@ class Scheduler:
         self._harness_version = harness_version
         self._tested_version = tested_version
         self._selftest_id = selftest_id
+        self._replayed_version = replayed_version
         self._installation_changed = installation_changed
         self._rng = rng
         self._store = SqliteStore(conn, clock)
@@ -244,12 +253,15 @@ class Scheduler:
         """Choose the endpoint, run the checks and read the harness version, in that order.
 
         All of it is outside a transaction. The checks may ask the task's source host, so none runs
-        for a task whose class doesn't load or that has no endpoint.
+        for a task whose class doesn't load or that has no endpoint. For a task that replays a
+        recording, only the checks are run.
         """
         try:
             class_spec(task.class_)
-            endpoint = self._choose_endpoint(task)
-            tested_version, selftest_id = self._tested_version(), self._selftest_id()
+            replayed_version = self._replayed_version(task)
+            if replayed_version is None:
+                endpoint = self._choose_endpoint(task)
+                tested_version, selftest_id = self._tested_version(), self._selftest_id()
             self._preflight.run(task, self._home / "tasks" / str(task.id))
         except EvalwrightError as error:
             data = error.data or {}
@@ -261,6 +273,8 @@ class Scheduler:
             )
         except Exception as error:
             return _bug(error)
+        if replayed_version is not None:
+            return _Ready(REPLAY, REPLAY, replayed_version, None)
         try:
             version = self._harness_version()  # it starts a process
         except Exception as error:
@@ -268,7 +282,7 @@ class Scheduler:
         # The harness may have updated itself since the choice, such as during a slow fetch.
         if tested_version is not None and version != tested_version:
             return _Failure(ErrorCode.SELFTEST_REQUIRED, _SELFTEST_PRESENT)
-        return _Ready(endpoint, version, selftest_id)
+        return _Ready(endpoint, self._harness, version, selftest_id)
 
     def _fail(self, task_id: int, failure: _Failure) -> bool:
         """Fail the task. Returns False, or True if it was cancelled and so is left alone.
@@ -325,7 +339,9 @@ class Scheduler:
                 task = self._store.get_task(task_id)
                 if task.state is TaskState.CANCELLED:
                     return True
-                if not self._endpoint_allows(ready.endpoint, task):
+                # By the harness: an endpoint in the config may have the ID ``replay`` too.
+                replays = ready.harness == REPLAY
+                if not replays and not self._endpoint_allows(ready.endpoint, task):
                     self._add_failure(task_id, _Failure(ErrorCode.LABEL_BLOCKED, _ENDPOINT_LABEL))
                     return False
                 now = self._clock.now()
@@ -405,7 +421,7 @@ class Scheduler:
                 "uid": uid,
                 "task_id": task_id,
                 "endpoint": ready.endpoint,
-                "harness": self._harness,
+                "harness": ready.harness,
                 "harness_version": ready.harness_version,
                 "state": AttemptState.RUNNING,
                 "started_at": now,
