@@ -141,6 +141,9 @@ On both, the change is compared with the project's default branch. For another t
 
 git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
 `--about -` to give them on stdin. Without `--about`, the reviewer sees only the commit messages.
+After a line `Background:` you can add what the change doesn't show, such as earlier fixes or known
+risks. The reviewer uses it to decide where to look closely. It is asked not to quote it, but nothing
+can check that: leave out what the author of the change must not see.
 
 ```sh
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/7 --about about.txt
