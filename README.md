@@ -4,8 +4,8 @@ A local agent runtime that drafts code reviews and leaves every decision to you.
 
 > **Status: 0.2, an early version.** It installs from a checkout, reviews a GitLab merge request or
 > a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
-> [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, live
-> eval runs, and the commands `reset`, `audit` and `label`.
+> [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, and
+> the commands `reset`, `audit` and `label`.
 
 ## What it is
 
@@ -327,11 +327,36 @@ uv run evalwright daemon --foreground
 uv run evalwright eval --replay
 ```
 
+### See how often a review finds a planted bug
+
+`evalwright eval --live` has Claude Code review the made-up merge requests in `evals/fixtures/`, three
+times each, and counts how often each grader passed, such as `planted_found: 2 of 3`. **Each review is
+a paid run,** on the first endpoint that takes `public` and has passed its self-test. Like the
+recordings, the made-up merge requests are only in a checkout, so start the daemon there, as above.
+
+`--only` names one of them, and without it all are reviewed. Without `--paid-runs`, or with another
+number than it needs, nothing starts, and the error says how many runs there would be and on which
+endpoint. The second command starts them:
+
+```sh
+uv run evalwright eval --live --only mr-none-check
+uv run evalwright eval --live --only mr-none-check --paid-runs 3
+```
+
+- The daemon runs one task at a time, so your own reviews wait until these are done.
+- No drafts are left to decide on.
+- Ctrl-C ends the command, but not the reviews. The first line names their tasks: stop each with
+  `evalwright cancel <id>`.
+- A review whose process is lost isn't retried, because that would be one more paid run.
+- It exits 0 if every review ran to its end, whatever it found, and 1 if one failed or was cancelled:
+  `evalwright show <id>` says why. Whether the counts are good enough is for you to say.
+
 ### If a task fails
 
 `evalwright show <id>` has these words in `fail_code`, `fail_reason`, `error_code` or
 `terminal_reason`. "Retried" means that the task goes back to `queued` by itself, up to three times,
-after 1, 5 and 25 minutes. A task in the state `failed` is over: add it again.
+after 1, 5 and 25 minutes. A task of `evalwright eval --live` is never retried. A task in the state
+`failed` is over: add it again.
 
 | It says | What it means | What to do |
 |---|---|---|

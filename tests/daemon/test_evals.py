@@ -1,9 +1,11 @@
-"""``eval.run`` and ``eval.report`` on the daemon's socket (SPEC.md#replayed-eval-runs).
+"""``eval.run`` and ``eval.report`` on the daemon's socket.
 
-One test replays a recording with real workers. ``tests/cli/test_evals.py`` does it with the real
-daemon process.
+SPEC.md#replayed-eval-runs and SPEC.md#live-eval-runs. One test replays a recording with real
+workers. ``tests/cli/test_evals.py`` does it with the real daemon process, and has the live runs
+with real workers.
 """
 
+import contextlib
 import json
 import shutil
 import threading
@@ -11,8 +13,10 @@ from functools import partial
 from pathlib import Path
 
 import pytest
-from task_daemon import FIXTURE_URL, NOW, fixture_driver, serve
+from loop_processes import PASSING, ReviewHarness, pass_self_test
+from task_daemon import FIXTURE_URL, FIXTURES, NOW, fixture_driver, serve
 
+from evalwright.adapters.base import SelfTestReport
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 from evalwright.daemon import evals
@@ -102,15 +106,16 @@ def test_a_run_is_audited_before_its_tasks(daemon):
 @pytest.mark.parametrize(
     "params",
     [
-        {"mode": "live"},
+        {"mode": MARKER},
         {},
         {"mode": None},
         {"mode": ["replay"]},
         {"mode": "replay", "fixture": "mr-none-check"},
+        {"mode": "replay", "paid_runs": 3},
         {"mode": "replay", "k": 1},
         {"mode": "replay", MARKER: 1},
     ],
-    ids=["live", "none", "null", "list", "fixture", "k", "unknown"],
+    ids=["other", "none", "null", "list", "fixture", "paid-runs", "k", "unknown"],
 )
 def test_other_params_of_a_run_are_refused(daemon, params):
     error = daemon.call("eval.run", **params)["error"]
@@ -128,8 +133,12 @@ def test_an_added_task_can_not_ask_for_a_replay(daemon, param):
 
 @pytest.mark.parametrize(
     ("method", "params"),
-    [("eval.run", {"mode": "replay"}), ("eval.report", {"eval_run_id": 1})],
-    ids=["run", "report"],
+    [
+        ("eval.run", {"mode": "replay"}),
+        ("eval.run", {"mode": "live", "paid_runs": 3, "fixture": "mr-none-check"}),
+        ("eval.report", {"eval_run_id": 1}),
+    ],
+    ids=["run", "live-run", "report"],
 )
 @pytest.mark.parametrize("which", [0, 1], ids=["runner", "bridge"])
 def test_a_worker_token_is_refused(daemon, method, params, which):
@@ -218,11 +227,14 @@ def _report(daemon):
 
 def test_a_run_passes_if_every_task_passed_every_grader(run):
     entry = {"fixture": "mr-none-check", "passed": 3, "counted": 3}
+    task = {"fixture": "mr-none-check", "state": "graded", "terminal_reason": None}
     assert run.call("eval.report", eval_run_id=1)["result"] == {
         "eval_run_id": 1,
         "mode": "replay",
         "k": 3,
+        "endpoint": "replay",
         "passed": True,
+        "tasks": [{"task_id": task_id} | task for task_id in (1, 2, 3)],
         "graders": [entry | {"grader": "schema"}, entry | {"grader": "scope"}],
     }
     # The end of a run isn't stored yet.
@@ -305,6 +317,212 @@ def test_other_params_of_a_report_are_refused(run, params):
     error = run.call("eval.report", **params)["error"]
     assert error["code"] == INVALID_PARAMS
     assert MARKER not in str(error)
+
+
+# Live runs
+
+WORK = "{ id: work, harness: claude_code, auth: subscription_login, labels: [%s] }"
+LIVE = {"mode": "live", "fixture": "mr-none-check"}
+FAILING = SelfTestReport(False, '{"probes": []}', None)
+
+
+@pytest.fixture
+def make_live(short_tmp):
+    """Serve with one endpoint, ``work``, and a self-test for each of ``reports``, in order."""
+    with contextlib.ExitStack() as stack:
+
+        def make(*reports, labels="public"):
+            (short_tmp / "config.yaml").write_text(f"endpoints: [{WORK % labels}]\n")
+            daemon = stack.enter_context(serve(short_tmp, harness=ReviewHarness()))
+            for report in reports:
+                pass_self_test(daemon.store, daemon.config, report=report)
+            return daemon
+
+        yield make
+
+
+@pytest.fixture
+def live(make_live):
+    return make_live(PASSING)
+
+
+def _assert_nothing_added(daemon):
+    assert all(_rows(daemon, f"SELECT * FROM {table}") == [] for table in TABLES)
+    assert list((daemon.config.home / "tasks").iterdir()) == []
+
+
+def test_a_live_run_adds_its_row_and_three_public_tasks(live):
+    result = live.call("eval.run", **LIVE, paid_runs=3)["result"]
+    assert result == {"eval_run_id": 1, "task_ids": [1, 2, 3], "endpoint": "work"}
+    columns = "mode, suite, k, endpoint, harness_version, started_at"
+    assert _rows(live, f"SELECT {columns} FROM eval_runs") == [
+        ("live", "mvp-v1", 3, "work", "1.2.3", NOW)
+    ]
+    columns = "passed, commit_sha, baseline_sha256, ended_at"
+    assert _rows(live, f"SELECT {columns} FROM eval_runs") == [(None,) * 4]
+    columns = "owner, source, label, state, eval_run_id"
+    task = ("user", FIXTURE_URL, "public", "queued", 1)
+    assert _rows(live, f"SELECT {columns} FROM tasks") == [task] * 3
+    started, *rest = live.audit()
+    meta = {"eval_run_id": 1, "mode": "live", "suite": "mvp-v1", "k": 3, "endpoint": "work"}
+    assert started == (NOW, None, "user", "eval_started", meta | {"fixtures": ["mr-none-check"]})
+    assert [event[3] for event in rest] == ["queued", "label_set"] * 3
+
+
+@pytest.mark.parametrize("paid_runs", [{}, *({"paid_runs": n} for n in (2, 4, 0, -3))], ids=str)
+def test_another_number_of_paid_runs_is_refused_with_the_right_one(live, paid_runs):
+    error = live.call("eval.run", **LIVE, **paid_runs)["error"]
+    assert error["code"] == INVALID_PARAMS
+    assert error["message"] == (
+        "3 paid runs on the endpoint work: to start them, add --paid-runs 3"
+    )
+    _assert_nothing_added(live)
+
+
+@pytest.mark.parametrize("paid_runs", [True, "3", 3.0, None, [3]], ids=repr)
+def test_paid_runs_that_are_not_a_whole_number_are_refused(live, paid_runs):
+    error = live.call("eval.run", **LIVE, paid_runs=paid_runs)["error"]
+    assert error == {"code": INVALID_PARAMS, "message": "paid_runs is not a whole number"}
+    _assert_nothing_added(live)
+
+
+def test_without_a_fixture_it_is_every_folder(live):
+    folders = sorted(path.name for path in FIXTURES.iterdir() if path.is_dir())
+    needed = 3 * len(folders)
+    error = live.call("eval.run", mode="live", paid_runs=3)["error"]
+    assert error["code"] == INVALID_PARAMS
+    assert error["message"].startswith(f"{needed} paid runs on the endpoint work: ")
+    _assert_nothing_added(live)
+
+    result = live.call("eval.run", mode="live", paid_runs=needed)["result"]
+    assert result["task_ids"] == list(range(1, needed + 1))
+    sources = _rows(live, "SELECT source, label FROM tasks ORDER BY id")
+    assert sources == [(f"fixture://{name}", "public") for name in folders for _ in range(3)]
+    assert live.audit()[0][4]["fixtures"] == folders
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        "../mr-none-check",
+        "mr-none-check/",
+        "fixture://mr-none-check",
+        "https://github.com/owner/repository/pull/1",
+        "manifest.json",
+        MARKER,
+        ".",
+        "",
+        None,
+        ["mr-none-check"],
+    ],
+    ids=repr,
+)
+def test_only_the_name_of_a_fixture_folder_is_taken(live, fixture):
+    error = live.call("eval.run", mode="live", fixture=fixture, paid_runs=3)["error"]
+    assert error["code"] == INVALID_PARAMS
+    assert MARKER not in str(error)
+    _assert_nothing_added(live)
+
+
+@pytest.mark.parametrize("param", ["source", "text", "endpoint", "k", MARKER])
+def test_a_live_run_takes_no_other_param(live, param):
+    error = live.call("eval.run", **LIVE, paid_runs=3, **{param: "work"})["error"]
+    assert error["code"] == INVALID_PARAMS
+    assert MARKER not in str(error)
+    _assert_nothing_added(live)
+
+
+# With a wrong number too: the endpoint is checked first.
+@pytest.mark.parametrize("paid_runs", [3, 4])
+@pytest.mark.parametrize(
+    ("reports", "labels", "code"),
+    [
+        ([PASSING], "work_confidential", ErrorCode.LABEL_BLOCKED),
+        ([], "public", ErrorCode.SELFTEST_REQUIRED),
+        ([PASSING, FAILING], "public", ErrorCode.SELFTEST_REQUIRED),
+    ],
+    ids=["label", "no-self-test", "newer-failure"],
+)
+def test_an_endpoint_that_may_not_run_it_is_refused(make_live, reports, labels, code, paid_runs):
+    daemon = make_live(*reports, labels=labels)
+    error = daemon.call("eval.run", **LIVE, paid_runs=paid_runs)["error"]
+    assert error["code"] == code
+    _assert_nothing_added(daemon)
+
+
+def _start_live(daemon, evals_dir, choose, **params):
+    return evals.start_eval_run(
+        *(daemon.conn, daemon.clock, daemon.config.home, {"mode": "live"} | params),
+        owner="user",
+        evals_dir=evals_dir,
+        choose=choose,
+        harness_version=lambda: "1.2.3",
+    )
+
+
+def _choose_nothing(label, class_):
+    raise AssertionError("an endpoint was chosen")
+
+
+def test_without_the_fixtures_it_is_refused_before_an_endpoint_is_chosen(daemon, tmp_path):
+    with pytest.raises(EvalwrightError) as caught:
+        _start_live(daemon, tmp_path / MARKER, _choose_nothing, fixture="mr-none-check")
+    error = caught.value
+    assert error.code is ErrorCode.PREFLIGHT_FAILED
+    assert error.data["check"] == "eval_files"
+    text = f"{error.message} {error.data}"
+    assert MARKER not in text
+    assert str(tmp_path) not in text
+    _assert_nothing_added(daemon)
+
+
+def test_only_folders_with_the_name_of_a_fixture_count(daemon, tmp_path):
+    fixtures = tmp_path / "fixtures"
+    for name in ("mr-two", "mr-one", "__pycache__"):
+        (fixtures / name).mkdir(parents=True)
+    (fixtures / "mr-file").write_text("")
+    (fixtures / "mr-link").symlink_to(fixtures / "mr-one")
+    asked = []
+
+    def choose(label, class_):
+        asked.append((label, class_))
+        return "work"
+
+    result = _start_live(daemon, tmp_path, choose, paid_runs=6)
+    assert result["endpoint"] == "work"
+    assert asked == [(TaskLabel.PUBLIC, "mr_review")]
+    sources = _rows(daemon, "SELECT source FROM tasks ORDER BY id")
+    assert sources == [("fixture://mr-one",)] * 3 + [("fixture://mr-two",)] * 3
+
+
+def test_a_report_of_a_live_run_has_its_tasks_and_no_verdict(live):
+    live.call("eval.run", **LIVE, paid_runs=3)
+    for task_id, reason in ((1, "ok"), (2, "error")):
+        attempt_id = _add_attempt(live, task_id, state=reason)
+        _add_grades(live, task_id, attempt_id, **PASSES)
+        _set_state(live, task_id, "graded")
+        with transaction(live.conn):
+            live.conn.execute(
+                "UPDATE attempts SET terminal_reason = ? WHERE id = ?", (reason, attempt_id)
+            )
+    for state in ("queued", "cancelled"):
+        _set_state(live, 3, state)
+        result = live.call("eval.report", eval_run_id=1)["result"]
+        assert (result["mode"], result["endpoint"], result["passed"]) == ("live", "work", None)
+        same = {"fixture": "mr-none-check"}
+        assert result["tasks"] == [
+            same | {"task_id": 1, "state": "graded", "terminal_reason": "ok"},
+            same | {"task_id": 2, "state": "graded", "terminal_reason": "error"},
+            same | {"task_id": 3, "state": state, "terminal_reason": None},
+        ]
+        assert [grader["passed"] for grader in result["graders"]] == [1, 1]
+
+
+def test_a_live_run_in_which_every_grader_passed_has_no_verdict_either(live):
+    for task_id in live.call("eval.run", **LIVE, paid_runs=3)["result"]["task_ids"]:
+        _add_grades(live, task_id, _add_attempt(live, task_id), **PASSES)
+        _set_state(live, task_id, "graded")
+    assert _report(live) == (None, {"schema": (3, 3), "scope": (3, 3)})
 
 
 # With real workers

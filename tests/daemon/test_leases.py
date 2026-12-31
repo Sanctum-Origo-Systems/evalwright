@@ -67,13 +67,13 @@ def spawner(clock):
     return FakeSpawner(clock)
 
 
-def _add_task(conn, store, *, fixture=False):
+def _add_task(conn, store, *, fixture=False, mode="replay"):
     if fixture:
         with transaction(conn):
             conn.execute(
                 "INSERT INTO eval_runs (id, mode, suite, k, endpoint, harness_version, started_at) "
-                "VALUES (?, 'replay', 'mvp-v1', 1, 'fake', '1.0.0', 0)",
-                (EVAL_RUN,),
+                "VALUES (?, ?, 'mvp-v1', 1, 'fake', '1.0.0', 0)",
+                (EVAL_RUN, mode),
             )
     return store.insert_task(
         owner="user",
@@ -406,6 +406,30 @@ def test_a_fixture_task_is_not_retried_for_any_other_reason(conn, store, leases,
     _start(conn, store, task_id)
     assert _fail(conn, store, leases, task_id, reason) is TaskState.FAILED
     assert store.get_task(task_id).not_before == 0
+
+
+@pytest.mark.parametrize("alive", [False, True], ids=["worker-lost", "lease-lost"])
+def test_a_lost_attempt_of_a_live_eval_run_is_not_retried(conn, store, leases, spawner, alive):
+    task_id = _add_task(conn, store, fixture=True, mode="live")
+    _add_lease(conn, _start(conn, store, task_id), task_id)
+    if alive:
+        spawner.processes[1001] = 7
+    leases.expire(NOW + TTL, spawner)
+    spawner.processes.clear()
+    leases.expire(NOW + TTL, spawner)
+    task = store.get_task(task_id)
+    assert (task.state, task.not_before) == (TaskState.FAILED, 0)
+    assert (task.fail_code, task.fail_reason) == (None, "lease_lost" if alive else "worker_lost")
+    assert conn.execute("SELECT count(*) FROM attempts").fetchone() == (1,)
+    assert conn.execute("SELECT * FROM leases").fetchall() == []
+
+
+@pytest.mark.parametrize("reason", RETRYABLE)
+def test_no_reason_requeues_a_task_of_a_live_eval_run(conn, store, leases, reason):
+    task_id = _add_task(conn, store, fixture=True, mode="live")
+    _start(conn, store, task_id)
+    assert _fail(conn, store, leases, task_id, reason) is TaskState.FAILED
+    assert store.get_task(task_id).fail_reason == reason
 
 
 @pytest.mark.parametrize("reason", [FailReason.WORKER_LOST, FailReason.TURN_CAP])
