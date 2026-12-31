@@ -95,7 +95,7 @@ Review a merge request. These are its files:
 - `/fox/work/diff.patch` is the change, a unified diff from base to head.
 - `/fox/files` is a folder with a snapshot of the head revision: the repository after the change.
 - `/fox/spec.md` is the title and description of the merge request, copied by the user. It is empty
-  if there is none.
+  if there is none. After a line `Background:` it may have background that the user added.
 - `/fox/old.json` has the comments of an earlier review of this merge request, as JSON. Its list is
   empty if there is none.
 
@@ -106,6 +106,11 @@ The description says what the change is meant to do. Don't report a change of be
 it is one, if the description says that it is meant. Report what it breaks, and where the code
 doesn't do what the description says. What the description claims isn't proof that the code is
 right.
+
+If there is background, such as earlier fixes or known risks, use it only to decide where to look
+closely, and check that the change doesn't undo an earlier fix. It isn't what the change is for, and
+it excuses no problem. Report only what the code shows, and don't quote the background in a comment:
+the author of the change reads the comments.
 
 Review the change in the diff. Look for bugs and for security holes that it adds, and read the code
 around each changed part in the snapshot before you comment on it. Report only what you can point to
