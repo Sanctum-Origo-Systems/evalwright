@@ -153,6 +153,10 @@ user; `-` reads them from stdin. The CLI sends them as the `text` of `task.add`,
 writes that to the task's `spec.md`. They are 1 to 20,000 characters of UTF-8 and not only white
 space. Anything else is a usage error that quotes nothing of the file, and no task is added. Like
 the diff, they are someone else's text and no proof: the prompt names the file and holds none of it.
+After a line `Background:` the user may add what the change itself doesn't show, such as earlier
+fixes or known risks. The prompt asks the model to use that only to decide where to look closely: it
+is not what the change is for, it excuses no problem, and no comment quotes it. The runner can't
+check the last one, so nothing belongs there that the author of the change must not see.
 
 ## Error codes
 

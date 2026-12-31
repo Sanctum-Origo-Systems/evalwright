@@ -100,6 +100,9 @@ work.
    To reject the draft instead, run `evalwright reject 1`. If you changed its files yourself, accept
    it with `evalwright accept 1 --edited`.
 
+   A review is one run of a model, and another run can find other things. So `comment` or `none`
+   doesn't mean that nothing serious is there.
+
 ### Your own merge requests
 
 **A pull request on GitHub** needs no login and no setup, but its repository has to be public:
@@ -179,6 +182,41 @@ restart the daemon and repeat the self-test.
 Set `ANTHROPIC_MODEL`. Without it, Claude Code or your provider picks a model, and your account may
 not be allowed to use that one: every run then ends with an API error such as 400.
 `evalwright show <id>` has the model that a task used.
+
+### More effort for a review
+
+Claude Code runs a review at the default effort of its model, often `medium`. For another one, set
+`CLAUDE_CODE_EFFORT_LEVEL` in the endpoint's `env` to `low`, `medium`, `high`, `xhigh` or `max`.
+Which of them a model has is in the documentation of Claude Code. More effort takes longer and costs
+more, and a review that reaches its limit of turns fails.
+
+Give the setting an endpoint of its own, before the old one. `evalwright show <id>` names the
+endpoint of a task, but not its effort:
+
+```yaml
+endpoints:
+  - id: my-login-high
+    harness: claude_code
+    auth: subscription_login
+    labels: [public, work_confidential]
+    env: { CLAUDE_CODE_EFFORT_LEVEL: high }
+  - { id: my-login, harness: claude_code, auth: subscription_login,
+      labels: [public, work_confidential] }
+```
+
+Restart the daemon, then run `evalwright doctor --live --endpoint my-login-high`. A task runs on the
+first endpoint that takes its label and has passed its self-test. To go back, put the old one first
+and restart the daemon.
+
+Claude Code ignores a misspelled level without a word. This shows the level that it would use, and
+calls no model. Put the other variables of the endpoint's `env` in front of it too:
+
+```sh
+CLAUDE_CODE_EFFORT_LEVEL=high claude -p "/effort status" --setting-sources ""
+```
+
+If your provider's model ID doesn't contain the name of the model, Claude Code may send no level.
+Then also set `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` to `"1"`.
 
 ### Old files
 
