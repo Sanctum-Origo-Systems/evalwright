@@ -136,8 +136,26 @@ replaces the whole list in `config.yaml`.
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/1
 ```
 
-On both, the change is compared with the project's default branch. For another target, add
-`?target=<branch>` to the URL and put it in quotes.
+Some GitLab instances serve git over SSH under another host name than the website. evalwright connects
+to the host of the link, so the fetch then fails, and so does `ssh -T git@gitlab.example.com`, although
+your login is fine. Name the git host in your `~/.ssh/config`:
+
+```
+Host gitlab.example.com
+  HostName ssh.gitlab.example.com
+  HostKeyAlias ssh.gitlab.example.com
+  User git
+```
+
+- The links and evalwright's config keep the website's host name, here `gitlab.example.com`.
+- ssh doesn't use the settings of a `Host ssh.gitlab.example.com` block for this name. A key, a
+  certificate or a jump host from there has to apply to both names, for example with both on that
+  block's line: `Host gitlab.example.com ssh.gitlab.example.com`.
+- The git host must already be in your `known_hosts`: evalwright never adds a host key.
+- `ssh -G git@gitlab.example.com` shows the settings that ssh will use, without connecting.
+
+On GitLab and GitHub, the change is compared with the project's default branch. If it goes into
+another branch, name that one with `--target <branch>`.
 
 git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
 `--about -` to give them on stdin. Without `--about`, the reviewer sees only the commit messages.
@@ -330,10 +348,10 @@ uv run evalwright eval --replay
 ### See how often a review finds a planted bug
 
 `evalwright eval --live` has Claude Code review the made-up merge requests in `evals/fixtures/`, three
-times each, and counts how often each grader passed, such as `planted_found: 2 of 3`. **Each review is
-a paid run,** on the first endpoint that takes `public` and has passed its self-test, or on the one
-that `--endpoint` names. Like the recordings, the made-up merge requests are only in a checkout, so
-start the daemon there, as above.
+times each, and counts how often the planted bug was found, such as `2 of 3`. **Each review is a paid
+run,** on the first endpoint that takes `public` and has passed its self-test, or on the one that
+`--endpoint` names. Like the recordings, the made-up merge requests are only in a checkout, so start
+the daemon there, as above.
 
 `--only` names one of them, and without it all are reviewed. Without `--paid-runs`, or with another
 number than it needs, nothing starts, and the error says how many runs there would be and on which
@@ -364,6 +382,33 @@ uv run evalwright eval --live --only mr-none-check --paid-runs 3 --endpoint clau
 With or without `--endpoint`, all reviews of a run are on the endpoint that it started with. If you
 remove or change that endpoint meanwhile, or it fails a newer self-test, the remaining reviews fail
 without a paid run.
+
+`evalwright eval --report <id>` shows a run again, by the ID in its first line. It starts nothing, and
+works while the run is still going on, and also after the files of its tasks are deleted:
+
+```
+$ uv run evalwright eval --report 5
+eval run 5 ended: live, k 3, endpoint work, prompt b34eaef5
+model example-model, Claude Code 1.2.3, 6 attempts, $0.48, median 18 s
+fixture              bug found  trap left alone
+mr-kiln-places       2 of 3     3 of 3
+mr-none-check        3 of 3     3 of 3
+other checks: all passed
+not found: task 14 mr-kiln-places
+```
+
+- `trap left alone` counts the reviews that didn't report the harmless code that looks like a bug.
+- `other checks` names the tasks that failed any other grader, and `not found` those that missed the
+  bug. Their comments are in `~/evalwright/tasks/<id>/artifacts/review.json` until they are deleted.
+- A review that failed counts as a miss. One that you cancelled isn't counted.
+- A cost, time or model that Claude Code didn't report is left out, or `unknown` if there is none.
+- `prompt` is the start of the hash of the prompt that the run started with. To compare two prompts,
+  start one run with each. Don't restart the daemon from a checkout with another prompt while a run
+  is going on: its later reviews would use that one, and the report wouldn't say so. A run from
+  before the hash was kept has `prompt unknown`.
+
+To compare two runs, put their reports next to each other. evalwright doesn't say which is better: with
+three reviews of each merge request, a small difference means nothing.
 
 ### If a task fails
 

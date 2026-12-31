@@ -2,7 +2,7 @@
 
 ``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape``, ``report`` and
 ``shown_gate_status`` too. ``clean.py`` uses the middle three of these, and ``doctor.py`` uses
-``report``.
+``report``. ``evals.py`` uses the middle three and ``wrap``.
 
 What a command raises, ``main`` prints as one line and turns into the exit code.
 """
@@ -10,6 +10,7 @@ What a command raises, ``main`` prints as one line and turns into the exit code.
 import argparse
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from evalwright.cli.text import fitting, one_line
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.daemon.rpc import INVALID_PARAMS
+from evalwright.drivers.gitlab_url import _BRANCH
 
 CALL_SECONDS = 30.0
 """How long a call may take. The daemon itself waits up to 5 s for a locked database."""
@@ -83,6 +85,17 @@ class AboutRefusedError(ClientError):
         super().__init__(f"the file for --about {problem}")
 
 
+class TargetRefusedError(ClientError):
+    """The branch for ``--target`` isn't allowed: a usage error. The text doesn't repeat it."""
+
+    exit_code = 2
+
+    def __init__(self) -> None:
+        super().__init__(
+            "--target can't be used: a branch is 1 to 200 ASCII letters, digits, _, -, . and /"
+        )
+
+
 def add_commands(
     commands: argparse._SubParsersAction, add_flags: Callable[[argparse.ArgumentParser], None]
 ) -> None:
@@ -97,6 +110,12 @@ def add_commands(
         "--about",
         metavar="<file>",
         help="a file with the title and description of the PR or MR, or - for stdin",
+    )
+    mr.add_argument(
+        "--target",
+        metavar="<branch>",
+        help="the branch that the PR or MR goes into; without this option, the one that ?target= "
+        "in the URL names, or else the project's default branch",
     )
     mr.set_defaults(func=_cmd_add_mr)
     status = commands.add_parser("status", help="list the tasks, the newest first")
@@ -116,7 +135,8 @@ def add_commands(
 
 
 def _cmd_add_mr(args: argparse.Namespace) -> int:
-    params = {"class": "mr_review", "template": "mr", "source": args.url}
+    source = args.url if args.target is None else _with_target(args.url, args.target)
+    params = {"class": "mr_review", "template": "mr", "source": source}
     if args.about is not None:
         params["text"] = _read_about(args.about)
     try:
@@ -131,12 +151,23 @@ def _cmd_add_mr(args: argparse.Namespace) -> int:
     except ClientError as error:
         if error.code != INVALID_PARAMS:
             raise
-        # Of the params that the user chose, only the URL can be wrong: the text was checked.
+        # Of the params that the user chose, only the URL can be wrong: the rest was checked.
         text = error.message
         if not text.strip():
             text = "the daemon refused the URL without a reason: see evalwright add mr --help"
         raise SourceRefusedError(text) from error
     return 0
+
+
+def _with_target(url: str, branch: str) -> str:
+    """``url`` with ``?target=<branch>`` in place of its query and fragment.
+
+    Raises ``TargetRefusedError`` for a branch that isn't allowed: a ``#`` or ``&`` in it would cut
+    the name short, and the task would compare with another branch.
+    """
+    if _BRANCH.fullmatch(branch) is None:
+        raise TargetRefusedError
+    return f"{re.split('[?#]', url, maxsplit=1)[0]}?target={branch}"
 
 
 def _read_about(name: str) -> str:
@@ -359,7 +390,7 @@ def _show_lines(task: dict[str, object], clock: Clock, home: Path) -> list[str]:
             f"{decide}: evalwright accept {task_id} or evalwright reject {task_id}",
         ]
     # Escaped before it is wrapped: an escape is longer than its character.
-    return [piece for line in lines for piece in _wrap(one_line(line))]
+    return [piece for line in lines for piece in wrap(one_line(line))]
 
 
 def _value_lines(item: dict[str, object], names: Iterable[str], now: int) -> Iterator[str]:
@@ -377,7 +408,7 @@ def _value_lines(item: dict[str, object], names: Iterable[str], now: int) -> Ite
         yield f"  file ({file['bytes']} bytes): {file['path']}"
 
 
-def _wrap(line: str) -> Iterator[str]:
+def wrap(line: str) -> Iterator[str]:
     """``line`` in pieces that fit in ``MAX_COLUMNS``, all but the first one indented.
 
     It breaks at a space, which it drops, or else inside a word.

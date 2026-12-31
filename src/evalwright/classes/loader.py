@@ -4,6 +4,7 @@ A prompt is a ``string.Template`` text. ``build_context`` in ``daemon/context.py
 placeholders, which are absolute paths. The harness runs in the task's ``work`` folder.
 """
 
+import hashlib
 from dataclasses import dataclass, replace
 
 from evalwright.adapters.claude_settings import is_parsed_only
@@ -167,6 +168,14 @@ def class_spec(
         turn_cap=_lower(spec.turn_cap, turn_cap),
         wall_clock_minutes=_lower(spec.wall_clock_minutes, wall_clock_minutes),
     )
+
+
+def prompt_sha256(spec: ClassSpec) -> str:
+    """The hash that names the prompt of ``spec`` in ``run.json`` and in the audit of an eval run.
+
+    It is of the template. The filled-in prompt has the task's paths, so it differs for each task.
+    """
+    return hashlib.sha256(spec.prompt_template.encode("utf-8")).hexdigest()
 
 
 def validate(spec: ClassSpec) -> None:
