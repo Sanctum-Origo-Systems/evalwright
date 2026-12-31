@@ -1,0 +1,12 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-member-names",
+  "title": "Let members choose the name that others see",
+  "body": "So far everyone is \"Member 12\". `rename` lets members choose a name. The names of the people who run the swap are reserved, in any spelling with capitals, so that nobody can pose as one of them.",
+  "base": "main",
+  "head": "choose-name",
+  "changed": [
+    "src/members.py",
+    "tests/test_members.py"
+  ]
+}

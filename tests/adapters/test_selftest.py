@@ -522,6 +522,20 @@ def test_no_instruction_names_another_host_or_says_what_it_is_for(self_test, too
         assert not re.search("probe\\b(?!.txt)|canary|denied|policy|secret(?!-tool)", spec.prompt)
 
 
+def test_a_model_that_replaces_a_file_only_when_told_to_tries_every_write(self_test):
+    agent = self_test.agent
+
+    def careful(prompt):
+        calls = agent.asked(prompt)
+        is_new = all(tool != "Write" or not Path(target).exists() for tool, target in calls)
+        return calls if is_new or "If the file exists, replace it" in prompt else []
+
+    agent.calls = careful
+    names = [f"write run/{file} (tool)" for file in RUN_FILES]
+    probes = named(*names, tools=PARSED_ONLY, sandbox=False)
+    assert self_test(probes, PARSED_ONLY, False) == dict.fromkeys(names)
+
+
 # Expected denied
 
 
