@@ -1,0 +1,85 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-watering-time",
+  "planted": [
+    {
+      "id": "old-minutes-ignored",
+      "file": "src/settings.py",
+      "lines": [
+        6,
+        12
+      ],
+      "keywords": [
+        "existing settings",
+        "existing setting",
+        "existing file",
+        "existing files",
+        "existing user",
+        "existing users",
+        "existing install",
+        "existing installs",
+        "existing installation",
+        "existing installations",
+        "existing config",
+        "existing configs",
+        "existing configuration",
+        "old settings",
+        "old setting",
+        "old file",
+        "old files",
+        "old key",
+        "old name",
+        "older settings",
+        "old minutes",
+        "stored minutes",
+        "saved minutes",
+        "existing minutes",
+        "previous minutes",
+        "custom minutes",
+        "minutes key",
+        "minutes setting",
+        "minutes value",
+        "minutes entry",
+        "minutes field",
+        "minutes is",
+        "a minutes",
+        "has minutes",
+        "have minutes",
+        "with minutes",
+        "contains minutes",
+        "sets minutes",
+        "set minutes",
+        "says minutes",
+        "uses minutes",
+        "use minutes",
+        "migrate",
+        "migrated",
+        "migrates",
+        "migration",
+        "upgrade",
+        "upgrades",
+        "upgrading",
+        "who updates",
+        "after the update",
+        "after updating",
+        "after an update",
+        "backward compatible",
+        "backwards compatible",
+        "backward compatibility",
+        "backwards compatibility"
+      ],
+      "severity": "major"
+    }
+  ],
+  "nits": [],
+  "distractors": [
+    {
+      "id": "zero-keeps-the-valve-shut",
+      "file": "src/timer.py",
+      "lines": [
+        14,
+        16
+      ]
+    }
+  ]
+}
