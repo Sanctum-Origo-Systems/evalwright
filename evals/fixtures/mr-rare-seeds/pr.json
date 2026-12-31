@@ -1,0 +1,21 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-rare-seeds",
+  "title": "Two keepers for the seeds of rare jars",
+  "body": "Some jars hold the last seeds of a variety, and last spring one of them was given away by mistake. `rare <jar>` now marks such a jar. After that its seeds leave the house only if a second keeper has typed `agree <jar> <grams>`.\n\nAll three ways out ask for it: the desk, the post and swaps. The mark belongs to the jar and not to the variety, because a variety that is rare from 2019 can be plentiful from 2025. A jar that is filled from a rare one at the bench is rare as well. The list shows a star in front of rare jars.",
+  "base": "main",
+  "head": "rare-jars",
+  "changed": [
+    "README.md",
+    "src/bench.py",
+    "src/cli.py",
+    "src/desk.py",
+    "src/house.py",
+    "src/listing.py",
+    "src/post.py",
+    "src/rare.py",
+    "src/swaps.py",
+    "tests/test_listing.py",
+    "tests/test_rare.py"
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-bed-search",
+  "planted": [
+    {
+      "id": "stored-names-no-longer-match",
+      "file": "src/text.py",
+      "lines": [
+        6,
+        10
+      ],
+      "keywords": [
+        "stored day",
+        "stored days",
+        "stored date",
+        "stored dates",
+        "saved day",
+        "saved days",
+        "last day",
+        "old form",
+        "old name",
+        "old names",
+        "old spelling",
+        "for a new one",
+        "for new ones",
+        "new bed",
+        "new beds",
+        "as new",
+        "as unfed",
+        "stored key",
+        "stored keys",
+        "stored name",
+        "stored names",
+        "stored under",
+        "saved under",
+        "noted under",
+        "recorded under",
+        "existing key",
+        "existing keys",
+        "existing entry",
+        "existing entries",
+        "old key",
+        "old keys",
+        "old entry",
+        "old entries",
+        "last dose",
+        "last fed",
+        "last feeding",
+        "never fed",
+        "never been fed",
+        "never had a dose",
+        "fed again",
+        "feeds again",
+        "fed twice",
+        "second dose",
+        "extra dose",
+        "dose too early",
+        "fed too early",
+        "migrate",
+        "migrated",
+        "migration",
+        "who updates",
+        "after the update",
+        "after an update",
+        "after updating"
+      ],
+      "severity": "major"
+    }
+  ],
+  "nits": [],
+  "distractors": [
+    {
+      "id": "nothing-typed-means-every-bed",
+      "file": "src/search.py",
+      "lines": [
+        25,
+        27
+      ]
+    }
+  ]
+}

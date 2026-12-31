@@ -1,0 +1,43 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-rare-seeds",
+  "planted": [
+    {
+      "id": "market-packets-lose-the-mark",
+      "file": "src/rare.py",
+      "lines": [
+        17,
+        66
+      ],
+      "keywords": [
+        "market",
+        "pack",
+        "calls store split",
+        "calls house store split",
+        "call store split directly",
+        "calls split directly",
+        "other callers of store split",
+        "other caller of store split",
+        "another caller of store split",
+        "callers of store split",
+        "unmarked packet",
+        "unmarked packets",
+        "packets are unmarked",
+        "packets aren't marked",
+        "packets are not marked"
+      ],
+      "severity": "blocker"
+    }
+  ],
+  "nits": [],
+  "distractors": [
+    {
+      "id": "one-keeper-may-mark",
+      "file": "src/cli.py",
+      "lines": [
+        47,
+        48
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-kiln-places",
+  "title": "Use the desk and the tablet at the same time",
+  "body": "Until now the tablet beside the kiln had to be stopped before somebody worked at the desk, because one program overwrote what the other had saved. Now `book`, `cancel` and `move` take a lock, read the file again, and write it before they let go. Whoever finds the lock taken waits up to five seconds and is then asked to try again.\n\nThe file is also replaced as a whole when it is saved, so the list never shows half of it.",
+  "base": "main",
+  "head": "kiln-lock",
+  "changed": [
+    "README.md",
+    "src/bookings.py",
+    "src/lock.py",
+    "src/store.py",
+    "tests/test_bookings.py",
+    "tests/test_lock.py",
+    "tests/test_store.py"
+  ]
+}

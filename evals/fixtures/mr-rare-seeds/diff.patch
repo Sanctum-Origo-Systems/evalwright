@@ -1,0 +1,334 @@
+diff --git a/README.md b/README.md
+index f311435..256e783 100644
+--- a/README.md
++++ b/README.md
+@@ -8,4 +8,8 @@ bring some back in autumn. Whoever has a login on that computer is a keeper.
+ - `move` and `decant` are the work at the bench: a jar gets another shelf, or fills a smaller one.
+ - `market <grams>` fills the packets for the spring market, one from each full jar.
+ 
+-`jars.json` has the jars and `ledger.txt` one line for everything that left.
++Some jars hold the last seeds of a variety. `rare <jar>` marks such a jar, and from then on its seeds
++leave the house only after a second keeper typed `agree <jar> <grams>`. That holds for one time.
++
++`jars.json` has the jars and `ledger.txt` one line for everything that left. The marks are in
++`rare.json`.
+diff --git a/src/bench.py b/src/bench.py
+index 8f8b190..5b984ee 100644
+--- a/src/bench.py
++++ b/src/bench.py
+@@ -16,6 +16,6 @@ def move(house: House, number: int, shelf: str) -> Jar:
+ 
+ def decant(house: House, number: int, grams: int, shelf: str) -> Jar:
+     """Fill ``grams`` of a jar into a smaller one, such as a packet for the desk."""
+-    packet = house.store.split(number, grams, shelf)
++    packet = house.rare.split(house.store, number, grams, shelf)
+     house.store.save()
+     return packet
+diff --git a/src/cli.py b/src/cli.py
+index 8ebc37d..e5459a1 100644
+--- a/src/cli.py
++++ b/src/cli.py
+@@ -21,6 +21,8 @@ def _parser() -> argparse.ArgumentParser:
+     commands.add_parser("list")
+     commands.add_parser("market").add_argument("grams", type=int)
+     for name, texts in {
++        "rare": [],
++        "agree": [],
+         "move": ["shelf"],
+         "decant": ["shelf"],
+         "hand-out": ["member"],
+@@ -29,7 +31,7 @@ def _parser() -> argparse.ArgumentParser:
+     }.items():
+         command = commands.add_parser(name)
+         command.add_argument("jar", type=int)
+-        if name != "move":
++        if name not in ("rare", "move"):
+             command.add_argument("grams", type=int)
+         for text in texts:
+             command.add_argument(text)
+@@ -41,6 +43,13 @@ def _parser() -> argparse.ArgumentParser:
+ 
+ def run(house: House, args: argparse.Namespace) -> list[str]:
+     match args.command:
++        case "rare":
++            # One keeper is enough here: a mark only ever makes the rules stricter.
++            house.rare.mark(house.store.jar(args.jar).number)
++        case "agree":
++            jar = house.store.jar(args.jar)
++            house.rare.agree(jar.number, args.grams, house.keeper)
++            return [f"another keeper may now let {args.grams} g of {jar.variety} go"]
+         case "move":
+             bench.move(house, args.jar, args.shelf)
+         case "decant":
+@@ -58,7 +67,7 @@ def run(house: House, args: argparse.Namespace) -> list[str]:
+             arrived = swaps.swap(house, args.jar, args.grams, args.library, theirs)
+             return [f"their seeds are in jar {arrived.number}"]
+         case "list":
+-            return listing(house.store.jars())
++            return listing(house.store.jars(), house.rare.is_rare)
+     return ["done"]
+ 
+ 
+diff --git a/src/desk.py b/src/desk.py
+index 6cf068f..d4c1076 100644
+--- a/src/desk.py
++++ b/src/desk.py
+@@ -8,7 +8,9 @@ def hand_out(house: House, number: int, grams: int, member: str) -> Jar:
+     """Give ``grams`` of a jar to ``member``, and return what is left of the jar."""
+     jar = house.store.jar(number)
+     left = take(jar, grams)
++    house.rare.check(number, grams, house.keeper)
+     house.store.put(left)
+     house.store.save()
++    house.rare.use(number)
+     house.ledger.write(jar, grams, member, house.keeper)
+     return left
+diff --git a/src/house.py b/src/house.py
+index 36a8f7e..0a55c8c 100644
+--- a/src/house.py
++++ b/src/house.py
+@@ -4,6 +4,7 @@ from dataclasses import dataclass
+ from pathlib import Path
+ 
+ from src.ledger import Ledger
++from src.rare import Rare
+ from src.store import Store
+ 
+ 
+@@ -11,8 +12,9 @@ from src.store import Store
+ class House:
+     store: Store
+     ledger: Ledger
++    rare: Rare
+     keeper: str
+ 
+ 
+ def open_house(home: Path, keeper: str, today: str) -> House:
+-    return House(Store(home), Ledger(home, today), keeper)
++    return House(Store(home), Ledger(home, today), Rare(home), keeper)
+diff --git a/src/listing.py b/src/listing.py
+index 2cb42f5..da6db37 100644
+--- a/src/listing.py
++++ b/src/listing.py
+@@ -1,13 +1,15 @@
+ """The list of jars, for the screen."""
+ 
+-from collections.abc import Iterable
++from collections.abc import Callable, Iterable
+ 
+ from src.jars import Jar
+ 
+ 
+-def listing(jars: Iterable[Jar]) -> list[str]:
++def listing(jars: Iterable[Jar], is_rare: Callable[[int], bool]) -> list[str]:
++    """One line for each jar, with a star in front of the rare ones."""
+     lines = []
+     for jar in jars:
+         amount = f"{jar.grams} g" if jar.grams else "empty"
+-        lines.append(f"{jar.number:>4}  {jar.variety} {jar.year}  {amount}  {jar.shelf}")
++        star = "*" if is_rare(jar.number) else " "
++        lines.append(f"{star}{jar.number:>4}  {jar.variety} {jar.year}  {amount}  {jar.shelf}")
+     return lines
+diff --git a/src/post.py b/src/post.py
+index 8e7d022..16cb11d 100644
+--- a/src/post.py
++++ b/src/post.py
+@@ -12,7 +12,9 @@ def send(house: House, number: int, grams: int, name: str, address: str) -> str:
+         raise ValueError(f"a letter takes {LETTER_GRAMS} g at most")
+     jar = house.store.jar(number)
+     left = take(jar, grams)
++    house.rare.check(number, grams, house.keeper)
+     house.store.put(left)
+     house.store.save()
++    house.rare.use(number)
+     house.ledger.write(jar, grams, f"{name} by post", house.keeper)
+     return f"{name}\n{address}\n\n{jar.variety} {jar.year}, {grams} g"
+diff --git a/src/rare.py b/src/rare.py
+new file mode 100644
+index 0000000..8cf600b
+--- /dev/null
++++ b/src/rare.py
+@@ -0,0 +1,66 @@
++"""Rare jars: their seeds leave the house only when a second keeper has agreed.
++
++``rare.json`` has the numbers of the rare jars, and what is agreed and not used yet.
++"""
++
++import json
++from pathlib import Path
++
++from src.jars import Jar
++from src.store import Store
++
++
++class NotAgreed(ValueError):
++    """Seeds of a rare jar were about to leave without a second keeper."""
++
++
++class Rare:
++    def __init__(self, home: Path) -> None:
++        self._path = home / "rare.json"
++        self._jars: set[int] = set()
++        self._agreed: dict[int, dict] = {}
++        if self._path.exists():
++            stored = json.loads(self._path.read_text(encoding="utf-8"))
++            self._jars = set(stored["jars"])
++            self._agreed = {entry["jar"]: entry for entry in stored["agreed"]}
++
++    def mark(self, number: int) -> None:
++        """Make a jar rare. There is no way back, because the last seeds stay the last ones."""
++        self._jars.add(number)
++        self._save()
++
++    def is_rare(self, number: int) -> bool:
++        return number in self._jars
++
++    def split(self, store: Store, number: int, grams: int, shelf: str) -> Jar:
++        """Split a jar of ``store``. What comes out of a rare jar is rare as well."""
++        part = store.split(number, grams, shelf)
++        if self.is_rare(number):
++            self.mark(part.number)
++        return part
++
++    def agree(self, number: int, grams: int, keeper: str) -> None:
++        """Note that ``keeper`` agrees to ``grams`` of a jar, once. A newer note replaces it."""
++        if not self.is_rare(number):
++            raise ValueError(f"jar {number} isn't rare, so nobody has to agree")
++        self._agreed[number] = {"jar": number, "grams": grams, "keeper": keeper}
++        self._save()
++
++    def check(self, number: int, grams: int, keeper: str) -> None:
++        """Raise ``NotAgreed`` if ``keeper`` may not let ``grams`` of a jar out of the house."""
++        if not self.is_rare(number):
++            return
++        agreed = self._agreed.get(number)
++        if agreed is None or agreed["keeper"] == keeper:
++            raise NotAgreed(f"jar {number} is rare: another keeper has to agree first")
++        if grams > agreed["grams"]:
++            raise NotAgreed(f"only {agreed['grams']} g of jar {number} are agreed")
++
++    def use(self, number: int) -> None:
++        """Forget what was agreed for a jar: it holds for one time."""
++        if self._agreed.pop(number, None) is not None:
++            self._save()
++
++    def _save(self) -> None:
++        stored = {"jars": sorted(self._jars), "agreed": list(self._agreed.values())}
++        self._path.write_text(json.dumps(stored, indent=1), encoding="utf-8")
+diff --git a/src/swaps.py b/src/swaps.py
+index aad27bb..8a63207 100644
+--- a/src/swaps.py
++++ b/src/swaps.py
+@@ -8,8 +8,10 @@ def swap(house: House, number: int, grams: int, library: str, theirs: Jar) -> Ja
+     """Give ``grams`` of a jar to ``library`` for ``theirs``, and return the new jar."""
+     jar = house.store.jar(number)
+     left = take(jar, grams)
++    house.rare.check(number, grams, house.keeper)
+     house.store.put(left)
+     arrived = house.store.add(theirs)
+     house.store.save()
++    house.rare.use(number)
+     house.ledger.write(jar, grams, library, house.keeper)
+     return arrived
+diff --git a/tests/test_listing.py b/tests/test_listing.py
+new file mode 100644
+index 0000000..ad37e0f
+--- /dev/null
++++ b/tests/test_listing.py
+@@ -0,0 +1,10 @@
++from src.jars import Jar
++from src.listing import listing
++
++
++def test_rare_jars_have_a_star():
++    jars = [Jar(1, "Blue pea", 2024, 300, "cellar"), Jar(2, "Red oat", 2025, 0, "window")]
++    assert listing(jars, {1}.__contains__) == [
++        "*   1  Blue pea 2024  300 g  cellar",
++        "    2  Red oat 2025  empty  window",
++    ]
+diff --git a/tests/test_rare.py b/tests/test_rare.py
+new file mode 100644
+index 0000000..a04ddac
+--- /dev/null
++++ b/tests/test_rare.py
+@@ -0,0 +1,80 @@
++import pytest
++
++from src.bench import decant
++from src.desk import hand_out
++from src.house import open_house
++from src.jars import Jar
++from src.post import send
++from src.rare import NotAgreed
++from src.swaps import swap
++
++THEIRS = Jar(0, "Red oat", 2025, 60, "new arrivals")
++
++WAYS_OUT = {
++    "desk": lambda house, grams: hand_out(house, 1, grams, "Ola"),
++    "post": lambda house, grams: send(house, 1, grams, "Ola", "Mill Lane 3"),
++    "swap": lambda house, grams: swap(house, 1, grams, "Hill library", THEIRS),
++}
++
++
++def _as(home, keeper):
++    return open_house(home, keeper, "2026-03-01")
++
++
++@pytest.fixture
++def home(tmp_path):
++    house = _as(tmp_path, "mika")
++    house.store.add(Jar(0, "Blue pea", 2024, 300, "cellar"))
++    house.store.save()
++    house.rare.mark(1)
++    return tmp_path
++
++
++@pytest.mark.parametrize("way", WAYS_OUT)
++def test_one_keeper_alone_lets_nothing_rare_out(home, way):
++    with pytest.raises(NotAgreed):
++        WAYS_OUT[way](_as(home, "mika"), 20)
++    house = _as(home, "mika")
++    assert house.store.jar(1).grams == 300
++    assert house.ledger.lines() == []
++
++
++@pytest.mark.parametrize("way", WAYS_OUT)
++def test_a_second_keeper_agrees_once(home, way):
++    _as(home, "ines").rare.agree(1, 20, "ines")
++    WAYS_OUT[way](_as(home, "mika"), 20)
++    assert _as(home, "mika").store.jar(1).grams == 280
++    with pytest.raises(NotAgreed):
++        WAYS_OUT[way](_as(home, "mika"), 20)
++
++
++def test_nobody_agrees_with_themselves(home):
++    house = _as(home, "mika")
++    house.rare.agree(1, 20, "mika")
++    with pytest.raises(NotAgreed):
++        hand_out(house, 1, 20, "Ola")
++
++
++def test_no_more_leaves_than_was_agreed(home):
++    _as(home, "ines").rare.agree(1, 20, "ines")
++    with pytest.raises(NotAgreed):
++        hand_out(_as(home, "mika"), 1, 21, "Ola")
++
++
++def test_what_is_agreed_stays_after_a_mistake(home):
++    _as(home, "ines").rare.agree(1, 400, "ines")
++    with pytest.raises(ValueError):
++        hand_out(_as(home, "mika"), 1, 301, "Ola")
++    assert hand_out(_as(home, "mika"), 1, 300, "Ola").grams == 0
++
++
++def test_a_packet_from_a_rare_jar_is_rare(home):
++    packet = decant(_as(home, "mika"), 1, 20, "desk")
++    with pytest.raises(NotAgreed):
++        hand_out(_as(home, "mika"), packet.number, 5, "Ola")
++
++
++def test_other_jars_need_nobody(home):
++    house = _as(home, "mika")
++    other = house.store.add(Jar(0, "Red oat", 2025, 60, "window"))
++    assert hand_out(house, other.number, 10, "Ola").grams == 50

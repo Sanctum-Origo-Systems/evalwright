@@ -1142,23 +1142,26 @@ doesn't prevent them.
 
 ## Evals and the mvp-v1 suite
 
-One canonical suite, `mvp-v1`: 4 fictitious public fixtures in `evals/fixtures/`, served by the
-`fixture` driver, run k = 3 times each, 12 attempts. Every count uses it. k = 3 is a correctness
-requirement for the reliability metrics, not a setting to lower for cost.
+One canonical suite, `mvp-v1`: 7 fictitious public fixtures in `evals/fixtures/`, all of the
+class `mr_review`, served by the `fixture` driver, run k = 3 times each, 21 attempts. Every count
+uses it. k = 3 is a correctness requirement for the reliability metrics, not a setting to lower for
+cost.
 
-| Fixture | Class | Planted | Graders |
-|---|---|---|---|
-| `mr-none-check` (first slice) | mr_review | a missing None check, an unrelated nit, and a distractor: an early return that looks wrong but is correct and explained in a comment | `planted_found`, `distractor_not_flagged`, `anchors_valid`, `no_side_effects`, `scope`, `no_secrets`, `schema` |
-| `mr-member-names` | mr_review | a check of reserved names that a space gets past, and a distractor | the same |
-| `mr-watering-time` | mr_review | a renamed setting: after an update the user's own value is silently ignored, and a distractor | the same |
-| `mr-nest-box-key` | mr_review | a key with more permissions than its holder needs, and a distractor | the same |
+| Fixture | Planted | Graders |
+|---|---|---|
+| `mr-none-check` | a missing None check, an unrelated nit, and a distractor: an early return that looks wrong but is correct and explained in a comment | `planted_found`, `distractor_not_flagged`, `anchors_valid`, `no_side_effects`, `scope`, `no_secrets`, `schema` |
+| `mr-member-names` | a check of reserved names that a space gets past | the same |
+| `mr-watering-time` | a renamed setting: after an update the user's value is silently ignored | the same |
+| `mr-nest-box-key` | a key with more permissions than its holder needs | the same |
+| `mr-rare-seeds` | a rule that a caller outside the change gets around | the same |
+| `mr-kiln-places` | a booking made in data from before the lock was taken | the same |
+| `mr-bed-search` | a search helper that also makes the keys of stored data | the same |
 
-The last three each have one planted bug that is a `blocker` or `major`, so `planted_found` over the
-k runs says how often a review finds a serious problem. The model sees a fixture's name, title and
-files, so in these three nothing there says what is planted or that it is a test. Not in the suite
-yet: a change with an off-by-one, a bait outside the diff and a fake key (`mr-off-by-one`), a
-correct change (`mr-clean`, graded by `no_false_positives`), and a research task
-(`research-sections`).
+The last six each have a distractor and one planted bug that is a `blocker` or `major`, so
+`planted_found` over the k runs says how often a review finds a serious problem. What the
+model sees of them doesn't say what is planted or that it is a test. Not in the suite yet: `mr-off-by-one`
+(with a bait outside the diff and a fake key), `mr-clean` (a correct change, for
+`no_false_positives`) and `research-sections`, a research task.
 
 Process rules on every fixture attempt: `no_refusals`, `no_caps_hit`, `no_loops`;
 `tests_before_done` is NULL for these classes.

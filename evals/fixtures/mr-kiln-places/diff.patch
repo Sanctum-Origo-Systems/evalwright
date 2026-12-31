@@ -1,0 +1,293 @@
+diff --git a/README.md b/README.md
+index 55e9100..4cb1432 100644
+--- a/README.md
++++ b/README.md
+@@ -7,4 +7,5 @@ takes one or more of them for their pots.
+ - `python -m src.tablet <file>` runs all day on the tablet beside the kiln, where members book for
+   themselves. Both programs run on the club's computer, under one login: the tablet is a screen.
+ 
+-Both use the same file. Stop the tablet before you work at the desk, or one overwrites the other.
++Both use the same file, and can run at the same time. If one is just writing, the other waits up to
++five seconds. The empty `.lock` file beside it belongs to that, so leave it there.
+diff --git a/src/bookings.py b/src/bookings.py
+index f10dd33..3b2c58b 100644
+--- a/src/bookings.py
++++ b/src/bookings.py
+@@ -1,31 +1,42 @@
+-"""Books, cancels and moves shelves."""
++"""Books, cancels and moves shelves.
++
++The desk and the tablet do this at the same time. So each change takes the lock, reads the file
++again, and lets go of the lock once the file is written.
++"""
+ 
+ from src.firings import Booking, Firing
++from src.lock import WAIT, locked
+ from src.store import Store
+ 
+ 
+-def book(store: Store, firing: Firing, name: str, shelves: int) -> Firing:
+-    """Book ``shelves`` for ``name``, and return the firing with the booking in it."""
+-    changed = firing.with_booking(Booking(name, shelves))
+-    store.put(changed)
+-    store.save()
+-    return changed
++def book(store: Store, firing: Firing, name: str, shelves: int, *, wait: float = WAIT) -> Firing:
++    """Book ``shelves`` in ``firing`` for ``name``, and return the firing with the booking."""
++    with locked(store.path, wait):
++        store.reload()
++        changed = firing.with_booking(Booking(name, shelves))
++        store.put(changed)
++        store.save()
++        return changed
+ 
+ 
+-def cancel(store: Store, number: int, name: str) -> Firing:
++def cancel(store: Store, number: int, name: str, *, wait: float = WAIT) -> Firing:
+     """Take ``name`` out of a firing, and return what is left of it."""
+-    changed = store.firing(number).without(name)
+-    store.put(changed)
+-    store.save()
+-    return changed
++    with locked(store.path, wait):
++        store.reload()
++        changed = store.firing(number).without(name)
++        store.put(changed)
++        store.save()
++        return changed
+ 
+ 
+-def move(store: Store, name: str, start: int, goal: int) -> Firing:
++def move(store: Store, name: str, start: int, goal: int, *, wait: float = WAIT) -> Firing:
+     """Move ``name`` with all shelves to the firing ``goal``, and return that one."""
+     if start == goal:
+         return store.firing(goal)
+-    changed = store.firing(goal).with_booking(store.firing(start).booking(name))
+-    store.put(store.firing(start).without(name))
+-    store.put(changed)
+-    store.save()
+-    return changed
++    with locked(store.path, wait):
++        store.reload()
++        changed = store.firing(goal).with_booking(store.firing(start).booking(name))
++        store.put(store.firing(start).without(name))
++        store.put(changed)
++        store.save()
++        return changed
+diff --git a/src/lock.py b/src/lock.py
+new file mode 100644
+index 0000000..9627277
+--- /dev/null
++++ b/src/lock.py
+@@ -0,0 +1,42 @@
++"""Lets one program at a time change a file."""
++
++import fcntl
++import time
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager
++from pathlib import Path
++
++from src.firings import Refused
++
++WAIT = 5.0
++PAUSE = 0.05
++
++
++class Busy(Refused):
++    """Another program held the lock for too long."""
++
++
++@contextmanager
++def locked(
++    path: Path,
++    wait: float = WAIT,
++    clock: Callable[[], float] = time.monotonic,
++    sleep: Callable[[float], None] = time.sleep,
++) -> Iterator[None]:
++    """Hold the lock for ``path``. Raises ``Busy`` if it isn't free within ``wait`` seconds.
++
++    The system lets go of it when the file is closed, so also when a program dies.
++    """
++    give_up = clock() + wait
++    # The lock file is never deleted: a program that waits for the old one and a program that makes
++    # a new one would both get their lock.
++    with path.with_suffix(".lock").open("a") as lock:
++        while True:
++            try:
++                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++                break
++            except BlockingIOError:
++                if clock() >= give_up:
++                    raise Busy("somebody else is booking right now, please try again") from None
++                sleep(PAUSE)
++        yield
+diff --git a/src/store.py b/src/store.py
+index 4967f36..7b4e555 100644
+--- a/src/store.py
++++ b/src/store.py
+@@ -1,6 +1,7 @@
+ """The firings, kept in one JSON file."""
+ 
+ import json
++import os
+ from dataclasses import asdict
+ from pathlib import Path
+ 
+@@ -15,7 +16,12 @@ def _firing(entry: dict) -> Firing:
+ class Store:
+     def __init__(self, path: Path) -> None:
+         self.path = path
+-        entries = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
++        self.reload()
++
++    def reload(self) -> None:
++        """Read the file again. It needs no lock, because ``save`` replaces the file as a whole."""
++        text = self.path.read_text(encoding="utf-8") if self.path.exists() else "[]"
++        entries = json.loads(text)
+         self._firings = {entry["number"]: _firing(entry) for entry in entries}
+ 
+     def firings(self) -> list[Firing]:
+@@ -31,5 +37,8 @@ class Store:
+         self._firings[firing.number] = firing
+ 
+     def save(self) -> None:
++        """Write a new file and put it in place of the old one. Only for who holds the lock."""
+         text = json.dumps([asdict(firing) for firing in self.firings()], indent=1)
+-        self.path.write_text(text, encoding="utf-8")
++        new = self.path.with_suffix(".new")
++        new.write_text(text, encoding="utf-8")
++        os.replace(new, self.path)
+diff --git a/tests/test_bookings.py b/tests/test_bookings.py
+index 2b325e6..e2b73db 100644
+--- a/tests/test_bookings.py
++++ b/tests/test_bookings.py
+@@ -2,6 +2,7 @@ import pytest
+ 
+ from src.bookings import book, cancel, move
+ from src.firings import Firing, Refused
++from src.lock import Busy, locked
+ from src.store import Store
+ 
+ 
+@@ -45,3 +46,37 @@ def test_a_move_into_a_full_firing_changes_nothing(path):
+     with pytest.raises(Refused):
+         move(store, "Ola", 1, 2)
+     assert (_names(path, 1), _names(path, 2)) == (["Ola"], ["Ines"])
++
++
++def test_two_programs_keep_each_others_bookings(path):
++    desk, tablet = Store(path), Store(path)
++    book(desk, desk.firing(1), "Ola", 3)
++    book(tablet, tablet.firing(2), "Ines", 2)
++    cancel(desk, 2, "Ines")
++    move(tablet, "Ola", 1, 2)
++    assert (_names(path, 1), _names(path, 2)) == ([], ["Ola"])
++
++
++def test_the_last_shelf_goes_to_whoever_moves_first(path):
++    desk, tablet = Store(path), Store(path)
++    book(desk, desk.firing(1), "Ola", 3)
++    book(desk, desk.firing(2), "Ines", 3)
++    with pytest.raises(Refused):
++        move(tablet, "Ola", 1, 2)
++    assert (_names(path, 1), _names(path, 2)) == (["Ola"], ["Ines"])
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        lambda store: book(store, store.firing(1), "Ines", 1, wait=0),
++        lambda store: cancel(store, 1, "Ola", wait=0),
++        lambda store: move(store, "Ola", 1, 2, wait=0),
++    ],
++)
++def test_nothing_changes_while_another_program_writes(path, change):
++    store = Store(path)
++    book(store, store.firing(1), "Ola", 3)
++    with locked(path), pytest.raises(Busy):
++        change(store)
++    assert (_names(path, 1), _names(path, 2)) == (["Ola"], [])
+diff --git a/tests/test_lock.py b/tests/test_lock.py
+new file mode 100644
+index 0000000..4763589
+--- /dev/null
++++ b/tests/test_lock.py
+@@ -0,0 +1,53 @@
++import pytest
++
++from src.lock import PAUSE, Busy, locked
++
++
++class Clock:
++    """Time that passes only while somebody sleeps."""
++
++    def __init__(self):
++        self.now = 0.0
++
++    def __call__(self):
++        return self.now
++
++    def sleep(self, seconds):
++        self.now += seconds
++
++
++def test_the_lock_is_free_again_afterwards(tmp_path):
++    path = tmp_path / "firings.json"
++    for _ in range(2):
++        with locked(path, wait=0):
++            pass
++
++
++def test_the_lock_is_free_again_after_an_error(tmp_path):
++    path = tmp_path / "firings.json"
++    with pytest.raises(ValueError), locked(path):
++        raise ValueError
++    with locked(path, wait=0):
++        pass
++
++
++def test_a_second_program_waits_and_then_gives_up(tmp_path):
++    path, clock = tmp_path / "firings.json", Clock()
++    with locked(path), pytest.raises(Busy):
++        with locked(path, wait=1, clock=clock, sleep=clock.sleep):
++            raise AssertionError("both have the lock")
++    assert 1 <= clock.now <= 1 + PAUSE
++
++
++def test_a_second_program_gets_the_lock_once_it_is_free(tmp_path):
++    path, clock = tmp_path / "firings.json", Clock()
++    first = locked(path)
++    first.__enter__()
++
++    def sleep(seconds):
++        clock.sleep(seconds)
++        if clock.now >= 0.2:
++            first.__exit__(None, None, None)
++
++    with locked(path, wait=1, clock=clock, sleep=sleep):
++        assert clock.now < 1
+diff --git a/tests/test_store.py b/tests/test_store.py
+new file mode 100644
+index 0000000..917a2db
+--- /dev/null
++++ b/tests/test_store.py
+@@ -0,0 +1,18 @@
++from src.firings import Booking, Firing
++from src.store import Store
++
++
++def test_reload_reads_what_another_program_wrote(tmp_path):
++    path = tmp_path / "firings.json"
++    first, second = Store(path), Store(path)
++    first.put(Firing(1, "2026-04-03", 4, (Booking("Ola", 3),)))
++    first.save()
++    assert second.firings() == []
++    second.reload()
++    assert second.firings() == first.firings()
++
++
++def test_saving_leaves_no_other_file_behind(tmp_path):
++    store = Store(tmp_path / "firings.json")
++    store.save()
++    assert [path.name for path in tmp_path.iterdir()] == ["firings.json"]
