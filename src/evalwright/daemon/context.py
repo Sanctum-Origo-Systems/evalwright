@@ -4,14 +4,13 @@ The prompt holds only paths. The author of the merge request wrote its title, de
 so the harness reads them from the files, as data, and none of that text is put in the prompt.
 """
 
-import hashlib
 from pathlib import Path
 from string import Template
 
 from evalwright.adapters.base import Harness, RunSpec
 from evalwright.adapters.claude_settings import needs_sandbox
 from evalwright.adapters.replay import ReplayHarness
-from evalwright.classes.loader import class_spec
+from evalwright.classes.loader import class_spec, prompt_sha256
 from evalwright.config.load import Config
 from evalwright.core.types import Attempt, Task
 from evalwright.daemon.replays import REPLAY, REPLAY_DIR, fixture_name, recording_of
@@ -101,8 +100,7 @@ def build_context(
         auth_path=endpoint.auth,
         endpoint_sha256=endpoint_sha256(endpoint.harness, endpoint.env),
         policy_hash=harness.policy_hash(spec.allowed_tools, sandbox),
-        # Not of the filled-in prompt: that has the task's paths, so it differs for each task.
-        prompt_sha256=hashlib.sha256(spec.prompt_template.encode("utf-8")).hexdigest(),
+        prompt_sha256=prompt_sha256(spec),
         harness_version=attempt.harness_version,
         runner_token=runner_token,
         bridge_token=bridge_token,

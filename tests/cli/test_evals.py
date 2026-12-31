@@ -6,6 +6,7 @@ Every home is ``short_tmp``. A fake daemon stands in where the answers must be o
 daemon doesn't give at once.
 """
 
+import hashlib
 import json
 import os
 import select
@@ -24,13 +25,16 @@ from fake_daemon import fake_daemon, saying, silent
 from loop_processes import ReviewHarness, pass_self_test
 from task_daemon import fixture_driver, serve
 
+from evalwright.classes.loader import class_spec
 from evalwright.cli import tasks as tasks_module
 from evalwright.cli.main import main
 from evalwright.daemon import server
 from evalwright.daemon.context import build_context
+from evalwright.daemon.evals import start_eval_run
 from evalwright.daemon.loop import SchedulerLoop, open_scheduler
 from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.store import db
+from evalwright.store.repo import transaction
 
 WAIT_SECONDS = 60
 REPLAY = ["eval", "--replay"]
@@ -41,6 +45,7 @@ BIN = Path(sys.executable).parent
 # Without a claude. The start time of a process is read with ps on macOS, which is in /bin.
 NO_CLAUDE = f"{BIN}{os.pathsep}/bin" if sys.platform == "darwin" else str(BIN)
 GRADERS = [grade[0] for grade in expected_grades(RECORDINGS / "pass")]
+PROMPT = hashlib.sha256(class_spec("mr_review").prompt_template.encode()).hexdigest()
 
 
 @pytest.fixture
@@ -183,8 +188,23 @@ def test_with_json_stdout_is_the_report(short_tmp, run):
             ["--replay", "--endpoint", ""],
             "--paid-runs, --only and --endpoint don't work with --replay: leave them out",
         ),
+        *(
+            (
+                ["--report", "5", *flags],
+                "--live, --replay, --paid-runs, --only and --endpoint don't work with --report: "
+                "leave them out",
+            )
+            for flags in (
+                ["--live"],
+                ["--replay"],
+                ["--paid-runs", "0"],
+                ["--only", ""],
+                ["--endpoint", ""],
+            )
+        ),
     ],
-    ids=["neither", "only-a-number", "both", "paid-runs", "only", "endpoint"],
+    ids=["neither", "only-a-number", "both", "paid-runs", "only", "endpoint"]
+    + ["report-live", "report-replay", "report-paid-runs", "report-only", "report-endpoint"],
 )
 def test_flags_that_do_not_go_together_are_a_usage_error_and_call_nothing(
     short_tmp, run, flags, message
@@ -292,11 +312,19 @@ def test_a_live_run_counts_the_finds_and_leaves_no_draft(short_tmp, run, worker,
         code, out, err = run(*LIVE, "--paid-runs", "3", wait=_wait_a_little())
 
         assert err == ("eval run 1 started: 3 paid runs on the endpoint claude-max, tasks 1 to 3\n")
-        first, *lines = out.splitlines()
-        assert first == "eval run 1 ended: live, k 3, endpoint claude-max"
-        assert f"mr-none-check  planted_found: {found} of 3" in lines
-        assert "mr-none-check  distractor_not_flagged: 3 of 3" in lines
+        first, second, _, counts, *_ = out.splitlines()
+        assert first == f"eval run 1 ended: live, k 3, endpoint claude-max, prompt {PROMPT[:8]}"
+        # The stand-in for the harness reports no usage.
+        setup = "model unknown, Claude Code 1.2.3, 3 attempts, cost unknown, time unknown"
+        assert second == setup
+        assert counts == f"mr-none-check        {found} of 3     3 of 3"
         assert code == 0
+        assert run("eval", "--report", "1") == (0, out, "")
+
+        [meta] = [event[4] for event in daemon.audit() if event[3] == "eval_started"]
+        assert (meta["endpoint"], meta["prompt_sha256"]) == ("claude-max", PROMPT)
+        runs = [json.loads(path.read_text()) for path in short_tmp.glob("evidence/*/run.json")]
+        assert [run_json["prompt_sha256"] for run_json in runs] == [PROMPT] * 3
         assert daemon.call("gate.list")["result"]["gates"] == []
         rows = daemon.conn.execute("SELECT state FROM tasks").fetchall()
         assert rows == [("graded",)] * 3
@@ -327,7 +355,7 @@ def test_a_live_run_has_all_its_attempts_on_one_endpoint(
         code, out, err = run(*LIVE, "--paid-runs", "3", *flags, wait=_wait_a_little())
         rows = daemon.conn.execute("SELECT endpoint, selftest_id, state FROM attempts").fetchall()
     assert err == f"eval run 1 started: 3 paid runs on the endpoint {endpoint}, tasks 1 to 3\n"
-    assert out.startswith(f"eval run 1 ended: live, k 3, endpoint {endpoint}\n")
+    assert out.startswith(f"eval run 1 ended: live, k 3, endpoint {endpoint}, prompt ")
     assert code == 0
     assert rows == [(endpoint, selftest_id, "ok")] * 3
 
@@ -376,13 +404,17 @@ def _live_report(*tasks):
         "mode": "live",
         "k": 3,
         "endpoint": "work",
+        "prompt_sha256": "ab" * 32,
         "passed": None,
         "tasks": [
             {"task_id": n, "fixture": "mr-none-check", "state": state, "terminal_reason": reason}
             for n, (state, reason) in enumerate(tasks, start=12)
         ],
+        "attempts": [],
         "graders": [
-            {"fixture": "mr-none-check", "grader": "planted_found", "passed": 2, "counted": 3}
+            {"fixture": "mr-none-check", "grader": name, "passed": 3 - len(ids), "counted": 3}
+            | {"failed_task_ids": ids}
+            for name, ids in (("planted_found", [13]), ("distractor_not_flagged", []))
         ],
     }
 
@@ -401,9 +433,10 @@ def test_a_live_run_is_over_once_every_task_is(short_tmp, run):
     with fake_daemon(short_tmp / "evalwright.sock", _answers(LIVE_RUN, *reports)) as daemon:
         code, out, err = run(*LIVE, "--paid-runs", "3", wait=waits.append)
     assert (code, err) == (0, LIVE_STARTED)
-    assert out == (
-        "eval run 5 ended: live, k 3, endpoint work\nmr-none-check  planted_found: 2 of 3\n"
-    )
+    lines = out.splitlines()
+    assert lines[0] == "eval run 5 ended: live, k 3, endpoint work, prompt abababab"
+    assert lines[3] == "mr-none-check        2 of 3     3 of 3"
+    assert lines[-1] == "not found: task 13 mr-none-check"
     assert waits == [1, 1]
     first = json.loads(daemon.requests[0])
     params = {"mode": "live", "paid_runs": 3, "fixture": "mr-none-check"}
@@ -427,7 +460,7 @@ def test_one_attempt_that_did_not_end_ok_is_exit_1(short_tmp, run, task):
     with fake_daemon(short_tmp / "evalwright.sock", _answers(LIVE_RUN, report)):
         code, out, err = run(*LIVE, "--paid-runs", "3")
     assert (code, err) == (1, LIVE_STARTED)
-    assert out.startswith("eval run 5 ended: live, k 3, endpoint work\n")
+    assert out.startswith("eval run 5 ended: live, k 3, endpoint work, prompt abababab\n")
 
 
 def test_a_live_run_with_json_prints_the_report(short_tmp, run):
@@ -458,3 +491,242 @@ def test_a_refusal_without_a_reason_is_not_an_empty_line(short_tmp, run, message
         code, out, err = run(*LIVE)
     assert (code, out) == (1, "")
     assert "the daemon refused the call" in err
+
+
+# --report
+
+REPORT = ["eval", "--report", "1"]
+TWO_FIXTURES = ("mr-kiln-places", "mr-none-check")
+COSTS = (0.03, 0.05, 0.08, 0.1, 0.1, 0.12)
+SECONDS = (60, 12, 17, 10, 19, 40)
+SETUP = f"live, k 3, endpoint work, prompt {PROMPT[:8]}"
+HEADER = "fixture              bug found  trap left alone"
+
+
+@pytest.fixture
+def daemon(short_tmp):
+    with serve(short_tmp) as running:
+        yield running
+
+
+@pytest.fixture
+def add_run(daemon, tmp_path):
+    """Add eval run 1, a live one of these fixtures. Its tasks are 1, 2, 3 and so on, queued."""
+
+    def add(*fixtures):
+        for name in fixtures:
+            (tmp_path / "fixtures" / name).mkdir(parents=True)
+        run = start_eval_run(
+            *(daemon.conn, daemon.clock, daemon.config.home),
+            {"mode": "live", "paid_runs": 3 * len(fixtures)},
+            owner="user",
+            evals_dir=tmp_path,
+            choose=lambda label, class_: "work",
+            harness_version=lambda: "1.2.3",
+        )
+        return run["task_ids"]
+
+    return add
+
+
+def _end(daemon, task_id, *failed, cost=0.08, seconds=18, model="example-model", version="1.2.3"):
+    """Give the task a graded attempt that passed every grader but the ``failed`` ones."""
+    values = (f"uid-{task_id}", task_id, version, model, cost, seconds and seconds * 1000)
+    with transaction(daemon.conn):
+        attempt_id = daemon.conn.execute(
+            "INSERT INTO attempts (uid, task_id, n, endpoint, harness, harness_version, model, "
+            "cost_usd, duration_ms, state, terminal_reason, started_at, evidence_dir) "
+            "VALUES (?, ?, 1, 'work', 'claude_code', ?, ?, ?, ?, 'ok', 'ok', 0, 'e')",
+            values,
+        ).lastrowid
+        daemon.conn.executemany(
+            "INSERT INTO grader_results (eval_run_id, task_id, attempt_id, grader, "
+            "grader_version, passed, at) VALUES (1, ?, ?, ?, 1, ?, 0)",
+            [(task_id, attempt_id, name, int(name not in failed)) for name in GRADERS],
+        )
+        daemon.conn.execute("UPDATE tasks SET state = 'graded' WHERE id = ?", (task_id,))
+
+
+def _set_state(daemon, task_id, state):
+    with transaction(daemon.conn):
+        daemon.conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (state, task_id))
+
+
+def test_a_report_has_the_setup_the_cost_and_the_finds_also_after_a_purge(
+    daemon, add_run, run, short_tmp
+):
+    for task_id, cost, seconds in zip(add_run(*TWO_FIXTURES), COSTS, SECONDS, strict=True):
+        failed = ["planted_found"] if task_id == 2 else []
+        _end(daemon, task_id, *failed, cost=cost, seconds=seconds)
+    expected = (
+        f"eval run 1 ended: {SETUP}\n"
+        "model example-model, Claude Code 1.2.3, 6 attempts, $0.48, median 18 s\n"
+        "fixture              bug found  trap left alone\n"
+        "mr-kiln-places       2 of 3     3 of 3\n"
+        "mr-none-check        3 of 3     3 of 3\n"
+        "other checks: all passed\n"
+        "not found: task 2 mr-kiln-places\n"
+    )
+    assert run(*REPORT) == (0, expected, "")
+
+    with transaction(daemon.conn):
+        daemon.conn.execute("UPDATE tasks SET purged_at = 2000")
+    shutil.rmtree(short_tmp / "tasks")
+    assert run(*REPORT) == (0, expected, "")
+
+
+def test_a_report_with_json_is_the_daemons_answer(daemon, add_run, run):
+    add_run("mr-none-check")
+    code, out, err = run(*REPORT, "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out) == daemon.call("eval.report", eval_run_id=1)["result"]
+
+
+def test_a_report_names_every_other_grader_that_failed_and_leaves_out_an_empty_line(
+    daemon, add_run, run
+):
+    failed = {1: ["scope"], 4: ["scope", "schema"], 5: ["distractor_not_flagged"]}
+    for task_id in add_run(*TWO_FIXTURES):
+        _end(daemon, task_id, *failed.get(task_id, []))
+    _, out, _ = run(*REPORT)
+    assert out.splitlines()[2:] == [
+        HEADER,
+        "mr-kiln-places       3 of 3     3 of 3",
+        "mr-none-check        3 of 3     2 of 3",
+        "other checks: schema: task 4 mr-none-check; scope: task 1 mr-kiln-places, "
+        "task 4 mr-none-check",
+    ]
+
+
+def test_a_failed_task_without_an_attempt_is_a_miss_and_a_cancelled_one_is_not_counted(
+    daemon, add_run, run
+):
+    add_run(*TWO_FIXTURES)
+    for task_id in (1, 4, 5):
+        _end(daemon, task_id)
+    _set_state(daemon, 2, "failed")
+    for task_id in (3, 5, 6):  # task 5 has a passing attempt all the same
+        _set_state(daemon, task_id, "cancelled")
+    code, out, _ = run(*REPORT)
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[0] == f"eval run 1 ended: {SETUP}"
+    assert "3 attempts, $0.24" in lines[1]
+    assert lines[3:5] == [
+        "mr-kiln-places       1 of 2     1 of 2",
+        "mr-none-check        1 of 1     1 of 1",
+    ]
+    assert "not found: task 2 mr-kiln-places" in lines
+    named = "task 3 mr-kiln-places, task 5 mr-none-check, task 6 mr-none-check"
+    assert lines[-1] == f"cancelled, so not counted: {named}"
+
+
+def test_a_fixture_without_any_grade_is_all_misses_and_its_checks_did_not_run(daemon, add_run, run):
+    for task_id in add_run(*TWO_FIXTURES):
+        if task_id <= 3:
+            _set_state(daemon, task_id, "failed")
+        else:
+            _end(daemon, task_id)
+    _, out, _ = run(*REPORT)
+    named = "task 1 mr-kiln-places, task 2 mr-kiln-places, task 3 mr-kiln-places"
+    assert out.splitlines()[3:] == [
+        "mr-kiln-places       0 of 3     0 of 3",
+        "mr-none-check        3 of 3     3 of 3",
+        f"other checks: not run: {named}",
+        f"not found: {named}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("costs", "seconds", "shown"),
+    [
+        ((None, None), (None, None), "2 attempts, cost unknown, time unknown"),
+        ((None, 0.25), (30, None), "2 attempts, $0.25, median 30 s"),
+        ((0.0, None), (None, 7), "2 attempts, $0.00, median 7 s"),
+        ((0.5,), (9,), "1 attempt, $0.50, median 9 s"),
+    ],
+    ids=["none", "one-of-two", "zero", "one-attempt"],
+)
+def test_a_value_that_was_not_reported_is_left_out(daemon, add_run, run, costs, seconds, shown):
+    add_run("mr-none-check")
+    for task_id, (cost, time) in enumerate(zip(costs, seconds, strict=True), start=1):
+        _end(daemon, task_id, cost=cost, seconds=time)
+    _, out, _ = run(*REPORT)
+    assert f"model example-model, Claude Code 1.2.3, {shown}" in out.splitlines()
+
+
+def test_a_report_names_every_model_and_version(daemon, add_run, run):
+    add_run("mr-none-check")
+    _end(daemon, 1, model="model-b", version="1.2.4")
+    _end(daemon, 2, model="model-a")
+    _end(daemon, 3, model=None)
+    _, out, _ = run(*REPORT)
+    setup = "model model-a and model-b, Claude Code 1.2.3 and 1.2.4, 3 attempts, "
+    assert out.splitlines()[1].startswith(setup)
+
+
+def test_a_run_from_before_the_hash_was_kept_has_an_unknown_prompt(daemon, add_run, run):
+    add_run("mr-none-check")
+    daemon.conn.execute("DROP TRIGGER audit_no_update")
+    daemon.conn.execute(
+        "UPDATE audit SET meta = json_remove(meta, '$.prompt_sha256') WHERE seq = 1"
+    )
+    daemon.conn.commit()
+    code, out, _ = run(*REPORT)
+    assert (code, out.splitlines()[1]) == (0, "live, k 3, endpoint work, prompt unknown")
+
+
+def test_a_live_run_that_is_going_on_says_how_many_tasks_are_over(daemon, add_run, run):
+    add_run(*TWO_FIXTURES)
+    code, out, _ = run(*REPORT)
+    assert code == 0
+    assert out.splitlines() == [
+        "eval run 1 is going on: 0 of 6 tasks are over",
+        SETUP,
+        "model unknown, Claude Code unknown, 0 attempts, cost unknown, time unknown",
+        HEADER,
+        "mr-kiln-places       0 of 0     0 of 0",
+        "mr-none-check        0 of 0     0 of 0",
+        "other checks: none ran",
+    ]
+    for task_id in (1, 2, 3):
+        _end(daemon, task_id)
+    _set_state(daemon, 4, "cancelled")
+    _set_state(daemon, 5, "running")
+    code, out, _ = run(*REPORT)
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[:2] == ["eval run 1 is going on: 4 of 6 tasks are over", SETUP]
+    assert lines[4] == "mr-kiln-places       3 of 3     3 of 3"
+
+
+def test_a_report_of_a_replay_is_what_the_replay_printed(daemon, run):
+    daemon.call("eval.run", mode="replay")
+    code, out, _ = run(*REPORT)
+    assert (code, out) == (0, "eval run 1 is going on: 0 of 3 tasks are over\nreplay, k 3\n")
+    for task_id in (1, 2, 3):
+        _end(daemon, task_id)
+    lines = [f"mr-none-check  {grader}: 3 of 3" for grader in GRADERS]
+    code, out, _ = run(*REPORT)
+    assert (code, out.splitlines()) == (0, ["eval run 1 passed: replay, k 3", *lines])
+    _set_state(daemon, 2, "failed")
+    code, out, _ = run(*REPORT)
+    assert (code, out.splitlines()[0]) == (0, "eval run 1 failed: replay, k 3")
+
+
+def test_an_unknown_run_is_exit_6(daemon, run):
+    code, out, err = run(*REPORT)
+    assert (code, out) == (6, "")
+    assert err == "evalwright: there is no such eval run\n"
+
+
+def test_a_long_report_fits_in_100_columns(daemon, add_run, run):
+    fixtures = [f"mr-{letter * 24}" for letter in "abc"]
+    for task_id in add_run(*fixtures):
+        _set_state(daemon, task_id, "failed")
+    _, out, _ = run(*REPORT)
+    lines = out.splitlines()
+    assert max(map(len, lines)) <= 100
+    assert lines[2] == "fixture                     bug found  trap left alone"
+    assert lines[3] == f"{fixtures[0]} 0 of 3     0 of 3"
+    assert " ".join(out.split()).endswith(f"task 8 {fixtures[2]}, task 9 {fixtures[2]}")

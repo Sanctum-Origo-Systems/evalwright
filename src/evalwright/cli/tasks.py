@@ -2,7 +2,7 @@
 
 ``gates.py`` uses ``call_for_task``, ``without_an_answer``, ``expected_shape``, ``report`` and
 ``shown_gate_status`` too. ``clean.py`` uses the middle three of these, and ``doctor.py`` uses
-``report``.
+``report``. ``evals.py`` uses the middle three and ``wrap``.
 
 What a command raises, ``main`` prints as one line and turns into the exit code.
 """
@@ -359,7 +359,7 @@ def _show_lines(task: dict[str, object], clock: Clock, home: Path) -> list[str]:
             f"{decide}: evalwright accept {task_id} or evalwright reject {task_id}",
         ]
     # Escaped before it is wrapped: an escape is longer than its character.
-    return [piece for line in lines for piece in _wrap(one_line(line))]
+    return [piece for line in lines for piece in wrap(one_line(line))]
 
 
 def _value_lines(item: dict[str, object], names: Iterable[str], now: int) -> Iterator[str]:
@@ -377,7 +377,7 @@ def _value_lines(item: dict[str, object], names: Iterable[str], now: int) -> Ite
         yield f"  file ({file['bytes']} bytes): {file['path']}"
 
 
-def _wrap(line: str) -> Iterator[str]:
+def wrap(line: str) -> Iterator[str]:
     """``line`` in pieces that fit in ``MAX_COLUMNS``, all but the first one indented.
 
     It breaks at a space, which it drops, or else inside a word.
