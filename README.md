@@ -5,7 +5,7 @@ A local agent runtime that drafts code reviews and leaves every decision to you.
 > **Status: 0.2, an early version.** It installs from a checkout, reviews a GitLab merge request or
 > a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
 > [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, and
-> the commands `eval` and `reset`.
+> the commands `eval`, `reset`, `audit` and `label`.
 
 ## What it is
 
@@ -192,16 +192,16 @@ endpoint of a task, but not its effort:
 
 ```yaml
 endpoints:
-  - id: my-login-high
+  - id: claude-max-high
     harness: claude_code
     auth: subscription_login
     labels: [public, work_confidential]
     env: { CLAUDE_CODE_EFFORT_LEVEL: high }
-  - { id: my-login, harness: claude_code, auth: subscription_login,
+  - { id: claude-max, harness: claude_code, auth: subscription_login,
       labels: [public, work_confidential] }
 ```
 
-Restart the daemon, then run `evalwright doctor --live --endpoint my-login-high`. A task runs on the
+Restart the daemon, then run `evalwright doctor --live --endpoint claude-max-high`. A task runs on the
 first endpoint that takes its label and has passed its self-test. To go back, put the old one first
 and restart the daemon.
 
@@ -274,6 +274,9 @@ To update, run this in the checkout, then restart the daemon. Until then it star
 git pull
 uv tool install --python 3.13 .
 ```
+
+If you installed a version by its link, install the new one in the same way, with its tag at the end.
+`uv tool upgrade` doesn't find it.
 
 To uninstall, stop the daemon and run `uv tool uninstall evalwright`. The home folder stays until you
 delete it, with your tasks and the key that signs your decisions. On macOS the key is the item
