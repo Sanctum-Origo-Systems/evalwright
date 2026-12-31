@@ -210,7 +210,8 @@ class GitLabDriver:
             refuse(_FETCH, _missing_hint(error))
         except CommandError as error:
             login = f"check your login with: ssh -T git@{ref.host}"
-            refuse(*fetch_failure(error, f"git couldn't read the merge request: {login}"))
+            name = "if git uses another host name there, set it in ~/.ssh/config"
+            refuse(*fetch_failure(error, f"git couldn't read the merge request: {login}; {name}"))
 
 
 def fetch_change(commands: Commands, clock: Clock, ref: ChangeRef, dest: Path) -> FetchResult:

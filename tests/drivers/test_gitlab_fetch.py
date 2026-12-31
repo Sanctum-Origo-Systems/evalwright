@@ -28,7 +28,8 @@ FILE, LINK, SUBMODULE = "100644", "120000", "160000"
 
 UNREADABLE = (
     "fetch_source",
-    f"git couldn't read the merge request: check your login with: ssh -T git@{HOST}",
+    f"git couldn't read the merge request: check your login with: ssh -T git@{HOST}"
+    "; if git uses another host name there, set it in ~/.ssh/config",
 )
 TIMEOUT = ("fetch_timeout", "the fetch took over 300 s: try again")
 TOO_LARGE = ("fetch_too_large", "the repository is over 1 GiB")
