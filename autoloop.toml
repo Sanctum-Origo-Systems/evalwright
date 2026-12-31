@@ -78,6 +78,8 @@ mode = "changed-lines"
 # 12 processes and not 20: AutoLoop stops the tests at 4096 MB for all of them together. With 20 they
 # reach 4092 MB, with 12 only 2407 MB, and they take as long (46 s and 44 s, 2026-12-30).
 test_cmd = "uv run --locked pytest -q -x -n 12"
+# The changed test files first: if they catch the bug, the whole suite needn't run for it.
+targeted_cmd = "uv run --locked pytest -q -x {files}"
 max_mutants = 60
 timeout = 150
 threshold = 80
