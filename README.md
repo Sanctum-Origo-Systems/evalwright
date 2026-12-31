@@ -136,7 +136,25 @@ replaces the whole list in `config.yaml`.
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/1
 ```
 
-On both, the change is compared with the project's default branch. If it goes into
+Some GitLab instances serve git over SSH under another host name than the website. evalwright connects
+to the host of the link, so the fetch then fails, and so does `ssh -T git@gitlab.example.com`, although
+your login is fine. Name the git host in your `~/.ssh/config`:
+
+```
+Host gitlab.example.com
+  HostName ssh.gitlab.example.com
+  HostKeyAlias ssh.gitlab.example.com
+  User git
+```
+
+- The links and evalwright's config keep the website's host name, here `gitlab.example.com`.
+- ssh doesn't use the settings of a `Host ssh.gitlab.example.com` block for this name. A key, a
+  certificate or a jump host from there has to apply to both names, for example with both on that
+  block's line: `Host gitlab.example.com ssh.gitlab.example.com`.
+- The git host must already be in your `known_hosts`: evalwright never adds a host key.
+- `ssh -G git@gitlab.example.com` shows the settings that ssh will use, without connecting.
+
+On GitLab and GitHub, the change is compared with the project's default branch. If it goes into
 another branch, name that one with `--target <branch>`.
 
 git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
