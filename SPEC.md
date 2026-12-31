@@ -444,7 +444,8 @@ they never open a user gate.
   fail) and counts as one of the k runs, so retries can't hide failures. A cancelled fixture task
   stays `cancelled` and isn't one of the k runs; its grades are still stored. Only an attempt
   that never finished (`worker_lost`, `lease_lost`) is retried, because it produced no graded
-  run. A fixture task that ends `failed` (preflight failed, retries used up, a stuck lease)
+  run. In a [live eval run](#live-eval-runs) that one isn't retried either, because each attempt is
+  paid for. A fixture task that ends `failed` (preflight failed, retries used up, a stuck lease)
   counts as one of the k runs and fails every grader: a run that couldn't be graded is a failed
   run, never a smaller denominator.
 - **Every real class declares a gate.** A real task's attempt with outcome `ok` always carries a
@@ -588,7 +589,6 @@ Payload (`params`), here for a real MR review task with outcome `ok`:
               {"path": "review.json", "sha256": "<64 hex>", "bytes": 2048},
               {"path": "scores.json", "sha256": "<64 hex>", "bytes": 300},
               {"path": "trajectory.jsonl", "sha256": "<64 hex>", "bytes": 9000},
-              {"path": "grades.json", "sha256": "<64 hex>", "bytes": 400},
               {"path": "run.json", "sha256": "<64 hex>", "bytes": 500}],
  "trajectory": {"schema": 1, "source": "claude_stream", "complete": 1, "turns": 6,
                 "tool_calls": 14, "tool_errors": 0, "retries": 0, "refusals": 0,
@@ -596,8 +596,6 @@ Payload (`params`), here for a real MR review task with outcome `ok`:
                 "tests_before_done": null, "subagents": 0, "unknown_events": 0,
                 "wall_ms": 61500},
  "scores": [{"name": "comments", "value": 4}],
- "grades": [{"grader": "anchors_valid", "version": 1, "passed": true, "value": 1.0,
-             "detail": "4 of 4 on the diff"}],
  "gate": {"artifacts": ["review.md", "review.json"]}}
 ```
 
@@ -611,9 +609,10 @@ Payload (`params`), here for a real MR review task with outcome `ok`:
   `TRAJECTORY_INCOMPLETE`, or with `SANDBOX_OFF` or `SELFTEST_REQUIRED` if that ended the attempt;
   `timeout` and `cancelled` stay, with `error_code` null. Evidence that fails its check still makes
   any of them `error` with `EVIDENCE_MISSING` ([finalize](#finalize)).
-- `grades` is required on a fixture task, for every outcome; a grader whose input is missing is
-  sent with `passed: false` and a `detail` saying why. On a real task it holds the graders that
-  need no answer key.
+- `grades` is required on a fixture task, for every outcome: a list with one
+  `{"grader": "anchors_valid", "version": 1, "passed": true, "value": 1.0, "detail": "4 of 4 on the
+  diff"}` for each grader. One whose input is missing is sent with `passed: false` and a `detail`
+  saying why. A real task isn't graded, so the runner sends no `grades` for it.
 - `gate` belongs on a real task with outcome `ok` and on no other; its artifacts are a subset of
   the evidence paths. A real `ok` finish without it is recorded as `error` (`gate_request`), and
   a fixture finish with it as `error` (`INVALID_STATE`); neither is refused (see
@@ -659,8 +658,8 @@ The completion path, after [worker.finish](#workerfinish) has passed its token c
    isn't a regular file directly there, is over 1 MiB or would bring them over 4 MiB in total fails
    the output check `artifact_unsafe`, and no part of it is kept. Then copy the runner's files to `artifacts/`
    for reading: unlink what's there and create the file with `O_EXCL | O_NOFOLLOW`.
-2. Now that the outcome is known, write `run.json` and copy it the same way. Then run the
-   graders on the evidence and do the same with `grades.json`.
+2. Now that the outcome is known, write `run.json` and copy it the same way. Then, on a fixture
+   task only, run the graders on the evidence and do the same with `grades.json`.
 3. fsync every evidence file and the folder, hash each file, send the list.
 
 **`finalize()`, daemon side.** It runs only after `rpc.py` has passed the call by the token
@@ -1070,8 +1069,9 @@ add time (`label_at_add`). Endpoint choice: the first endpoint in config whose `
 the task label, whose `classes` (if set) include the task's class, and whose self-test passed.
 When none allows the label and class it is `LABEL_BLOCKED`; when some do but none has a passing
 self-test, `SELFTEST_REQUIRED`. No MVP endpoint lists `private`, so private tasks can't run until a
-local model endpoint exists. Dispatch re-checks the label against the chosen endpoint. Only a task
-that replays a recording has no endpoint ([Replayed eval runs](#replayed-eval-runs)).
+local model endpoint exists. Dispatch re-checks the label against the chosen endpoint. A task of a
+[live eval run](#live-eval-runs) gets the run's endpoint or none. Only a task that replays a
+recording has no endpoint ([Replayed eval runs](#replayed-eval-runs)).
 
 ## Signed actions
 
@@ -1202,9 +1202,9 @@ runner, the normalizer, the report), not the protected files.
   the repo by a hand-made pull request, like every protected file.
 - **CI replays only:** `evalwright eval --ci` implies `--replay`, makes no model call and needs no
   secret.
-- **Live runs** happen only from an isolated OS user, `evalwright-eval`, started by the owner with
-  `scripts/eval-live.sh`; never from CI or a fork. Phases 1 and 2 run their live probes in the
-  owner's own session.
+- **Live runs** are started by the owner, never from CI or a fork. One against a baseline needs the
+  isolated OS user `evalwright-eval` and `scripts/eval-live.sh`. Without one, see
+  [Live eval runs](#live-eval-runs).
 - **The live-run trigger list.** A change to the harness version, model, class prompt, template,
   graders, fixtures, normalization or the replay recordings isn't mergeable until an
   owner-triggered live run passes its baseline on that exact commit SHA, against the recorded
@@ -1235,8 +1235,8 @@ daemon, k times each, and exits 0 if the run passed and 1 if not. No harness, lo
   retention. Usage and cost are those of the recorded run.
 - **`eval.run`** takes `{"mode": "replay", "fixture": "mr-none-check"}`; without `fixture` it is
   every fixture with a recording. It adds the eval run and its tasks in one transaction and returns
-  `{"eval_run_id": 4, "task_ids": [7, 8, 9]}`. The run's `endpoint` is `replay`. Another mode or an
-  unknown fixture is `-32602`.
+  `{"eval_run_id": 4, "task_ids": [7, 8, 9]}`. The run's `endpoint` is `replay`. The mode `live` is
+  in [Live eval runs](#live-eval-runs). Any other mode or an unknown fixture is `-32602`.
 - **`eval.report`** takes `{"eval_run_id": 4}` and returns the run so far: `eval_run_id`, `mode`,
   `suite`, `k`, `started_at`, `ended_at`, `passed` (null until it has ended), `counted`,
   `cancelled`, `tasks` with `{task_id, fixture, state, terminal_reason}` and `graders` with
@@ -1244,6 +1244,37 @@ daemon, k times each, and exits 0 if the run passed and 1 if not. No harness, lo
 - **The end.** The daemon ends a run after the first scheduler tick that finds all its tasks in a
   terminal state, also after a restart. One transaction sets `ended_at` and `passed` and adds
   `eval_finished`.
+
+## Live eval runs
+
+`evalwright eval --live --paid-runs <n> [--only <fixture>] [--endpoint <id>]` lets the real harness
+review the fixtures, k times each, to compare two prompts, models or levels of effort. It is for the
+time without a baseline, in the owner's own session. Each task is one paid run.
+
+- **Only the made-up fixtures** in `evals/fixtures/` of a source checkout, all of them or the one
+  that `--only` names. They are all `public`, and nothing else can be in an eval run. An installed
+  package is refused as for a replay.
+- **Only an endpoint that passed its self-test.** It is the one that `--endpoint` names, or else the
+  one that dispatch would choose. `eval.run` refuses one that may not take the label
+  or the class (`LABEL_BLOCKED`) or has no passing self-test (`SELFTEST_REQUIRED`), and adds nothing.
+  The run's `endpoint` holds its ID. Dispatch checks the same again for each task and never takes
+  another endpoint: if this one isn't allowed any more, the task fails.
+- **The number of paid runs is named before anything starts.** `--paid-runs` must be k times the
+  number of fixtures. If it is missing or wrong, nothing is added, and the error names the right
+  number and the endpoint. A lost attempt isn't retried in a live run, so no more are paid for.
+- **`eval.run`** takes `{"mode": "live", "paid_runs": 3, "fixture": "mr-none-check", "endpoint":
+  "work"}`, the last two optional, and returns what it does for a replay. A missing or wrong
+  `paid_runs` or an unknown endpoint is `-32602`.
+- **No drafts.** The tasks end `graded` like those of a replay: they open no gate, and no later
+  review uses them as its earlier one.
+- **The results stay in the database:** the eval run, and each attempt with its usage and grades,
+  also after the files of the tasks are purged. The `eval_started` audit row has the endpoint and the
+  `prompt_sha256` of the class, and `eval.report` returns both too.
+- **No verdict.** A live run says how often each grader passed, such as `2 of 3`, and nothing about
+  whether that is enough or whether a difference means something. `passed`, `commit_sha` and
+  `baseline_sha256` stay NULL, also when it has ended, and it isn't a pass for the
+  [live-run trigger list](#evals-and-the-mvp-v1-suite). The command exits 0 if the attempt of every
+  task ended `ok`, whatever the review found, and 1 if not.
 
 ## Fixtures and graders
 
