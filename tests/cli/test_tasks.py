@@ -26,6 +26,7 @@ from evalwright.daemon.identities import issue_tokens
 from evalwright.store.repo import transaction
 
 OTHER_URL = "https://example.com/x/y/pull/1"
+MR_URL = "https://gitlab.example.com/group/project/-/merge_requests/1"
 ADD = ["add", "mr", FIXTURE_URL]
 STATUS = ["status"]
 SHOW = ["show", "40"]
@@ -490,6 +491,99 @@ def test_no_more_than_80001_bytes_are_read(short_tmp, run, about):
     value = about(b"x" * 200_000, stdin=True)
     assert run(*ADD, "--about", value, "--home", short_tmp)[0] == 2
     assert os.lseek(sys.stdin.fileno(), 0, os.SEEK_CUR) == 80_001  # and it is still open
+
+
+# add mr --target
+
+
+any_url_ending = pytest.mark.parametrize(
+    "ending", ["", "?tab=notes", "#note_12", "?tab=notes#note_12", "#a?b", "?target=main"]
+)
+
+
+@any_url_ending
+def test_the_target_replaces_the_query_and_the_fragment(short_tmp, run, ending):
+    argv = ["add", "mr", MR_URL + ending, "--target", "release/1.2"]
+    params, out = _sent_params(short_tmp, run, *argv)
+    source = f"{MR_URL}?target=release/1.2"
+    assert params == {"class": "mr_review", "template": "mr", "source": source}
+    assert out == "task 41 added, label private\n"
+
+
+@any_url_ending
+def test_without_a_target_the_url_is_sent_as_it_was_typed(short_tmp, run, ending):
+    params, _ = _sent_params(short_tmp, run, "add", "mr", MR_URL + ending)
+    assert params == {"class": "mr_review", "template": "mr", "source": MR_URL + ending}
+
+
+@pytest.mark.parametrize("branch", ["b" * 200, "-x", "Az09_-./"], ids=["200", "dash", "alphabet"])
+def test_an_allowed_target_is_sent(short_tmp, run, branch):
+    params, _ = _sent_params(short_tmp, run, "add", "mr", MR_URL, f"--target={branch}")
+    assert params["source"] == f"{MR_URL}?target={branch}"
+
+
+@pytest.mark.parametrize("flags", [[], ["--debug"]], ids=["plain", "debug"])
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "",
+        MARKER.ljust(201, "b"),
+        *(f"{MARKER}{char}b" for char in " #&?%+\n\u00e9"),
+        f"{MARKER}\n",
+    ],
+    ids=ascii,
+)
+def test_a_target_that_is_not_allowed_is_a_usage_error(short_tmp, run, branch, flags):
+    argv = ["add", "mr", MR_URL, "--target", branch, *flags]
+    with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
+        code, out, err = run(*argv, "--home", short_tmp)
+    assert code == 2
+    assert daemon.requests == []
+    assert MARKER not in out + err
+    last = err.splitlines()[-1]
+    allowed = "a branch is 1 to 200 ASCII letters, digits, _, -, . and /"
+    assert last == f"evalwright: --target can't be used: {allowed}"
+    assert len(last) <= MAX_COLUMNS
+    if not flags:
+        _assert_one_line(out, err)
+
+
+def test_the_daemon_refuses_a_fixture_with_a_target(short_tmp, daemon, run):
+    params = {"class": "mr_review", "template": "mr", "source": f"{FIXTURE_URL}?target=main"}
+    message = daemon.call("task.add", **params)["error"]["message"]
+
+    code, out, err = run(*ADD, "--target", "main", "--home", short_tmp)
+
+    assert code == 2
+    _assert_one_line(out, err)
+    assert err == f"evalwright: {message}\n"
+    assert json.loads(run("status", "--json", "--home", short_tmp)[1]) == {"tasks": []}
+
+
+@flag_position
+@pytest.mark.parametrize("first", [False, True], ids=["after-the-url", "before-the-url"])
+def test_target_works_on_both_sides_of_the_url_and_with_json(short_tmp, run, first, after):
+    option = ["--target", "main"]
+    command = ["add", "mr", *([*option, MR_URL] if first else [MR_URL, *option])]
+    params, out = _sent_params(short_tmp, run, *_with_flags(command, after, "--json"))
+    assert params["source"] == f"{MR_URL}?target=main"
+    assert json.loads(out) == {"task_id": 41, "label": "private"}
+
+
+def test_target_and_about_work_together(short_tmp, run, about):
+    options = ["--target", "main", "--about", about(ABOUT.encode())]
+    params, _ = _sent_params(short_tmp, run, "add", "mr", MR_URL, *options)
+    assert (params["source"], params["text"]) == (f"{MR_URL}?target=main", ABOUT)
+
+
+def test_the_help_says_what_happens_without_a_target(run, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "100")
+    code, out, err = run("add", "mr", "--help")
+    assert (code, err) == (0, "")
+    text = " ".join(out.split())
+    assert "--target <branch>" in text
+    assert "without this option" in text
+    assert "or else the project's default branch" in text
 
 
 # status
