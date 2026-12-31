@@ -340,7 +340,9 @@ class Daemon:
                 self._config.home,
                 params,
                 owner=identity.owner,
+                endpoint_ids=[endpoint["id"] for endpoint in self._config.data["endpoints"]],
                 choose=chooser.choose,
+                choose_named=chooser.choose_named,
                 harness_version=chooser.tested_version,
             )
 

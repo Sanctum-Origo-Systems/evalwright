@@ -50,6 +50,11 @@ def add_commands(
     command.add_argument(
         "--only", metavar="<fixture>", help="review just this made-up change with --live"
     )
+    command.add_argument(
+        "--endpoint",
+        metavar="<id>",
+        help="run --live on this endpoint of the config, not on the first one that fits",
+    )
     command.set_defaults(func=_cmd_eval)
 
 
@@ -81,8 +86,11 @@ def _run_params(args: argparse.Namespace) -> dict[str, object]:
         params["paid_runs"] = args.paid_runs
     if args.only is not None:
         params["fixture"] = args.only
+    if args.endpoint is not None:
+        params["endpoint"] = args.endpoint
     if args.replay and len(params) > 1:
-        raise EvalUsageError("--paid-runs and --only don't work with --replay: leave them out")
+        flags = "--paid-runs, --only and --endpoint"
+        raise EvalUsageError(f"{flags} don't work with --replay: leave them out")
     return params
 
 
@@ -90,7 +98,7 @@ def _start(args: argparse.Namespace, params: dict[str, object]) -> dict[str, obj
     try:
         return call("eval.run", params, home=args.home, timeout=tasks.CALL_SECONDS)
     except ClientError as error:
-        # The user chose the number and the fixture, so the daemon's own words are the answer.
+        # The user chose what is wrong in the params, so the daemon's own words are the answer.
         if not args.live or error.code != INVALID_PARAMS or not error.message.strip():
             raise
         raise ClientError(error.message) from error
