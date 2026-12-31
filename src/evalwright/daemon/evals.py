@@ -3,12 +3,14 @@
 SPEC.md#replayed-eval-runs and SPEC.md#live-eval-runs.
 """
 
+import json
 import os
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from evalwright.classes.loader import class_spec, prompt_sha256
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TERMINAL_STATES, AttemptState, TaskLabel, TaskState
@@ -107,6 +109,7 @@ def start_eval_run(
         }
         if plan.mode == LIVE:
             meta["endpoint"] = plan.endpoint
+            meta["prompt_sha256"] = prompt_sha256(class_spec(_CLASS))
         append_audit(conn, at=now, task_id=None, actor="user", action="eval_started", meta=meta)
         task_ids = [
             insert_task_in(
@@ -201,8 +204,15 @@ def eval_report(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[
     Each entry of ``tasks`` has the ``task_id``, the ``fixture``, the ``state`` and the
     ``terminal_reason`` of the last attempt, None if there is no attempt or it hasn't ended.
 
-    Each entry of ``graders`` is a grader's name with its ``fixture``, how many tasks it ``passed``
-    and how many are ``counted``: those that are over.
+    Each entry of ``graders`` is a grader's name with its ``fixture``, how many tasks it ``passed``,
+    how many are ``counted``, and the ``failed_task_ids``: the counted ones that it didn't pass. The
+    tasks that are over are counted, but in a live run not the cancelled ones.
+
+    ``attempts`` has the last attempt of each task that has one: its ``model``, ``harness_version``,
+    ``cost_usd`` and ``duration_ms``, None for what isn't known. ``prompt_sha256`` is that of the
+    ``eval_started`` audit row, None for a replay and for a run from before the row had it.
+
+    All of it comes from the database, so it stays the same when the tasks' files are deleted.
 
     Raises ``InvalidParamsError`` for params it can't use and ``NOT_FOUND`` for an unknown run.
     """
@@ -222,6 +232,7 @@ def eval_report(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[
     # One query, so that the states and the grades are those of the same moment.
     rows = conn.execute(
         "SELECT tasks.id, tasks.source, tasks.state, attempts.state, attempts.terminal_reason, "
+        "attempts.model, attempts.harness_version, attempts.cost_usd, attempts.duration_ms, "
         "grader_results.grader, grader_results.passed FROM tasks "
         "LEFT JOIN attempts ON attempts.task_id = tasks.id "
         "AND attempts.n = (SELECT max(n) FROM attempts WHERE task_id = tasks.id) "
@@ -230,9 +241,10 @@ def eval_report(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[
         (eval_run_id,),
     ).fetchall()
     tasks: dict[int, dict[str, object]] = {}  # by ID: a task has a row for each of its grades
-    ended: dict[str, set[int]] = {}  # the tasks that are over, by fixture
-    passes: dict[tuple[str, str], int] = {}  # by fixture and grader, in the order they ran
-    for task_id, source, state, attempt_state, terminal_reason, grader, grade in rows:
+    attempts: dict[int, dict[str, object]] = {}  # by the task's ID
+    counted: dict[str, set[int]] = {}  # tasks, by fixture
+    passes: dict[tuple[str, str], set[int]] = {}  # by fixture and grader, in the order they ran
+    for task_id, source, state, attempt_state, terminal_reason, *measured, grader, grade in rows:
         fixture = fixture_name(source)
         tasks[task_id] = {
             "task_id": task_id,
@@ -240,16 +252,28 @@ def eval_report(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[
             "state": state,
             "terminal_reason": terminal_reason,
         }
-        over = ended.setdefault(fixture, set())
-        if state in TERMINAL_STATES:
-            over.add(task_id)
+        if attempt_state is not None:
+            names = ("model", "harness_version", "cost_usd", "duration_ms")
+            values = dict(zip(names, measured, strict=True))
+            attempts[task_id] = {"task_id": task_id} | values
+        of_fixture = counted.setdefault(fixture, set())
+        # A replay is strict: there, a cancelled task counts as one that didn't pass.
+        if state in TERMINAL_STATES and (mode == REPLAY or state != TaskState.CANCELLED):
+            of_fixture.add(task_id)
         if grader is not None:
             valid = state == TaskState.GRADED and attempt_state == AttemptState.OK
-            passes.setdefault((fixture, grader), 0)
-            passes[fixture, grader] += valid and grade == 1
+            passed_ids = passes.setdefault((fixture, grader), set())
+            if valid and grade == 1:
+                passed_ids.add(task_id)
     graders = [
-        {"fixture": fixture, "grader": grader, "passed": count, "counted": len(ended[fixture])}
-        for (fixture, grader), count in passes.items()
+        {
+            "fixture": fixture,
+            "grader": grader,
+            "passed": len(passed_ids),
+            "counted": len(counted[fixture]),
+            "failed_task_ids": sorted(counted[fixture] - passed_ids),
+        }
+        for (fixture, grader), passed_ids in passes.items()
     ]
     passed = None
     if mode == REPLAY and all(task["state"] in TERMINAL_STATES for task in tasks.values()):
@@ -259,7 +283,19 @@ def eval_report(conn: sqlite3.Connection, params: Mapping[str, object]) -> dict[
         "mode": mode,
         "k": k,
         "endpoint": endpoint,
+        "prompt_sha256": _prompt_sha256_of(conn, eval_run_id),
         "passed": passed,
         "tasks": list(tasks.values()),
+        "attempts": list(attempts.values()),
         "graders": graders,
     }
+
+
+def _prompt_sha256_of(conn: sqlite3.Connection, eval_run_id: int) -> str | None:
+    """The hash in the ``eval_started`` audit row of the run, or None if there is none."""
+    row = conn.execute(
+        "SELECT meta FROM audit WHERE action = 'eval_started' "
+        "AND json_extract(meta, '$.eval_run_id') = ? ORDER BY seq DESC LIMIT 1",
+        (eval_run_id,),
+    ).fetchone()
+    return None if row is None else json.loads(row[0]).get("prompt_sha256")

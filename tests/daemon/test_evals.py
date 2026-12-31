@@ -6,6 +6,8 @@ with real workers.
 """
 
 import contextlib
+import dataclasses
+import hashlib
 import json
 import shutil
 import threading
@@ -17,6 +19,8 @@ from loop_processes import PASSING, ReviewHarness, pass_self_test
 from task_daemon import FIXTURE_URL, FIXTURES, NOW, fixture_driver, serve
 
 from evalwright.adapters.base import SelfTestReport
+from evalwright.classes import loader
+from evalwright.classes.loader import class_spec
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import TaskLabel
 from evalwright.daemon import evals
@@ -227,15 +231,18 @@ def _report(daemon):
 
 
 def test_a_run_passes_if_every_task_passed_every_grader(run):
-    entry = {"fixture": "mr-none-check", "passed": 3, "counted": 3}
+    entry = {"fixture": "mr-none-check", "passed": 3, "counted": 3, "failed_task_ids": []}
     task = {"fixture": "mr-none-check", "state": "graded", "terminal_reason": None}
+    attempt = {"model": None, "harness_version": "1", "cost_usd": None, "duration_ms": None}
     assert run.call("eval.report", eval_run_id=1)["result"] == {
         "eval_run_id": 1,
         "mode": "replay",
         "k": 3,
         "endpoint": "replay",
+        "prompt_sha256": None,
         "passed": True,
         "tasks": [{"task_id": task_id} | task for task_id in (1, 2, 3)],
+        "attempts": [{"task_id": task_id} | attempt for task_id in (1, 2, 3)],
         "graders": [entry | {"grader": "schema"}, entry | {"grader": "scope"}],
     }
     # The end of a run isn't stored yet.
@@ -296,6 +303,45 @@ def test_only_the_last_attempt_of_a_task_counts(run):
     assert _report(run) == (True, {"schema": (3, 3), "scope": (3, 3)})
     _add_attempt(run, 1, n=4)  # it has no grades, and the older ones don't stand in for it
     assert _report(run) == (False, {"schema": (2, 3), "scope": (2, 3)})
+
+
+def _failed_task_ids(daemon):
+    graders = daemon.call("eval.report", eval_run_id=1)["result"]["graders"]
+    return {entry["grader"]: entry["failed_task_ids"] for entry in graders}
+
+
+def test_a_grader_names_the_tasks_that_are_over_and_did_not_pass_it(run):
+    run.conn.execute("UPDATE grader_results SET passed = 0 WHERE task_id = 3 AND grader = 'schema'")
+    run.conn.execute("DELETE FROM grader_results WHERE task_id = 1 AND grader = 'schema'")
+    run.conn.commit()
+    assert _failed_task_ids(run) == {"schema": [1, 3], "scope": []}
+    _set_state(run, 2, "failed")
+    assert _failed_task_ids(run) == {"schema": [1, 2, 3], "scope": [2]}
+    _set_state(run, 3, "running")
+    assert _failed_task_ids(run) == {"schema": [1, 2], "scope": [2]}
+
+
+def test_a_report_has_the_last_attempt_of_each_task_that_has_one(daemon):
+    daemon.call("eval.run", mode="replay")
+    for task_id, n, state in ((1, 1, "worker_lost"), (1, 2, "ok"), (3, 1, "running")):
+        _add_attempt(daemon, task_id, n=n, state=state)
+    with transaction(daemon.conn):
+        daemon.conn.execute(
+            "UPDATE attempts SET model = 'model-' || n, harness_version = '1.' || n, "
+            "cost_usd = n / 4.0, duration_ms = 1000 * n WHERE task_id = 1"
+        )
+    names = ("task_id", "model", "harness_version", "cost_usd", "duration_ms")
+    assert daemon.call("eval.report", eval_run_id=1)["result"]["attempts"] == [
+        dict(zip(names, values, strict=True))
+        for values in ((1, "model-2", "1.2", 0.5, 2000), (3, None, "1", None, None))
+    ]
+
+
+def test_a_report_writes_nothing(run):
+    before = list(run.conn.iterdump())
+    assert "result" in run.call("eval.report", eval_run_id=1)
+    assert "error" in run.call("eval.report", eval_run_id=2)
+    assert list(run.conn.iterdump()) == before
 
 
 def test_other_tasks_do_not_count(run):
@@ -365,9 +411,31 @@ def test_a_live_run_adds_its_row_and_three_public_tasks(live):
     task = ("user", FIXTURE_URL, "public", "queued", 1)
     assert _rows(live, f"SELECT {columns} FROM tasks") == [task] * 3
     started, *rest = live.audit()
+    prompt = hashlib.sha256(class_spec("mr_review").prompt_template.encode()).hexdigest()
     meta = {"eval_run_id": 1, "mode": "live", "suite": "mvp-v1", "k": 3, "endpoint": "work"}
-    assert started == (NOW, None, "user", "eval_started", meta | {"fixtures": ["mr-none-check"]})
+    meta |= {"fixtures": ["mr-none-check"], "prompt_sha256": prompt}
+    assert started == (NOW, None, "user", "eval_started", meta)
     assert [event[3] for event in rest] == ["queued", "label_set"] * 3
+
+
+def test_a_report_has_the_prompt_of_its_own_run(live, monkeypatch):
+    hashes = []
+    for template in ("one", "two"):
+        spec = dataclasses.replace(class_spec("mr_review"), prompt_template=template)
+        monkeypatch.setitem(loader._BUILT_IN, "mr_review", spec)
+        live.call("eval.run", **LIVE, paid_runs=3)
+        hashes.append(hashlib.sha256(template.encode()).hexdigest())
+    reports = [live.call("eval.report", eval_run_id=id_)["result"] for id_ in (1, 2)]
+    assert [report["prompt_sha256"] for report in reports] == hashes
+
+
+def test_a_cancelled_task_of_a_live_run_is_not_counted(live):
+    for task_id in live.call("eval.run", **LIVE, paid_runs=3)["result"]["task_ids"]:
+        _add_grades(live, task_id, _add_attempt(live, task_id), **PASSES)
+        _set_state(live, task_id, "graded")
+    _set_state(live, 2, "cancelled")
+    assert _report(live) == (None, {"schema": (2, 2), "scope": (2, 2)})
+    assert _failed_task_ids(live) == {"schema": [], "scope": []}
 
 
 @pytest.mark.parametrize("paid_runs", [{}, *({"paid_runs": n} for n in (2, 4, 0, -3))], ids=str)
