@@ -1,0 +1,202 @@
+diff --git a/README.md b/README.md
+index 5c79593..c6c9d2e 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,7 @@ many days: too early burns the roots, too late and the leaves turn yellow.
+ - `python -m src.nightly <folder>` runs at 02:00, from the system's timer. It feeds the beds whose
+   turn it is.
+ - `python -m src.cli <folder> show` and `feed` are for the gardeners, on the panel at the door.
++  The start of a name is enough, and accents and hyphens don't matter: `show pak` finds "Pak-choi".
+ 
+ The folder has `beds.json`, which the gardeners write (see `example/`), and `fed.json`, which the
+ program writes.
+diff --git a/src/cli.py b/src/cli.py
+index 75e06d7..5a81c5d 100644
+--- a/src/cli.py
++++ b/src/cli.py
+@@ -10,7 +10,7 @@ from src.beds import load_beds
+ from src.feeding import OpenValve, feed
+ from src.history import History
+ from src.panel import table
+-from src.text import plain
++from src.search import find, not_found
+ from src.valves import open_valve
+ 
+ 
+@@ -20,15 +20,15 @@ def main(argv: Sequence[str], today: date, valve: OpenValve = open_valve) -> int
+     parser.add_argument("command", choices=["show", "feed"])
+     parser.add_argument("name", nargs="?", default="")
+     args = parser.parse_args(argv)
+-    beds, history = load_beds(args.home), History(args.home)
+-    if args.name:
+-        beds = [bed for bed in beds if plain(bed.label) == plain(args.name)]
+-        if not beds:
+-            print(f"there is no bed {args.name}", file=sys.stderr)
+-            return 1
++    known, history = load_beds(args.home), History(args.home)
++    beds = find(known, args.name)
++    if args.name and not beds:
++        print(not_found(known, args.name), file=sys.stderr)
++        return 1
+     if args.command == "feed":
+         if len(beds) != 1:
+-            print("name one bed to feed", file=sys.stderr)
++            labels = ", ".join(bed.label for bed in beds)
++            print(f"name one bed to feed: {labels}", file=sys.stderr)
+             return 1
+         feed(beds[0], history, today, valve)
+     print("\n".join(table(beds, history, today)))
+diff --git a/src/search.py b/src/search.py
+new file mode 100644
+index 0000000..078787c
+--- /dev/null
++++ b/src/search.py
+@@ -0,0 +1,45 @@
++"""Finds beds by what a gardener types on the panel."""
++
++import difflib
++from collections.abc import Sequence
++
++from src.beds import Bed
++from src.text import plain
++
++SUGGESTIONS = 3
++
++
++def _starts(typed: list[str], label: list[str]) -> bool:
++    """Whether each typed word is the start of a word of the label, in the same order."""
++    if not typed:
++        return False
++    words = iter(label)
++    return all(any(word.startswith(start) for word in words) for start in typed)
++
++
++def find(beds: Sequence[Bed], text: str) -> list[Bed]:
++    """The beds that ``text`` may mean, in the order of ``beds``.
++
++    A bed with exactly this name is the only answer, so that "basil" isn't also "Basil, purple".
++    """
++    if not text:
++        # Nothing typed is no mistake: ``show`` lists every bed, and ``feed`` refuses more than one.
++        return list(beds)
++    typed = plain(text)
++    exact = [bed for bed in beds if plain(bed.label) == typed]
++    return exact or [bed for bed in beds if _starts(typed.split(), plain(bed.label).split())]
++
++
++def suggest(beds: Sequence[Bed], text: str) -> list[str]:
++    """The labels that look most like ``text``, the closest first."""
++    labels = {plain(bed.label): bed.label for bed in beds}
++    close = difflib.get_close_matches(plain(text), labels, n=SUGGESTIONS)
++    return [labels[name] for name in close]
++
++
++def not_found(beds: Sequence[Bed], text: str) -> str:
++    """What the panel says if no bed fits."""
++    labels = suggest(beds, text)
++    if not labels:
++        return f"there is no bed {text}"
++    return f"there is no bed {text}. Did you mean {' or '.join(labels)}?"
+diff --git a/src/text.py b/src/text.py
+index 597d802..fbc71b1 100644
+--- a/src/text.py
++++ b/src/text.py
+@@ -1,9 +1,13 @@
+ """Small helpers for text."""
+ 
++import unicodedata
+ 
+-def plain(label: str) -> str:
+-    """``label`` in lower case and with single spaces."""
+-    return " ".join(label.split()).casefold()
++
++def plain(text: str) -> str:
++    """``text`` in lower case and with single spaces, without accents and hyphens."""
++    letters = unicodedata.normalize("NFKD", text.replace("-", " "))
++    base = "".join(letter for letter in letters if not unicodedata.combining(letter))
++    return " ".join(base.split()).casefold()
+ 
+ 
+ def days(count: int) -> str:
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index ffb3f97..c0a96ba 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -35,3 +35,14 @@ def test_feed_opens_the_valve_of_one_bed(home, capsys):
+ 
+ def test_feed_wants_one_bed(home):
+     assert main([str(home), "feed"], TODAY) == 1
++
++
++def test_feed_finds_a_bed_without_its_accent(home):
++    opened = []
++    assert main([str(home), "feed", "jalap"], TODAY, lambda *dose: opened.append(dose)) == 0
++    assert opened == [(2, 30)]
++
++
++def test_an_unknown_name_gets_a_suggestion(home, capsys):
++    assert main([str(home), "show", "bazil"], TODAY) == 1
++    assert capsys.readouterr().err == "there is no bed bazil. Did you mean Basil?\n"
+diff --git a/tests/test_search.py b/tests/test_search.py
+new file mode 100644
+index 0000000..a8fa1de
+--- /dev/null
++++ b/tests/test_search.py
+@@ -0,0 +1,42 @@
++import pytest
++
++from src.beds import Bed
++from src.search import find, not_found, suggest
++
++LABELS = ["Basil", "Basil, purple", "Jalapeño", "Pak-choi", "Cherry tomatoes", "Cherry radish"]
++BEDS = [Bed(label, valve, 14, 20) for valve, label in enumerate(LABELS, start=1)]
++
++
++@pytest.mark.parametrize(
++    ("typed", "found"),
++    [
++        ("jalapeno", ["Jalapeño"]),
++        ("JALAPEÑO", ["Jalapeño"]),
++        ("pak choi", ["Pak-choi"]),
++        ("choi", ["Pak-choi"]),
++        ("cherry", ["Cherry tomatoes", "Cherry radish"]),
++        ("ch to", ["Cherry tomatoes"]),
++        ("tomatoes cherry", []),
++        ("omatoes", []),
++        ("-", []),
++        ("  ", []),
++    ],
++)
++def test_the_start_of_a_word_is_enough(typed, found):
++    assert [bed.label for bed in find(BEDS, typed)] == found
++
++
++def test_an_exact_name_is_the_only_answer():
++    assert [bed.label for bed in find(BEDS, "basil")] == ["Basil"]
++
++
++def test_nothing_typed_means_every_bed():
++    assert find(BEDS, "") == BEDS
++
++
++def test_suggestions_are_labels_as_they_are_written():
++    assert suggest(BEDS, "halapeno") == ["Jalapeño"]
++
++
++def test_no_suggestion_if_nothing_is_close():
++    assert not_found(BEDS, "xyz") == "there is no bed xyz"
+diff --git a/tests/test_text.py b/tests/test_text.py
+index 3c68b16..7ec332a 100644
+--- a/tests/test_text.py
++++ b/tests/test_text.py
+@@ -5,5 +5,10 @@ def test_plain_ignores_case_and_spaces():
+     assert plain("  Cherry   Tomatoes ") == "cherry tomatoes"
+ 
+ 
++def test_plain_ignores_accents_and_hyphens():
++    assert plain("Jalapeño") == "jalapeno"
++    assert plain("Pak-choi") == plain("pak choi")
++
++
+ def test_days_in_words():
+     assert [days(count) for count in (0, 1, 5)] == ["today", "yesterday", "5 days ago"]

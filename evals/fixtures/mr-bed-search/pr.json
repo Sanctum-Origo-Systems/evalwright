@@ -1,0 +1,17 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-bed-search",
+  "title": "Find a bed by the start of its name",
+  "body": "The panel at the door has a small keyboard without accents, so nobody could look up \"Jalapeño\" on it, and \"Pak-choi\" only with the hyphen. `show` and `feed` now ignore accents and hyphens, and the start of each word is enough. An exact name wins over a longer one, `feed` still wants exactly one bed, and a name that fits nothing gets up to three suggestions.\n\n`beds.json` stays as it is.",
+  "base": "main",
+  "head": "bed-search",
+  "changed": [
+    "README.md",
+    "src/cli.py",
+    "src/search.py",
+    "src/text.py",
+    "tests/test_cli.py",
+    "tests/test_search.py",
+    "tests/test_text.py"
+  ]
+}

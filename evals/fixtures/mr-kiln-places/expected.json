@@ -1,0 +1,71 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-kiln-places",
+  "planted": [
+    {
+      "id": "books-in-a-firing-from-before-the-lock",
+      "file": "src/bookings.py",
+      "lines": [
+        12,
+        19
+      ],
+      "keywords": [
+        "stale",
+        "outdated",
+        "out of date",
+        "snapshot",
+        "refetch",
+        "re fetch",
+        "passed in",
+        "firing argument",
+        "firing parameter",
+        "argument firing",
+        "parameter firing",
+        "caller's firing",
+        "caller's copy",
+        "caller's object",
+        "caller read",
+        "caller loaded",
+        "caller fetched",
+        "caller got",
+        "store firing",
+        "old firing",
+        "old copy",
+        "old object",
+        "older copy",
+        "earlier copy",
+        "read before",
+        "loaded before",
+        "fetched before",
+        "obtained before",
+        "taken before",
+        "looked up before",
+        "created before",
+        "from before",
+        "outside the lock",
+        "lost update",
+        "overwrites the other",
+        "overwrites another",
+        "overwrites whatever",
+        "overwrites any",
+        "overwrites a booking",
+        "overwrites bookings",
+        "drops the other",
+        "drops any booking",
+        "erases the other"
+      ],
+      "severity": "blocker"
+    }
+  ],
+  "nits": [],
+  "distractors": [
+    {
+      "id": "the-lock-file-stays",
+      "file": "src/lock.py",
+      "lines": [
+        31,
+        33
+      ]
+    }
+  ]
+}
