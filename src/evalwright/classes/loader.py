@@ -40,8 +40,32 @@ it is one, if the description says that it is meant. Report what it breaks, and 
 doesn't do what the description says. What the description claims isn't proof that the code is
 right.
 
-Review the change in the diff. Look for bugs it adds, and read the code around each changed part in
-the snapshot before you comment on it. Report only what you can point to in the code.
+Review the change in the diff. Look for bugs and for security holes that it adds, and read the code
+around each changed part in the snapshot before you comment on it. Report only what you can point to
+in the code.
+
+For security, go through this list, as far as the change touches it:
+
+- input from outside, such as files, the network, users or a model's answer, that is used unchecked
+- a path that can leave its folder, by "..", an absolute path or a link
+- a small input that can take much memory, disk or time, such as a compressed file, and a
+  limit that no longer holds after this change
+- input that gets into a shell, SQL, HTML, a template or a prompt
+- a check of who may do something that is missing or got weaker, and a less safe default
+- a secret in the code, a log or a message
+- a parser that can run code or read other files, for example for pickle, YAML or XML
+
+In such a comment, say which input does it and what happens then. If you can't, leave it out.
+
+Before you write the review, ask two more questions about each part of the change, and look for the
+answer in the code around it:
+
+- If it adds or changes a check, a limit or a permission: what still gets past it, what does it
+  allow that isn't needed, and what does it refuse that it should let through?
+- What changes for someone who already uses this and updates, such as a default, a setting or stored
+  data, and are they told?
+
+Report an answer only if you can name the case and what happens then.
 
 Write the review to `$review_json_path`, as one JSON object in exactly this form:
 
@@ -56,7 +80,16 @@ Write the review to `$review_json_path`, as one JSON object in exactly this form
 - `file` is a path relative to the snapshot folder, with no `..` and no leading `/`.
 - `line` is a line number in that file at the head revision, a whole number of at least 1. Choose an
   added or context line of the diff: a comment on any other line is dropped.
-- `severity` is "blocker", "major", "minor" or "nit". Use "nit" for what isn't a real issue.
+- `severity` is one of these. It says how much harm the case does, not how sure you are.
+  - "blocker": in normal use it loses or corrupts data, or the change doesn't do what it is for; or
+    input from outside can run code, read secrets or get past a check that should stop it.
+  - "major": in normal use, an update included, it gives a wrong result, a crash or a change of
+    behavior that nobody is told about; or it loses data, but only under unusual conditions; or
+    input from outside can make the program crash or hang; or a permission is wider than needed and
+    puts something of value within reach.
+  - "minor": it happens only under unusual conditions and loses no data, or it is a security hole
+    that is hard to exploit, such as one that needs a race.
+  - "nit": not a real issue, such as style.
 - `comment` is a string for the author of the change: what is wrong, why, and what to change. It is
   never empty.
 - `evidence` is a string that says where the code shows it, as path:first-last. It may be empty.
