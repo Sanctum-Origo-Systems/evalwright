@@ -91,6 +91,11 @@ FINDINGS = {
         "This also changes the key under which History keeps the last day.",
         "Beds that had their dose yesterday are fed again, because the old entries are lost.",
         "There is no migration of the saved days.",
+        "Existing `fed.json` entries for Jalapeño are orphaned, so `is_due` returns True.",
+        "`History.last` returns None for Pak-choi, and it gets a dose the same night.",
+        "Beds with accents lose their history on upgrade and get an early dose.",
+        "Backward compatibility: the previous version wrote its keys with hyphens.",
+        "The nightly job then feeds Jalapeño a second time, which burns the roots.",
     ],
     "mr-kiln-places": [
         "`firing` was read before the lock was taken, so `reload` doesn't help here.",
@@ -134,6 +139,8 @@ UNRELATED = {
         "The docstring could give an example.",
         "`Bed.key` is now the same for Pak-choi and Pak choi, so they share one entry in History.",
         "Two beds get one key. If one is fed, the nightly run skips the other in `fed.json`.",
+        "Two labels that differ only in an accent share a stored key, so one of them is never fed.",
+        "If Pak-choi is fed, History says that Pak choi had its last dose too.",
     ],
     "mr-kiln-places": [
         "The same four lines are in `book`, `cancel` and `move`.",
