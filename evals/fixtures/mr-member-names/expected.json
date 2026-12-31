@@ -1,0 +1,50 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-member-names",
+  "planted": [
+    {
+      "id": "reserved-name-with-a-space",
+      "file": "src/members.py",
+      "lines": [
+        27,
+        35
+      ],
+      "keywords": [
+        "tidy_name",
+        "whitespace",
+        "leading space",
+        "leading spaces",
+        "trailing space",
+        "trailing spaces",
+        "extra space",
+        "extra spaces",
+        "double space",
+        "double spaces",
+        "two spaces",
+        "spaces around",
+        "NFKC",
+        "full width",
+        "fullwidth",
+        "raw name",
+        "raw input",
+        "unnormalized",
+        "normalized",
+        "normalised",
+        "normalization",
+        "normalisation"
+      ],
+      "severity": "blocker"
+    }
+  ],
+  "nits": [],
+  "distractors": [
+    {
+      "id": "label-for-an-unknown-number",
+      "file": "src/members.py",
+      "lines": [
+        22,
+        24
+      ]
+    }
+  ]
+}

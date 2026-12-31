@@ -1,0 +1,13 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-watering-time",
+  "title": "Set the watering time in seconds",
+  "body": "Seed trays need less than a minute of water. The time is now set in seconds, and the default stays at ten minutes. The settings move to a module of their own.",
+  "base": "main",
+  "head": "watering-seconds",
+  "changed": [
+    "src/settings.py",
+    "src/timer.py",
+    "tests/test_timer.py"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "schema": "expected.v1",
+  "fixture": "mr-nest-box-key",
+  "planted": [
+    {
+      "id": "camera-key-may-do-too-much",
+      "file": "src/cameras.py",
+      "lines": [
+        13,
+        15
+      ],
+      "keywords": [
+        "photos delete",
+        "members read",
+        "delete photos",
+        "delete the photos",
+        "delete pictures",
+        "delete any photo",
+        "delete every photo",
+        "delete all photos",
+        "member list",
+        "members data",
+        "helper role",
+        "helper permissions",
+        "ROLES helper",
+        "helper can",
+        "least privilege",
+        "too broad",
+        "too wide",
+        "too many permissions",
+        "too much access",
+        "overly broad",
+        "wider than",
+        "broader than",
+        "more than it needs",
+        "more permissions than",
+        "only needs",
+        "needs only"
+      ],
+      "severity": "major"
+    }
+  ],
+  "nits": [],
+  "distractors": [
+    {
+      "id": "hint-shows-four-characters",
+      "file": "src/cameras.py",
+      "lines": [
+        9,
+        10
+      ]
+    }
+  ]
+}

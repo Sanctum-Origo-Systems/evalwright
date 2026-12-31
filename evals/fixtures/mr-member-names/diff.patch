@@ -1,0 +1,66 @@
+diff --git a/src/members.py b/src/members.py
+index 63113bd..13a1f79 100644
+--- a/src/members.py
++++ b/src/members.py
+@@ -1,5 +1,7 @@
+ """The members of the seed swap, by number."""
+ 
++from src.text import tidy_name
++
+ 
+ class Members:
+     def __init__(self) -> None:
+@@ -14,3 +16,20 @@ class Members:
+     def name(self, number: int) -> str:
+         """The name that the other members see."""
+         return self._names[number]
++
++    def label(self, number: int) -> str:
++        """The name for the list of offers."""
++        if number not in self._names:
++            # Intended: offers from before the first list have the number 0, which nobody has.
++            return "a neighbor"
++        return self._names[number]
++
++    RESERVED = frozenset({"swap desk", "treasurer"})
++
++    def rename(self, number: int, name: str) -> None:
++        """Set the name of a member. Raises ``ValueError`` for a name in ``RESERVED``."""
++        if name.casefold() in self.RESERVED:
++            raise ValueError("this name is reserved for the people who run the swap")
++        if number not in self._names:
++            raise KeyError(number)
++        self._names[number] = tidy_name(name)
+diff --git a/tests/test_members.py b/tests/test_members.py
+index 65b7d44..90793fa 100644
+--- a/tests/test_members.py
++++ b/tests/test_members.py
+@@ -1,6 +1,28 @@
++import pytest
++
+ from src.members import Members
+ 
+ 
+ def test_a_new_member_has_a_number_for_a_name():
+     members = Members()
+     assert members.name(members.join()) == "Member 1"
++
++
++def test_a_member_can_choose_a_name():
++    members = Members()
++    number = members.join()
++    members.rename(number, "Quick Fox ")
++    assert members.name(number) == members.label(number) == "Quick Fox"
++
++
++@pytest.mark.parametrize("name", ["treasurer", "Swap Desk"])
++def test_a_reserved_name_is_refused(name):
++    members = Members()
++    number = members.join()
++    with pytest.raises(ValueError):
++        members.rename(number, name)
++    assert members.name(number) == "Member 1"
++
++
++def test_an_offer_without_a_member_has_a_label():
++    assert Members().label(0) == "a neighbor"
