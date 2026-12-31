@@ -23,6 +23,8 @@ _REFUSED_PREFIXES = (
     "DYLD_",
     # Git's own controls.
     "GIT_",
+    # evalwright's own: they could hand another home to the hooks.
+    "EVALWRIGHT_",
 )
 _REFUSED_NAMES = frozenset(
     {
@@ -58,8 +60,8 @@ def build_env(
     """The harness's whole environment. Nothing else in ``parent_env`` is passed through.
 
     Raises ``ValueError`` when ``endpoint_env`` names a source host token, an agent, a variable
-    that loads code, one of git's controls or a variable set here. The message has the name and
-    never the value. The caller creates ``<work_dir>/tmp``.
+    that loads code, one of git's controls, one of evalwright's own or a variable set here. The
+    message has the name and never the value. The caller creates ``<work_dir>/tmp``.
     """
     for name in endpoint_env:
         if _is_refused(name):

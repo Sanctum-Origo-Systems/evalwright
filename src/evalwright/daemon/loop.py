@@ -17,6 +17,7 @@ from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Task
+from evalwright.daemon.earlier import earlier_review
 from evalwright.daemon.leases import Spawner
 from evalwright.daemon.listener import _lock
 from evalwright.daemon.log import log
@@ -198,7 +199,12 @@ def open_scheduler(
     """
     with closing(db.connect(config.db_path())) as conn:
         chooser = EndpointChooser(config, SqliteStore(conn, clock), harness)
-        checks = [partial(fetch_source, drivers=drivers), no_git_in_work]
+        key = config.data["signing"]["public_key"]
+        checks = [
+            partial(fetch_source, drivers=drivers),
+            no_git_in_work,
+            partial(earlier_review, conn=conn, public_key=key, home=config.home),
+        ]
         yield Scheduler(
             conn,
             clock,

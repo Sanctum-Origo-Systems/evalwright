@@ -79,7 +79,7 @@ src/evalwright/
   worker/     runner.py, folders.py, env.py
   adapters/   base.py (Harness), claude_code.py, fake.py, claude_settings.json.tmpl
   drivers/    base.py (SourceDriver), registry.py, fixture.py, github.py, gitlab.py, fake.py
-  classes/    loader.py, checks.py, research.yaml, mr_review.yaml, templates/
+  classes/    loader.py (the classes with their prompts), checks.py
   retention/  plan.py (pure), sweep.py
   audit/      log.py, verify.py
   mcp/        worker_server.py (stdio MCP, stdlib only)
@@ -254,8 +254,8 @@ is plain code, it only reads, and it is the only part that talks to a source hos
   `source` in `meta.json`. For the `fixture` driver it is the URL itself.
 - **Preflight order:** the class loads, an endpoint allows the label (`LABEL_BLOCKED`), its
   self-test passed (`SELFTEST_REQUIRED`), `source_login` (`check_login`), `source_probe` (`probe`),
-  `fetch_source` (`fetch`), `no_git_in_work`. So preflight requests nothing for a task that can't
-  run.
+  `fetch_source` (`fetch`), `no_git_in_work`, `earlier_review`. So preflight requests nothing for a
+  task that can't run.
 - **`fetch_source`** first empties `work/` without following links: a retry, or a daemon that died
   during a fetch, leaves files there.
 - **What counts as a git repository,** for `no_git_in_work` and for a snapshot: an entry named
@@ -263,6 +263,19 @@ is plain code, it only reads, and it is the only part that talks to a source hos
   `refs`, for which the hint is "the change holds a git repository made of ordinary files". Letter
   case is ignored. All these names are compared without the characters that HFS+ ignores: U+200C to
   U+200F, U+202A to U+202E, U+206A to U+206F and U+FEFF.
+- **`earlier_review`** looks for an earlier accepted review of the same merge request. It always
+  writes `work/earlier_review.json`, with comments as in [review.v1](#reviewv1-and-expectedjson):
+  `{"schema": "earlier_review.v1", "task_id": 3, "comments": [...]}`. If there is no such review,
+  `task_id` is null and `comments` is empty, and the check passes.
+  - It is the newest earlier task with the same `source_key` and class that is `done` and not
+    purged, with an intact decision that is `accepted` or `edited`. Its `artifacts/review.json` is
+    valid and has the signed hash. A task that isn't like that is passed over for the next older
+    one. Looking changes nothing: no gate is reopened.
+  - A task whose label is higher than the new task's is passed over too, because the endpoint was
+    chosen for the new task's label. That label isn't raised for it. The daemon's log says so, with
+    the two task IDs and nothing else of either task.
+  - Another `?target=` is another source. A task of an eval run gets no earlier review and is never
+    used as one.
 - **Failures** are `PREFLIGHT_FAILED`. `data.check` is the name the driver gives, such as
   `diff_empty`, or else the preflight check's. `tasks.fail_reason` holds that name, then `: ` and
   the hint, so that `status` and `show` can print it. A failed fetch may leave files in `work/`: the
@@ -857,11 +870,11 @@ Which classes may run commands, and the sandbox that confines them, for the
   task folder, Write and Edit under `artifacts/` and `work/` (as in the settings file), and the
   `evalwright` MCP tools. It is derived from the tool list, never configured. Both MVP classes,
   `mr_review` and `research`, are parsed-only. Inputs arrive as plain files: `diff.patch`,
-  `meta.json` and the `files/` snapshot, with no `.git` (see [Home folder](#home-folder)), which
-  also closes the `work/.git/config` path. A parsed-only class never needs the sandbox, so
-  `RunSpec.sandbox` is false for it whatever the config says.
-- **The policy check enforces it.** A class file may assert `parsed_only: true`; `mr_review.yaml`
-  and `research.yaml` must. The class loader (`classes/loader.py`) refuses to load a class that
+  `meta.json`, `earlier_review.json` and the `files/` snapshot, with no `.git` (see
+  [Home folder](#home-folder)), which also closes the `work/.git/config` path. A parsed-only class
+  never needs the sandbox, so `RunSpec.sandbox` is false for it whatever the config says.
+- **The policy check enforces it.** A class may assert `parsed_only`; `mr_review` and
+  `research` must. The class loader (`classes/loader.py`) refuses to load a class that
   asserts it while its `allowed_tools` names `Bash` or any `Bash(...)` rule, so the daemon
   doesn't start (`PREFLIGHT_FAILED`, `data.check = "parsed_only"`). A class without the
   assertion and without Bash is still parsed-only. Any other class follows the rule above on
@@ -1324,9 +1337,9 @@ and a `detail` saying why.
 
 FR-12. What the runner does with a review, in plain code, after the harness has exited and before the
 evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps. The
-harness can write `work/`, so the runner reads `diff.patch` and `meta.json` before it starts the
-harness and uses only those copies. A run that failed for another reason keeps its outcome and code,
-and its files are staged unchecked.
+harness can write `work/`, so the runner reads `diff.patch`, `meta.json` and `earlier_review.json`
+before it starts the harness and uses only those copies. A run that failed for another reason keeps
+its outcome and code, and its files are staged unchecked.
 
 1. `artifacts/review.json` must be valid `review.v1` ([format](#reviewv1-and-expectedjson)) with the
    task's `source` and at most 200 comments. Otherwise the output check `review_schema` fails, and
@@ -1355,15 +1368,29 @@ labeled as not being a decision. The first that fits: a `blocker` or `major` com
 diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
 name their number and at most three files. It is only in `review.md`.
 
-**What each severity means,** in the class prompt. In doubt between two, it is the lower one. The
-runner can't check that a severity fits.
+**What each severity means,** in the class prompt. It says how much harm the case does, not how sure
+the model is. The runner can't check that a severity fits.
 
 | Severity | Meaning |
 |---|---|
-| `blocker` | It loses or corrupts data, it is a security hole that input from outside can use directly, or the change doesn't do what it is for |
-| `major` | A wrong result or a crash in normal use |
-| `minor` | It happens only under unusual conditions, or it is a security hole that is hard to exploit |
+| `blocker` | In normal use it loses or corrupts data, or the change doesn't do what it is for; or input from outside can run code, read secrets or get past a check that should stop it |
+| `major` | In normal use, an update included, it gives a wrong result, a crash or a change of behavior that nobody is told about; or it loses data, but only under unusual conditions; or input from outside can make the program crash or hang; or a permission is wider than needed and puts something of value within reach |
+| `minor` | It happens only under unusual conditions and loses no data, or it is a security hole that is hard to exploit, such as one that needs a race |
 | `nit` | Not a real issue, such as style |
+
+**The comments of the earlier review.** If preflight found one ([Source drivers](#source-drivers)),
+`review.md` shows its comments in a section of their own, after the new ones. The section names the
+earlier task, and has each comment's severity, path, line and text, cleaned and in code blocks like
+the new ones. It says that the lines are those of the earlier version, and that evalwright hasn't
+worked out what is fixed. After `accept --edited`, a comment that was deleted only in `review.md` is
+shown too, because it is still in `review.json`. The earlier comments change neither the suggestion,
+the scores, the new `review.json` nor the reply to copy. Without an earlier review there is no such
+section.
+
+The class prompt names the file, as data like the others. It asks the model to check each earlier
+comment against the new code, to report it again only if the problem is still there, and then to
+review the change as if there were no earlier review. It doesn't ask what was fixed, because nothing
+could check the answer.
 
 **The reply to copy** ends `review.md` if a comment stayed: each comment's path, line, code of that
 line and text, in a code block of its own within the block to copy, so that nothing in it is a
@@ -1402,7 +1429,8 @@ attributes under `evalwright.*` and `gen_ai.*`.
     spec.md
     artifacts/                    class outputs, scores.json, trajectory.jsonl, grades.json,
                                   run.json, scope.json (fixture tasks), gate_note.txt
-    work/                         the harness's: meta.json, diff.patch, files/, tmp/
+    work/                         the harness's: meta.json, diff.patch, files/,
+                                  earlier_review.json, tmp/
     run/                          the runner's, read-only to the harness: settings.json,
                                   mcp.json, prompt.md, harness.pgid, harness.jsonl,
                                   hooks.jsonl
@@ -1439,6 +1467,11 @@ A day is 24 hours.
   `artifacts_days` for the task's current label have passed since `finished_at`: `private` 7,
   `work_confidential` 30, `public` 30. The rows stay, with `purged_at` set, so a decision that held
   still holds ([Signed actions](#signed-actions)).
+- **Comments of an earlier review** are kept as long as the new task, not the old one (decided).
+  `work/earlier_review.json` goes with the new task's workspace. But the new `review.md` shows the
+  comments too, in `artifacts/` and in the evidence. So they may stay until the new task is purged,
+  although the old task was purged earlier. A purged review isn't used for another one. Until then
+  it can be, also without its workspace, because its `review.json` is in `artifacts/`.
 - **Decisions.** A `done` task is purged only while its decision is intact, checked as on read
   ([Signed actions](#signed-actions)): afterwards nobody could notice that a file had been changed.
   A decision that fails reopens the task ([Task lifecycle](#task-lifecycle)) and nothing of it is

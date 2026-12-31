@@ -31,6 +31,7 @@ REFUSED_UPPER = [
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
     "GIT_SSH_COMMAND",
+    "EVALWRIGHT_HOME",
     # Every name refused exactly.
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",

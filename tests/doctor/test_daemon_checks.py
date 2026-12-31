@@ -28,7 +28,7 @@ from evalwright.store import db
 from evalwright.store.repo import transaction
 
 SECRET = "fictitious secret text"
-START = "evalwright daemon --foreground"
+START = "start it with evalwright daemon --foreground and the same home"
 FROM_THE_DAEMON = ["db_schema", "no_inet_listener", "lease_stuck"]
 TABLES = ["tcp", "tcp6", "udp", "udp6"]
 

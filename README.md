@@ -27,8 +27,11 @@ posts, pushes or sends anything on its own.
 ## First run
 
 The order matters: the self-test needs the daemon, and a task needs a passed self-test. The home
-folder is `~/evalwright`. For another one, add `--home <path>` to every `evalwright` command, and
-use that path in step 4.
+folder is `~/evalwright`. For another one, set the variable `EVALWRIGHT_HOME` in your shell's start
+file, for example `export EVALWRIGHT_HOME=~/.evalwright`, and open new terminals: the daemon and
+every other command need the same value. Or add `--home <path>` to every `evalwright` command. Use
+that path wherever this page says `~/evalwright`, also in step 4. A home inside `~/.claude` doesn't
+work.
 
 1. **Install.** You need Python 3.13 or later, [uv](https://docs.astral.sh/uv/), and Claude Code as
    `claude` on your PATH, signed in as usual: tasks run with that login. In a checkout of this
@@ -140,6 +143,10 @@ git doesn't have the title and description. Copy them into a file and name it wi
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/7 --about about.txt
 ```
 
+To look at a change again after its fix, add the same URL again. If you accepted the earlier draft,
+the new `review.md` also shows its comments, in a section of their own. It doesn't say which of them
+are fixed. A rejected draft isn't shown, nor one whose files are already deleted.
+
 More is in SPEC.md, under [Config](SPEC.md#config),
 [Labels and endpoints](SPEC.md#labels-and-endpoints), [GitHub driver](SPEC.md#github-driver) and
 [GitLab driver](SPEC.md#gitlab-driver).
@@ -212,6 +219,14 @@ these files together are over `total_cap_gb`, nothing more is deleted, but the d
 The old folder keeps its reviews and copies of the source code, and nothing deletes them while no
 daemon runs on it. When you no longer need it, delete it yourself. To look at it or decide on a draft
 in it, use `--home ~/evalwright-old` with every command, the daemon included.
+
+### Move the home folder
+
+When no task is running, stop the daemon, move the folder with `mv ~/evalwright ~/.evalwright`, set
+`EVALWRIGHT_HOME`, open new terminals and start the daemon. Tasks, decisions, the key and the
+self-test's result move with it. If `config.local.yaml` sets `socket:` or `db:`, correct them. If a
+self-test later says that it isn't signed in, repeat step 4 of [First run](#first-run) with the new
+path.
 
 ### Update and uninstall
 

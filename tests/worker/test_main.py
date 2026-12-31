@@ -29,6 +29,7 @@ from evalwright.adapters import claude_config
 from evalwright.adapters.base import RunSpec, SelfTestReport, Trajectory, Usage
 from evalwright.adapters.claude_code import ClaudeCode, policy_hash
 from evalwright.adapters.fake import FakeHarness, FakeScript
+from evalwright.classes.checks import NO_EARLIER_REVIEW, earlier_review_json
 from evalwright.cli.client import ClientError
 from evalwright.core.clock import FakeClock, SystemClock
 from evalwright.core.errors import ErrorCode
@@ -350,6 +351,7 @@ def review(ctx: AttemptContext) -> AttemptContext:
     work = ctx.run_spec.task_dir / "work"
     shutil.rmtree(work)
     FixtureDriver(EVALS / "fixtures").fetch(f"fixture://{FIXTURE}", work)
+    (work / "earlier_review.json").write_bytes(earlier_review_json(NO_EARLIER_REVIEW))
     return dataclasses.replace(ctx, class_outputs=("review.md", "review.json"))
 
 

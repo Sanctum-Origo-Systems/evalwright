@@ -152,6 +152,17 @@ def test_the_guard_is_undone_after_the_test():
     assert subprocess.Popen.__init__ is before
 
 
+@pytest.fixture(scope="class")  # so it's set up before what conftest.py does for each test
+def shell_with_a_home():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("EVALWRIGHT_HOME", "/nonexistent/home")
+        yield
+
+
+def test_the_home_of_the_shell_does_not_reach_a_test(shell_with_a_home):
+    assert "EVALWRIGHT_HOME" not in os.environ
+
+
 def test_short_tmp_fits_a_socket_path_on_every_platform(short_tmp):
     # 104 bytes is macOS's sun_path, the smaller of the two supported platforms.
     assert len(str(short_tmp / "evalwright.sock").encode()) < 104

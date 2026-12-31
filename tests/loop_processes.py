@@ -1,6 +1,7 @@
 """The fake harnesses of the scheduler loop's tests, and the processes that run with them.
 
 ``python loop_processes.py worker`` is a worker whose harness writes a review and exits.
+``python loop_processes.py comment-worker`` is one whose review has a comment.
 ``python loop_processes.py daemon <args>`` is ``evalwright <args>`` with that harness, and with a
 fixture driver whose ``fetch`` says that it has started and then never returns.
 
@@ -78,6 +79,18 @@ class ReviewHarness(FakeHarness):
         return super().policy_hash(tools, sandbox)
 
 
+class CommentHarness(ReviewHarness):
+    """Its review has one comment, on an added line of ``fixture://mr-none-check``."""
+
+    def start(self, run):
+        handle = super().start(run)
+        path = run.task_dir / "artifacts/review.json"
+        review = json.loads(path.read_text())
+        same = {"file": "src/greet.py", "line": 25, "severity": "major", "evidence": ""}
+        path.write_text(json.dumps(review | {"comments": [same | {"comment": ON_THE_DIFF}]}))
+        return handle
+
+
 class DiffHarness(ReviewHarness):
     """Its review has two comments on the first changed file: on line 1, and far below its end.
 
@@ -151,6 +164,8 @@ def _start_diff_worker(argv, **options):
 if __name__ == "__main__":
     if sys.argv[1] == "worker":
         worker.main(harness=ReviewHarness())
+    elif sys.argv[1] == "comment-worker":
+        worker.main(harness=CommentHarness())
     elif sys.argv[1] == "diff-worker":
         worker.main(harness=DiffHarness())
         _say(WORKED)

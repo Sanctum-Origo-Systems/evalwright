@@ -995,7 +995,7 @@ def assert_refused(doctor, harness, store, claude):
         assert (code, out, doctor.announced) == (1, [], None)
         [line] = err
         assert line.startswith(f"evalwright: the running daemon has {named}, ")
-        assert "evalwright daemon --foreground" in line
+        assert line.endswith("then start evalwright daemon --foreground with the same home")
         _, _, debug = doctor(*flags, "--debug")
         assert MARKER not in f"{line}{debug}"
         assert (harness.tested, harness.runs, rows(store), claude.calls) == ([], [], [], [])
@@ -1290,6 +1290,22 @@ class LiveCommand:
     connection: socket.socket  # to the stand-in
     pgid: int  # of the stand-in
 
+    def harness_runs(self):
+        """Whether a process of the stand-in still runs: until it ends, it has the connection open.
+
+        ``group_exists`` also finds one that has ended but that init hasn't reaped yet. The command
+        waits 10 s for that, which isn't always enough on a busy machine.
+        """
+        self.connection.settimeout(0)
+        try:
+            while self.connection.recv(16):  # a stubborn one has sent something on SIGTERM
+                pass
+        except BlockingIOError:
+            return True
+        finally:
+            self.connection.settimeout(WAIT_SECONDS)
+        return False
+
 
 @pytest.fixture
 def live(home, short_tmp):
@@ -1383,7 +1399,7 @@ def test_a_signal_stops_the_paid_run_and_cleans_up(live, home, store, first, sec
     assert command.process.returncode == code
     assert err == f"evalwright: {what}: run the command again to start over\n"
     assert len(out.splitlines()) == 1  # the one before the first run
-    assert not group_exists(command.pgid)
+    assert not command.harness_runs()
     assert list((home / "selftest").glob("run-*")) == []
     assert rows(store) == []
 
@@ -1409,5 +1425,5 @@ def test_a_closed_terminal_does_not_change_the_exit_code(live, store):
         os.close(master)  # from here on, the command can't write
     command.process.send_signal(signal.SIGHUP)
     assert command.process.wait(WAIT_SECONDS) == 129
-    assert not group_exists(command.pgid)
+    assert not command.harness_runs()
     assert rows(store) == []

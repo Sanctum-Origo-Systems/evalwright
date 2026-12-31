@@ -4,6 +4,7 @@ import base64
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import select
 import selectors
@@ -23,7 +24,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daemon.test_log import fill_pipe
 from daemon.test_spawner import eventually
-from loop_processes import FETCHING, REMOVING, TICKED, ReviewHarness, pass_self_test
+from loop_processes import FETCHING, REMOVING, TICKED, WORKED, ReviewHarness, pass_self_test
 
 import evalwright
 from evalwright.adapters.claude_code import policy_hash
@@ -307,6 +308,60 @@ def test_a_missing_home_is_one_line_that_names_init(short_tmp, capsys):
     assert str(home / "evalwright.db") in err
     assert "run evalwright init" in err
     assert not home.exists()
+
+
+@pytest.mark.parametrize(("argv", "code"), [(["status"], 3), (FOREGROUND, 1)])
+def test_a_missing_home_that_the_variable_names_is_not_made(
+    short_tmp, monkeypatch, capsys, argv, code
+):
+    home = short_tmp / "h"
+    monkeypatch.setenv("HOME", str(short_tmp))  # so that the default home isn't a real one
+    monkeypatch.setenv("EVALWRIGHT_HOME", str(home))
+    assert main(argv) == code
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert len(err.splitlines()) == 1
+    assert f"{home}/evalwright." in err  # its socket or its database
+    assert os.listdir(short_tmp) == []
+
+
+def test_the_variable_never_decides_where_a_task_runs(short_tmp, monkeypatch):
+    home, other = short_tmp / "a", short_tmp / "b"
+    for name in ("tasks", "evidence", "logs"):  # as ``evalwright init`` does
+        (home / name).mkdir(parents=True)
+    (home / "config.yaml").write_text("scheduler: { tick_seconds: 100000 }")
+    with closing(db.connect(home / "evalwright.db")) as conn:
+        db.migrate(conn)
+        pass_self_test(SqliteStore(conn, SystemClock()), load(home))
+    monkeypatch.setenv("EVALWRIGHT_HOME", str(other))  # the daemon and its workers inherit it
+    process = subprocess.Popen(
+        [*LOOP_PROCESS, "diff-daemon", *FOREGROUND, "--home", home],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        _expect(process, "evalwright daemon ready", TICKED)
+        params = {"class": "mr_review", "template": "mr", "source": "fixture://mr-none-check"}
+        task_id = call("task.add", params, home=home)["task_id"]
+        # A tick after the start of its attempt, and one after the end of that.
+        _expect(process, TICKED, WORKED, TICKED)
+        assert call("task.show", {"task_id": task_id}, home=home)["state"] == "waiting_gate"
+        process.send_signal(signal.SIGTERM)
+        assert process.communicate(timeout=WAIT_SECONDS) == (b"", (STARTED + STOPPED).encode())
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)  # with a worker, which would hold the pipes
+        process.communicate()
+
+    task_dir = home / "tasks" / str(task_id)
+    assert (task_dir / "artifacts/review.md").is_file()
+    bridge = json.loads((task_dir / "run/mcp.json").read_text())["mcpServers"]["evalwright"]
+    assert bridge["args"] == ["--home", str(home), "mcp", "worker"]
+    environ = json.loads((task_dir / "run/env.json").read_text())  # what the harness has got
+    assert "PATH" in environ
+    assert [name for name in environ if name.upper().startswith("EVALWRIGHT_")] == []
+    assert os.listdir(short_tmp) == ["a"]
 
 
 def test_the_signal_handlers_are_put_back():
@@ -769,11 +824,23 @@ NO_PROVIDER = (
             {},
             "GITLAB_TOKEN",
         ),
+        *(
+            (f"endpoints: [{{ {ENTRY.replace(SWITCH, f'{SWITCH}, {name}: {MARKER}')} }}]", {}, name)
+            for name in ("EVALWRIGHT_HOME", "evalwright_home")
+        ),
         (f"endpoints: [{{ {ENTRY.replace('claude_code', 'other')} }}]", {}, "endpoints[0].harness"),
         (f"endpoints: [{{ {ENTRY.replace(SWITCH, f'REGION: {MARKER}')} }}]", {}, NO_PROVIDER),
         ("", {"research": BASH}, "research"),
     ],
-    ids=["no-endpoint", "refused-variable", "unknown-harness", "no-provider", "refused-class"],
+    ids=[
+        "no-endpoint",
+        "refused-variable",
+        "another-home",
+        "another-home-in-lower-case",
+        "unknown-harness",
+        "no-provider",
+        "refused-class",
+    ],
 )
 def test_what_would_fail_every_attempt_stops_the_start(
     short_tmp, monkeypatch, capsys, no_socket_use, config, classes, named

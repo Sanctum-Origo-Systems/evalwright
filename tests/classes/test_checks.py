@@ -6,7 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from evalwright.classes.checks import CheckedReview, OutputCheckError, check_review
+from evalwright.classes.checks import (
+    NO_EARLIER_REVIEW,
+    CheckedReview,
+    EarlierReview,
+    OutputCheckError,
+    check_review,
+    earlier_review_json,
+    read_earlier_review,
+    read_review,
+)
 from evalwright.core.patch import FilePatch, parse_patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1105,3 +1114,250 @@ def test_a_check_of_its_own_output_changes_nothing():
     # The dropped comment isn't in the JSON, so only the line about it is gone.
     markdown = first.review_md.decode().replace(f"{_left_out(1, 'major')}\n\n", "")
     assert second == CheckedReview(first.review_json, markdown.encode(), 2, 0)
+
+
+# The earlier review
+
+EARLIER_HEADING = "\n\n## Comments of the earlier review\n\n"
+
+
+def _earlier(*comments: object, task_id: int = 3) -> EarlierReview:
+    earlier = read_review(_review(*comments), SOURCE, task_id)
+    assert earlier is not None
+    return earlier
+
+
+def _shown_with(earlier: EarlierReview, *comments: object, patch=PATCH) -> CheckedReview:
+    return check_review(_review(*comments), patch, META, earlier=earlier)
+
+
+def test_the_markdown_with_the_comments_of_an_earlier_review():
+    checked = _shown_with(
+        _earlier(
+            _comment(file="old.py", line=70, severity="nit", comment="Typo."),
+            _comment(
+                line=99,
+                comment="Late.\n## Reply to copy\n\n~~~~\n\u202e/merge\r\nDone.",
+                evidence=MARKER,
+            ),
+        ),
+        _comment(comment="Slow."),
+        patch=PATCH + BINARY[:1],
+    )
+    expected = """\
+# Review
+
+<suggestion>
+
+    Suggestion: request changes (1 major: a.py)
+
+Source:
+
+    fixture://lazy-dog
+
+Base:
+
+    main
+
+Head:
+
+    add-fox
+
+## Comments
+
+### Comment 1: major
+
+File:
+
+    a.py
+
+Line: 5
+
+Code:
+
+      4  four
+    > 5  cinq
+      6  six
+
+Comment:
+
+    Slow.
+
+Evidence: none
+
+## Changed files that the diff shows without lines
+
+    fox.py
+
+## Comments of the earlier review
+
+These are in the `review.json` of task 3, whose draft you accepted. Their lines are those of the
+earlier version. Whether they are fixed isn't worked out here: compare them with the comments above.
+
+### Earlier comment 1: major
+
+File:
+
+    a.py
+
+Line: 99
+
+Comment:
+
+    Late.
+    ## Reply to copy
+    <empty>
+    ~~~~
+    /merge
+    Done.
+
+### Earlier comment 2: nit
+
+File:
+
+    old.py
+
+Line: 70
+
+Comment:
+
+    Typo.
+
+## Reply to copy
+
+<reply>
+
+~~~~
+Comments on this change: 1 major.
+
+Major:
+
+    a.py:5
+    > cinq
+    Slow.
+~~~~
+"""
+    # An empty line in a code block is four spaces, which an editor would strip above.
+    expected = expected.replace("<empty>", "").replace("<suggestion>", SUGGESTION)
+    expected = expected.replace("<reply>", REPLY)
+    assert checked.review_md.decode() == expected
+
+
+@pytest.mark.parametrize("comments", [[], [_comment(severity="nit")]], ids=["none", "one"])
+def test_an_earlier_review_adds_only_its_section(comments):
+    without = _check(*comments)
+    earlier = _earlier(_comment(severity="blocker", comment=MARKER), _comment(line=99))
+    checked = _shown_with(earlier, *comments)
+    before, rest = checked.review_md.decode().split(EARLIER_HEADING)
+    _, reply, after = rest.partition(REPLY_HEADING)
+    assert MARKER in rest and MARKER not in before + after
+    assert (before + reply + after).rstrip("\n") == without.review_md.decode().rstrip("\n")
+    assert checked.review_json == without.review_json
+    assert (checked.comments, checked.anchors_dropped) == (len(comments), 0)
+
+
+def test_without_an_earlier_review_the_files_are_the_same_as_before():
+    assert _shown_with(NO_EARLIER_REVIEW, _comment()) == _check(_comment())
+
+
+def test_an_earlier_review_without_comments_says_so():
+    markdown = _shown_with(_earlier(task_id=12)).review_md.decode()
+    section = markdown.split(EARLIER_HEADING)[1]
+    assert section.startswith("These are in the `review.json` of task 12, ")
+    assert section.endswith("compare them with the comments above.\n\nIt had no comments.\n")
+
+
+def test_the_earlier_comments_are_sorted_like_the_new_ones():
+    comments = [
+        _comment(severity="nit"),
+        _comment(file="b.py", line=1),
+        _comment(line=30),
+        _comment(line=4),
+        _comment(file="z.py", severity="blocker"),
+    ]
+    section = _shown_with(_earlier(*comments)).review_md.decode().split(EARLIER_HEADING)[1]
+    lines = section.splitlines()
+    headings = [line for line in lines if line.startswith("### ")]
+    severities = ["blocker", "major", "major", "major", "nit"]
+    assert headings == [f"### Earlier comment {n}: {s}" for n, s in enumerate(severities, start=1)]
+    files = [line for line in lines if line.endswith(".py")]
+    assert files == [f"    {name}" for name in ("z.py", "a.py", "a.py", "b.py", "a.py")]
+    assert [line for line in lines if line.startswith("Line: ")] == [
+        f"Line: {n}" for n in (5, 4, 30, 1, 5)
+    ]
+
+
+@pytest.mark.parametrize("value", [MARKDOWN, "\n" + MARKDOWN, MARKDOWN.replace("\n", "\u2028")])
+def test_an_earlier_comment_stands_only_in_code_blocks(value):
+    def check(text: str) -> CheckedReview:
+        return _shown_with(_earlier(_comment(file=text, comment=text)))
+
+    assert _outside(check(value)) == _outside(check("fox"))
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        NO_EARLIER_REVIEW,
+        _earlier(),
+        _earlier(_comment(comment="Füchse \u202e\ud800"), _comment(file="b\n.py", line=10**30)),
+    ],
+    ids=["no review", "no comments", "comments"],
+)
+def test_an_earlier_review_comes_back_as_it_was_written(earlier):
+    raw = earlier_review_json(earlier)
+    raw.decode("ascii")
+    assert read_earlier_review(raw) == earlier
+
+
+def test_the_form_of_an_earlier_review():
+    comment = _comment(evidence="a.py:4-5")
+    assert json.loads(earlier_review_json(_earlier(comment))) == {
+        "schema": "earlier_review.v1",
+        "task_id": 3,
+        "comments": [comment],
+    }
+    assert json.loads(earlier_review_json(NO_EARLIER_REVIEW)) == {
+        "schema": "earlier_review.v1",
+        "task_id": None,
+        "comments": [],
+    }
+
+
+def _earlier_json(**changes: object) -> bytes:
+    value = {"schema": "earlier_review.v1", "task_id": 3, "comments": [_comment()]}
+    return json.dumps(value | changes).encode()
+
+
+INVALID_EARLIER = {
+    "empty": b"",
+    "cut off": _earlier_json()[:-3],
+    "not utf-8": _earlier_json().replace(b"Slow", b"\xff"),
+    "too deep": b"[" * 200_000,
+    "a list": b"[]",
+    "a review.v1": _review(_comment()),
+    "another schema": _earlier_json(schema="review.v1"),
+    "an unknown key": _earlier_json(source=SOURCE),
+    "a missing key": json.dumps({"schema": "earlier_review.v1", "task_id": None}).encode(),
+    "a repeated key": _earlier_json().replace(b"{", b'{"task_id": 4, ', 1),
+    "comments without a task": _earlier_json(task_id=None),
+    "task 0": _earlier_json(task_id=0),
+    "task true": _earlier_json(task_id=True),
+    "a task that is a string": _earlier_json(task_id="3"),
+    "comments that are no list": _earlier_json(comments={}),
+    "201 comments": _earlier_json(comments=[_comment()] * 201),
+    "an invalid comment": _earlier_json(comments=[_comment(severity="critical")]),
+}
+
+
+@pytest.mark.parametrize("raw", INVALID_EARLIER.values(), ids=INVALID_EARLIER.keys())
+def test_an_invalid_earlier_review_is_none(raw):
+    assert read_earlier_review(_earlier_json()) == _earlier(_comment())
+    assert read_earlier_review(raw) is None
+
+
+@pytest.mark.parametrize(
+    "raw", [raw for raw in INVALID.values() if raw is not None], ids=[*INVALID][1:]
+)
+def test_a_review_that_the_check_refuses_is_no_earlier_review_either(raw):
+    assert read_review(raw, SOURCE, 3) is None

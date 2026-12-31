@@ -34,6 +34,15 @@ def _own_command_on_path() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_home_from_the_shell() -> Iterator[None]:
+    """The home of whoever runs the tests is never that of a test."""
+    # Not the ``monkeypatch`` fixture, as above.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("EVALWRIGHT_HOME", raising=False)
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _own_log_writer() -> Iterator[None]:
     """A daemon that ran in this process leaves the log writing directly in the next test."""
     # Not the ``monkeypatch`` fixture, as above.
