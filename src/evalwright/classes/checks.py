@@ -8,10 +8,11 @@ That goes for an earlier review of the same change too. ``read_review`` reads it
 ``check_review`` shows its comments.
 """
 
+import itertools
 import json
 import textwrap
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple
@@ -42,6 +43,10 @@ _EARLIER = (
 _OFF_THE_DIFF = (
     "The diff has no added or unchanged line with the number that the model gave. The number may\n"
     "be wrong and the comment still right: look for the place by its text."
+)
+_UNCHANGED = (
+    "The change doesn't touch these files. Look first whether it really causes the problem, which\n"
+    "may be older than the change."
 )
 _REPLY_WIDTH = 96  # characters of a line in the reply, without its indentation
 _CODE_CONTEXT = 2  # lines of code shown before and after that of a comment
@@ -92,15 +97,18 @@ def check_review(
     patch: Sequence[FilePatch],
     meta: Mapping[str, object],
     *,
+    files: Collection[str] = frozenset(),
     snapshot: str = "",
     private: Sequence[str] = (),
     earlier: EarlierReview = NO_EARLIER_REVIEW,
 ) -> CheckedReview:
     """Check ``raw``, the harness's ``review.json``, and write both files from what stays of it.
 
-    ``raw`` is None if there is no such file. ``patch`` and ``meta`` must be from before the
-    harness started. ``snapshot``, the task's ``work/files/`` with its last ``/``, is removed from
-    the reply to copy. If one of the ``private`` folders is in it after that, there is no reply.
+    ``raw`` is None if there is no such file. ``patch``, ``meta`` and ``files`` must be from before
+    the harness started. ``files`` has the path of every ordinary file of the snapshot: a comment on
+    one of them stays, also if ``patch`` doesn't have it. ``snapshot``, the task's ``work/files/``
+    with its last ``/``, is removed from the reply to copy. If one of the ``private`` folders is in
+    it after that, there is no reply.
     ``earlier`` only adds a section to ``review.md``.
     Raises ``OutputCheckError`` if ``raw`` isn't a valid review of the source.
     """
@@ -109,13 +117,14 @@ def check_review(
         # Raised out here: an error of the JSON parser holds the whole review.
         raise OutputCheckError(_CHECK)
     lines = {file.new_path: file.new_lines for file in patch if file.new_path is not None}
-    changed = {path for file in patch for path in (file.old_path, file.new_path)}
+    known = _changed(patch).union(files)
     kept: list[_Comment] = []
     dropped: list[str] = []  # only the severities: nothing else of these comments is shown
     for comment in comments:
         text = _clean(comment.comment)
-        # Its line needn't be in the diff: models get it wrong in comments that are right.
-        if text and comment.file in changed:
+        # Its line needn't be in the diff: models get it wrong in comments that are right. Nor need
+        # its file: a change can break one that it doesn't touch.
+        if text and comment.file in known:
             kept.append(comment._replace(comment=text, evidence=_clean(comment.evidence)))
         else:
             dropped.append(comment.severity)
@@ -317,8 +326,14 @@ def _review_md(
     of each file in ``patch``, by its new path.
     """
     ordered = _in_order(comments)
+    changed = _changed(patch)
     in_diff = [comment for comment in ordered if _is_in_diff(comment, lines)]
-    off_diff = [comment for comment in ordered if not _is_in_diff(comment, lines)]
+    off_diff = [
+        comment
+        for comment in ordered
+        if comment.file in changed and not _is_in_diff(comment, lines)
+    ]
+    unchanged = [comment for comment in ordered if comment.file not in changed]
     # A deleted file has only its old path.
     unseen = [file.new_path or file.old_path for file in patch if file.binary]
     suggestion = _suggestion(ordered, dropped, unseen=bool(unseen))
@@ -334,16 +349,18 @@ def _review_md(
     if dropped:
         highest = min(dropped, key=_SEVERITIES.index)
         parts.append(
-            f"{len(dropped)} comments were left out: their file isn't in the diff, or they are "
-            f"empty. The highest was: {highest}."
+            f"{len(dropped)} comments were left out: their file is in neither the diff nor the "
+            f"snapshot, or they are empty. The highest was: {highest}."
         )
     elif not comments:
         parts.append("There are no comments.")
-    if off_diff and not in_diff:
-        parts.append("The comments are all in the next section.")
-    for number, comment in enumerate(in_diff, start=1):
+    if ordered and not in_diff:
+        sections = "two sections" if off_diff and unchanged else "section"
+        parts.append(f"The comments are all in the next {sections}.")
+    numbers = itertools.count(1)
+    for comment in in_diff:
         parts += [
-            f"### Comment {number}: {comment.severity}",
+            f"### Comment {next(numbers)}: {comment.severity}",
             _value("File", _visible_path(comment.file)),
             f"Line: {comment.line}",
             _value("Code", _code(lines[comment.file], comment.line)),
@@ -352,14 +369,14 @@ def _review_md(
         ]
     if off_diff:
         parts += ["## Comments whose line isn't in the diff", _OFF_THE_DIFF]
-    for number, comment in enumerate(off_diff, start=len(in_diff) + 1):
-        parts += [
-            f"### Comment {number}: {comment.severity}",
-            _value("File", _visible_path(comment.file)),
-            f"Line: {comment.line}, which isn't in the diff",
-            _value("Comment", comment.comment),
-            _value("Evidence", comment.evidence),
-        ]
+        for comment in off_diff:
+            parts += _without_code(next(numbers), comment, "which isn't in the diff")
+    if unchanged:
+        parts += ["## Comments on files that aren't part of the change", _UNCHANGED]
+        for comment in unchanged:
+            parts += _without_code(
+                next(numbers), comment, "in a file that isn't part of the change"
+            )
     if unseen:
         parts.append("## Changed files that the diff shows without lines")
         parts.append("\n".join(_code_block(_visible_path(path)) for path in unseen))
@@ -368,6 +385,23 @@ def _review_md(
     if ordered:
         parts += ["## Reply to copy", _reply(ordered, lines, snapshot, private)]
     return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+def _without_code(number: int, comment: _Comment, place: str) -> list[str]:
+    """The parts of ``review.md`` for a comment that isn't on a line of the diff."""
+    return [
+        f"### Comment {number}: {comment.severity}",
+        _value("File", _visible_path(comment.file)),
+        f"Line: {comment.line}, {place}",
+        _value("Comment", comment.comment),
+        _value("Evidence", comment.evidence),
+    ]
+
+
+def _changed(patch: Sequence[FilePatch]) -> set[str]:
+    """The path of every file in ``patch``, old and new."""
+    paths = {path for file in patch for path in (file.old_path, file.new_path)}
+    return paths - {None}
 
 
 def _is_in_diff(comment: _Comment, lines: Mapping[str, Mapping[int, bytes]]) -> bool:

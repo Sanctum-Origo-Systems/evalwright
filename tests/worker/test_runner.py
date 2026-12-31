@@ -2515,6 +2515,41 @@ def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
     assert "other-head" not in review_md
 
 
+@pytest.mark.parametrize("fixture", [False, True])
+def test_a_comment_on_an_unchanged_file_is_staged_and_shown_as_such(attempt, fixture):
+    attempt.change(fixture=fixture)
+    (attempt.task_dir / "work/files/src").mkdir()
+    (attempt.task_dir / "work/files/src/market.py").write_text("sell = 1\n")
+    kept = comment(1, "Sells it twice.") | {"file": "src/market.py", "severity": "blocker"}
+    attempt.harness.outputs = {"review.json": review_of(kept)}
+    finish = attempt.run()
+    assert finish["outcome"] == "ok"
+    assert finish["scores"] == scores(comments=1, anchors_dropped=0)
+    assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(kept))
+    review_md = in_both(attempt, "review.md")
+    assert "Suggestion: request changes (1 blocker: src/market.py)\n" in review_md
+    assert "\n\nLine: 1, in a file that isn't part of the change\n\n" in review_md
+    assert "sell = 1" not in review_md  # its code isn't shown
+    parse_finish(finish)  # the daemon takes it
+
+
+def test_what_the_harness_does_to_the_snapshot_does_not_change_which_files_are_in_it(attempt):
+    files = attempt.task_dir / "work/files"
+    (files / "market.py").write_text("sell = 1\n")
+
+    def on_start(task):
+        (files / "market.py").unlink()
+        (files / "planted.py").write_text(DROPPED)
+
+    attempt.harness.on_start = on_start
+    kept = comment(1) | {"file": "market.py"}
+    planted = comment(1, DROPPED) | {"file": "planted.py"}
+    attempt.harness.outputs = {"review.json": review_of(kept, planted)}
+    assert attempt.run()["scores"] == scores(comments=1, anchors_dropped=1)
+    assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(kept))
+    assert DROPPED not in in_both(attempt, "review.md")
+
+
 def change_earlier(path: Path) -> None:
     other = {"task_id": 4, "comments": [comment(1, DROPPED)]}
     path.write_text(json.dumps(NO_EARLIER | other))
