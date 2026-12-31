@@ -154,8 +154,8 @@ Host gitlab.example.com
 - The git host must already be in your `known_hosts`: evalwright never adds a host key.
 - `ssh -G git@gitlab.example.com` shows the settings that ssh will use, without connecting.
 
-On both, the change is compared with the project's default branch. For another target, add
-`?target=<branch>` to the URL and put it in quotes.
+On both, the change is compared with the project's default branch. If it goes into
+another branch, name that one with `--target <branch>`.
 
 git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
 `--about -` to give them on stdin. Without `--about`, the reviewer sees only the commit messages.
