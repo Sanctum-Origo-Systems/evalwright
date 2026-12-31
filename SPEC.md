@@ -843,9 +843,15 @@ pinned version repeats the self-test and the recordings.
   copying takes regular files only.
 - **Hooks:** evalwright-owned hooks in the settings file, each `evalwright hook <event>`,
   append one metadata line to `run/hooks.jsonl`: `PreToolUse` (log; block a call the class
-  denies), `PostToolUse` (log the result status), `SubagentStop` (log `agent_id` and
-  `agent_transcript_path`). A call the settings refuse gets `PreToolUse` and no `PostToolUse`.
-  A sub-agent's calls carry its `agent_id`.
+  denies), `PostToolUse` (log the result status; answer an invalid review, below), `SubagentStop`
+  (log `agent_id` and `agent_transcript_path`). A call the settings refuse gets `PreToolUse` and no
+  `PostToolUse`. A sub-agent's calls carry its `agent_id`.
+- **An invalid review can still be corrected.** After a Write or Edit of `artifacts/review.json`,
+  the `PostToolUse` hook opens the file by the rules of [finalize](#finalize). If it isn't valid
+  JSON, the model is told so in a fixed text, with the line and column if they are known and nothing
+  else of the file, since the harness passes the text on as its own. The hook changes no file and
+  blocks nothing, and correcting the file takes turns from the turn cap. The review is still decided
+  only by the [Review output checks](#review-output-checks) after the run.
 
 ## Sandbox and parsed-only classes
 
