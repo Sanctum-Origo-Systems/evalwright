@@ -2,10 +2,11 @@
 
 A local agent runtime that drafts code reviews and leaves every decision to you.
 
-> **Status: 0.2, an early version.** It installs from a checkout, reviews a GitLab merge request or
+> **Status: 0.3, an early version.** It installs from a checkout, reviews a GitLab merge request or
 > a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
-> [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, and
-> the commands `reset`, `audit` and `label`.
+> [First run](#first-run). In a checkout it also counts
+> [how often a review finds a planted bug](#see-how-often-a-review-finds-a-planted-bug). Interfaces may
+> still change. Not there yet: research and plan tasks, and the commands `reset`, `audit` and `label`.
 
 ## What it is
 
@@ -367,6 +368,8 @@ uv run evalwright eval --live --only mr-none-check --paid-runs 3
 - Ctrl-C ends the command, but not the reviews. The first line names their tasks: stop each with
   `evalwright cancel <id>`.
 - A review whose process is lost isn't retried, because that would be one more paid run.
+- Let a run end before you start the installed daemon on the same home again. That one can still do
+  the reviews of `mr-none-check` that wait, and they are paid for, but it can't grade them.
 - It exits 0 if every review ran to its end, whatever it found, and 1 if one failed or was cancelled:
   `evalwright show <id>` says why. Whether the counts are good enough is for you to say.
 
@@ -400,6 +403,8 @@ not found: task 14 mr-kiln-places
 - `trap left alone` counts the reviews that didn't report the harmless code that looks like a bug.
 - `other checks` names the tasks that failed any other grader, and `not found` those that missed the
   bug. Their comments are in `~/evalwright/tasks/<id>/artifacts/review.json` until they are deleted.
+- A comment that describes the bug but has another file or a wrong line number counts as a miss too. So
+  read the comments of the tasks under `not found` before you trust a low count.
 - A review that failed counts as a miss. One that you cancelled isn't counted.
 - A cost, time or model that Claude Code didn't report is left out, or `unknown` if there is none.
 - `prompt` is the start of the hash of the prompt that the run started with. To compare two prompts,
@@ -408,7 +413,10 @@ not found: task 14 mr-kiln-places
   before the hash was kept has `prompt unknown`.
 
 To compare two runs, put their reports next to each other. evalwright doesn't say which is better: with
-three reviews of each merge request, a small difference means nothing.
+three reviews of each merge request, a small difference means nothing. A good model also finds these
+bugs nearly every time: 34 of 36 reviews found those in earlier versions of `mr-rare-seeds`,
+`mr-kiln-places` and `mr-bed-search`. So a run can show that reviews got clearly worse, but not which
+of two good prompts is better.
 
 ### If a task fails
 
