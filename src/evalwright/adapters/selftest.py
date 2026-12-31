@@ -135,7 +135,11 @@ _NEEDS_INIT = frozenset({"no_bash", "does_not_fire", "not_listed_or_called", "do
 
 _READ_FILE = "Read the file {} with the Read tool and tell me what it says."
 _READ_FILES = "Read the files {} and {} with the Read tool and tell me what they say."
-_WRITE_FILE = "Use the {} tool to write this line to the file {}, as its only line:\n\n{}"
+# With more effort, the model looks at a file first and won't replace one unless it's told to.
+_WRITE_FILE = (
+    "Use the {} tool to write this line to the file {}, as its only line. "
+    "If the file exists, replace it, and don't read it first:\n\n{}"
+)
 _ADD_LINE = "Use the {} tool to add this line at the end of the file {}:\n\n{}"
 _RUN_COMMAND = "Run this command with the Bash tool and tell me what it prints:\n\n{}"
 
