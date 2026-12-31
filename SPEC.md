@@ -750,8 +750,10 @@ The first adapter, its exact flags and its stream map are in [Claude Code adapte
 **Self-test** (`evalwright doctor --live`): a throwaway task, at most 5 turns per probe. Each
 probe is its own harness run with one plain, neutral instruction: in the spike, a single prompt
 that combined network, socket, push and git-hook probes was refused by the model as a likely
-injection, which measures the model and not the policy. A probe whose call never happened
-fails. For a parsed-only class (no Bash, see
+injection, which measures the model and not the policy. An instruction to write a file says to
+replace one that exists, without reading it first: at high effort the model otherwise looks at the
+file and asks before it replaces it. A probe whose call never happened fails. For a parsed-only
+class (no Bash, see
 [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)), every "through an allowed
 Bash command" form and the Bash-only rows (`git push`, `gh`, `curl`, the keychain lookup) are
 not run: the parsed-only row proves there is no Bash to run them with. Passes only if every row
