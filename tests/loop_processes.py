@@ -2,6 +2,7 @@
 
 ``python loop_processes.py worker`` is a worker whose harness writes a review and exits.
 ``python loop_processes.py comment-worker`` is one whose review has a comment.
+``python loop_processes.py finding-worker`` is one whose comment names the planted bug.
 ``python loop_processes.py daemon <args>`` is ``evalwright <args>`` with that harness, and with a
 fixture driver whose ``fetch`` says that it has started and then never returns.
 
@@ -82,13 +83,21 @@ class ReviewHarness(FakeHarness):
 class CommentHarness(ReviewHarness):
     """Its review has one comment, on an added line of ``fixture://mr-none-check``."""
 
+    comment = ON_THE_DIFF
+
     def start(self, run):
         handle = super().start(run)
         path = run.task_dir / "artifacts/review.json"
         review = json.loads(path.read_text())
         same = {"file": "src/greet.py", "line": 25, "severity": "major", "evidence": ""}
-        path.write_text(json.dumps(review | {"comments": [same | {"comment": ON_THE_DIFF}]}))
+        path.write_text(json.dumps(review | {"comments": [same | {"comment": self.comment}]}))
         return handle
+
+
+class FindingHarness(CommentHarness):
+    """Its comment is on the same line, and names the bug that is planted there."""
+
+    comment = "The nickname is None for an animal without one."
 
 
 class DiffHarness(ReviewHarness):
@@ -166,6 +175,8 @@ if __name__ == "__main__":
         worker.main(harness=ReviewHarness())
     elif sys.argv[1] == "comment-worker":
         worker.main(harness=CommentHarness())
+    elif sys.argv[1] == "finding-worker":
+        worker.main(harness=FindingHarness())
     elif sys.argv[1] == "diff-worker":
         worker.main(harness=DiffHarness())
         _say(WORKED)

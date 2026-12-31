@@ -1,4 +1,6 @@
-"""``evalwright eval --replay`` (FR-18a): once on the real daemon process with real workers.
+"""``evalwright eval`` (FR-18a): ``--replay`` once on the real daemon process with real workers.
+
+The live runs with real workers have a daemon in this process, and a stand-in for the harness.
 
 Every home is ``short_tmp``. A fake daemon stands in where the answers must be ones that the real
 daemon doesn't give at once.
@@ -11,22 +13,29 @@ import shutil
 import subprocess
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 
+import loop_processes
 import pytest
 from daemon.test_evals import RECORDINGS, expected_grades, stored_grades
-from fake_daemon import fake_daemon, silent
-from task_daemon import serve
+from fake_daemon import fake_daemon, saying, silent
+from loop_processes import ReviewHarness, pass_self_test
+from task_daemon import fixture_driver, serve
 
 from evalwright.cli import tasks as tasks_module
 from evalwright.cli.main import main
 from evalwright.daemon import server
+from evalwright.daemon.context import build_context
+from evalwright.daemon.loop import SchedulerLoop, open_scheduler
+from evalwright.daemon.spawner import ProcessSpawner
 from evalwright.store import db
 
 WAIT_SECONDS = 60
 REPLAY = ["eval", "--replay"]
+LIVE = ["eval", "--live", "--only", "mr-none-check"]
+LIVE_STARTED = "eval run 5 started: 3 paid runs on the endpoint work, tasks 12 to 14\n"
 STARTED = "eval run 4 started: 3 tasks, wait for the result\n"
 BIN = Path(sys.executable).parent
 # Without a claude. The start time of a process is read with ps on macOS, which is in /bin.
@@ -117,7 +126,17 @@ def _report(passed, *graders):
         {"fixture": "mr-none-check", "grader": name, "passed": count, "counted": 3}
         for name, count in graders
     ]
-    return {"eval_run_id": 4, "mode": "replay", "k": 3, "passed": passed, "graders": entries}
+    state = "running" if passed is None else "graded"
+    task = {"fixture": "mr-none-check", "state": state, "terminal_reason": None}
+    return {
+        "eval_run_id": 4,
+        "mode": "replay",
+        "k": 3,
+        "endpoint": "replay",
+        "passed": passed,
+        "tasks": [task | {"task_id": task_id} for task_id in (7, 8, 9)],
+        "graders": entries,
+    }
 
 
 def test_it_asks_each_second_until_there_is_a_result(short_tmp, run):
@@ -146,12 +165,29 @@ def test_with_json_stdout_is_the_report(short_tmp, run):
     assert (code, json.loads(out), err) == (0, result, STARTED)
 
 
-def test_a_live_run_is_a_usage_error_and_calls_nothing(short_tmp, run):
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        ([], "name either --live or --replay: see evalwright eval --help"),
+        (["--paid-runs", "3"], "name either --live or --replay: see evalwright eval --help"),
+        (["--live", "--replay"], "name either --live or --replay: see evalwright eval --help"),
+        (
+            ["--replay", "--paid-runs", "0"],
+            "--paid-runs and --only don't work with --replay: leave them out",
+        ),
+        (
+            ["--replay", "--only", ""],
+            "--paid-runs and --only don't work with --replay: leave them out",
+        ),
+    ],
+    ids=["neither", "only-a-number", "both", "paid-runs", "only"],
+)
+def test_flags_that_do_not_go_together_are_a_usage_error_and_call_nothing(
+    short_tmp, run, flags, message
+):
     with fake_daemon(short_tmp / "evalwright.sock", silent) as daemon:
-        code, out, err = run("eval")
-    assert (code, out) == (2, "")
-    hint = "use evalwright eval --replay"
-    assert err == f"evalwright: live eval runs aren't available yet: {hint}\n"
+        code, out, err = run("eval", *flags)
+    assert (code, out, err) == (2, "", f"evalwright: {message}\n")
     assert daemon.requests == []
 
 
@@ -205,3 +241,162 @@ def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, run, results):
         code, out, err = run(*REPLAY)
     assert (code, out) == (1, "")
     assert "the daemon's answer has the wrong shape" in err.splitlines()[-1]
+
+
+# --live
+
+
+@contextmanager
+def _live_daemon(home, worker):
+    """A daemon with a passing self-test, whose real workers are ``loop_processes.py <worker>``."""
+    runners = []
+
+    def launch(argv, **options):
+        runners.append(subprocess.Popen([argv[0], loop_processes.__file__, worker], **options))
+        return runners[-1]
+
+    harness = ReviewHarness()
+    with serve(home, after_call=lambda method: loop.wake(), harness=harness) as daemon:
+        (home / "evidence").mkdir()  # as ``evalwright init`` does
+        config = daemon.config
+        pass_self_test(daemon.store, config)
+        build = partial(build_context, config=config, harness=harness)
+        spawner = ProcessSpawner(build, config.socket_path(), popen=launch)
+        parts = (config, daemon.clock, harness, spawner)
+        opener = partial(open_scheduler, *parts, drivers=(fixture_driver(),))
+        loop = SchedulerLoop(opener, 100_000, db_path=config.db_path())
+        thread = threading.Thread(target=loop.run, daemon=True)
+        thread.start()
+        try:
+            yield daemon
+        finally:
+            loop.stop()
+            thread.join(WAIT_SECONDS)
+            for runner in runners:
+                runner.kill()
+                runner.wait(WAIT_SECONDS)
+        assert not thread.is_alive(), "the loop did not stop"
+
+
+@pytest.mark.parametrize(("worker", "found"), [("finding-worker", 3), ("comment-worker", 0)])
+def test_a_live_run_counts_the_finds_and_leaves_no_draft(short_tmp, run, worker, found):
+    with _live_daemon(short_tmp, worker) as daemon:
+        code, out, err = run(*LIVE, "--paid-runs", "3", wait=_wait_a_little())
+
+        assert err == ("eval run 1 started: 3 paid runs on the endpoint claude-max, tasks 1 to 3\n")
+        first, *lines = out.splitlines()
+        assert first == "eval run 1 ended: live, k 3, endpoint claude-max"
+        assert f"mr-none-check  planted_found: {found} of 3" in lines
+        assert "mr-none-check  distractor_not_flagged: 3 of 3" in lines
+        assert code == 0
+        assert daemon.call("gate.list")["result"]["gates"] == []
+        rows = daemon.conn.execute("SELECT state FROM tasks").fetchall()
+        assert rows == [("graded",)] * 3
+        columns = "passed, commit_sha, baseline_sha256"
+        rows = daemon.conn.execute(f"SELECT {columns} FROM eval_runs").fetchall()
+        assert rows == [(None, None, None)]
+        rows = daemon.conn.execute("SELECT n, endpoint, state FROM attempts").fetchall()
+        assert rows == [(1, "claude-max", "ok")] * 3
+
+
+@pytest.mark.parametrize("number", [[], ["--paid-runs", "2"], ["--paid-runs", "0"]], ids=str)
+def test_the_daemon_says_how_many_paid_runs_it_needs(short_tmp, run, number):
+    with serve(short_tmp, harness=ReviewHarness()) as daemon:
+        pass_self_test(daemon.store, daemon.config)
+        code, out, err = run(*LIVE, *number)
+        for table in ("eval_runs", "tasks", "audit"):
+            assert daemon.conn.execute(f"SELECT * FROM {table}").fetchall() == []
+    assert (code, out) == (1, "")
+    start = "to start them, add --paid-runs 3"
+    assert err == f"evalwright: 3 paid runs on the endpoint claude-max: {start}\n"
+
+
+def _live_report(*tasks):
+    """A report of eval run 5, whose tasks have these states and terminal reasons."""
+    return {
+        "eval_run_id": 5,
+        "mode": "live",
+        "k": 3,
+        "endpoint": "work",
+        "passed": None,
+        "tasks": [
+            {"task_id": n, "fixture": "mr-none-check", "state": state, "terminal_reason": reason}
+            for n, (state, reason) in enumerate(tasks, start=12)
+        ],
+        "graders": [
+            {"fixture": "mr-none-check", "grader": "planted_found", "passed": 2, "counted": 3}
+        ],
+    }
+
+
+LIVE_RUN = {"eval_run_id": 5, "task_ids": [12, 13, 14], "endpoint": "work"}
+OK = ("graded", "ok")
+
+
+def test_a_live_run_is_over_once_every_task_is(short_tmp, run):
+    waits = []
+    reports = [
+        _live_report(("running", None), ("queued", None), ("queued", None)),
+        _live_report(OK, OK, ("running", None)),
+        _live_report(OK, OK, OK),
+    ]
+    with fake_daemon(short_tmp / "evalwright.sock", _answers(LIVE_RUN, *reports)) as daemon:
+        code, out, err = run(*LIVE, "--paid-runs", "3", wait=waits.append)
+    assert (code, err) == (0, LIVE_STARTED)
+    assert out == (
+        "eval run 5 ended: live, k 3, endpoint work\nmr-none-check  planted_found: 2 of 3\n"
+    )
+    assert waits == [1, 1]
+    first = json.loads(daemon.requests[0])
+    params = {"mode": "live", "paid_runs": 3, "fixture": "mr-none-check"}
+    assert (first["method"], first["params"]) == ("eval.run", params)
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        ("failed", None),
+        ("failed", "worker_lost"),
+        ("cancelled", None),
+        ("cancelled", "ok"),
+        ("graded", "error"),
+        ("graded", "timeout"),
+    ],
+    ids=str,
+)
+def test_one_attempt_that_did_not_end_ok_is_exit_1(short_tmp, run, task):
+    report = _live_report(OK, task, OK)
+    with fake_daemon(short_tmp / "evalwright.sock", _answers(LIVE_RUN, report)):
+        code, out, err = run(*LIVE, "--paid-runs", "3")
+    assert (code, err) == (1, LIVE_STARTED)
+    assert out.startswith("eval run 5 ended: live, k 3, endpoint work\n")
+
+
+def test_a_live_run_with_json_prints_the_report(short_tmp, run):
+    report = _live_report(OK, OK, OK)
+    with fake_daemon(short_tmp / "evalwright.sock", _answers(LIVE_RUN, report)):
+        code, out, err = run(*LIVE, "--paid-runs", "3", "--json")
+    assert (code, json.loads(out), err) == (0, report, LIVE_STARTED)
+
+
+def test_ctrl_c_does_not_end_a_live_run(short_tmp, run):
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    report = _live_report(OK, ("running", None), ("queued", None))
+    with fake_daemon(short_tmp / "evalwright.sock", _answers(LIVE_RUN, report)) as daemon:
+        code, out, err = run(*LIVE, "--paid-runs", "3", wait=interrupted)
+    assert (code, out) == (1, "")
+    goes_on = "eval run 5 goes on: look with evalwright status"
+    assert err == f"{LIVE_STARTED}evalwright: interrupted: {goes_on}\n"
+    assert len(daemon.requests) == 2
+
+
+@pytest.mark.parametrize("message", ["", " "], ids=["empty", "blank"])
+def test_a_refusal_without_a_reason_is_not_an_empty_line(short_tmp, run, message):
+    error = {"code": -32602, "message": message}
+    answer = json.dumps({"rpc": "2.0", "api": 1, "id": 1, "error": error}).encode() + b"\n"
+    with fake_daemon(short_tmp / "evalwright.sock", saying(answer)):
+        code, out, err = run(*LIVE)
+    assert (code, out) == (1, "")
+    assert "the daemon refused the call" in err

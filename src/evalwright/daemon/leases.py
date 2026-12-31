@@ -27,6 +27,7 @@ from evalwright.core.types import (
     TerminalReason,
 )
 from evalwright.daemon.log import log
+from evalwright.daemon.replays import REPLAY
 from evalwright.daemon.selftests import record_sandbox_off_in
 from evalwright.store.repo import (
     SqliteStore,
@@ -483,7 +484,8 @@ class Leases:
     def retry_or_fail(self, task: Task, reason: FailReason) -> TaskState:
         """Requeue a task whose latest attempt failed, or fail it, and return its new state.
 
-        A task that fails gets ``reason`` as its ``fail_reason``.
+        A task that fails gets ``reason`` as its ``fail_reason``. A task of a live eval run is
+        never requeued: each attempt is paid for, and the user named how many there may be.
 
         Call it inside ``transaction``: it is one step of ending an attempt, and the caller
         commits. The state comes from the store, as ``task`` may be out of date. A task that has
@@ -496,7 +498,10 @@ class Leases:
         [attempt] = self._conn.execute(
             "SELECT max(n) FROM attempts WHERE task_id = ?", (task.id,)
         ).fetchone()
-        retryable = _RETRYABLE if task.eval_run_id is None else _LOST
+        if task.eval_run_id is None:
+            retryable = _RETRYABLE
+        else:
+            retryable = _LOST if self._is_replay(task.eval_run_id) else frozenset()
         # None once the retries are used up, and for a failure before the first attempt.
         delay = self._backoff_s.get(attempt) if reason in retryable else None
         now = self._clock.now()
@@ -519,6 +524,13 @@ class Leases:
                 "UPDATE tasks SET not_before = ? WHERE id = ?", (now + delay, task.id)
             )
         return new
+
+    def _is_replay(self, eval_run_id: int) -> bool:
+        """Whether the eval run replays recordings, so that its attempts cost nothing."""
+        [mode] = self._conn.execute(
+            "SELECT mode FROM eval_runs WHERE id = ?", (eval_run_id,)
+        ).fetchone()
+        return mode == REPLAY
 
 
 def _may_be_harness(pgid: int) -> bool:

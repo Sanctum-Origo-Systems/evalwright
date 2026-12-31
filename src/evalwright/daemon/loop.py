@@ -16,7 +16,7 @@ from evalwright.classes.loader import class_spec
 from evalwright.config.load import Config
 from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
-from evalwright.core.types import Task
+from evalwright.core.types import Task, TaskLabel
 from evalwright.daemon.earlier import earlier_review
 from evalwright.daemon.leases import Spawner
 from evalwright.daemon.listener import _lock
@@ -126,7 +126,8 @@ class SchedulerLoop:
 class EndpointChooser:
     """Picks the endpoint of each task from those of ``config``, by the self-tests in ``store``.
 
-    Its public methods are the arguments of ``Scheduler`` with the same names.
+    Its public methods are the arguments of ``Scheduler`` with the same names, and ``choose``,
+    which ``eval.run`` asks before there is a task.
     """
 
     def __init__(self, config: Config, store: SqliteStore, harness: Harness) -> None:
@@ -137,12 +138,16 @@ class EndpointChooser:
         self._selftest_id: int | None = None
 
     def choose_endpoint(self, task: Task) -> str:
-        """The ID of the endpoint for the task.
+        """The ID of the endpoint for the task. Raises what ``choose`` does."""
+        return self.choose(task.label, task.class_)
 
-        Raises what ``choose`` does, and ``PREFLIGHT_FAILED`` if the harness can't be started.
+    def choose(self, label: TaskLabel, class_: str) -> str:
+        """The ID of the endpoint for a task with this label and class.
+
+        Raises what ``security.endpoints.choose`` does, and ``PREFLIGHT_FAILED`` if the harness
+        can't be started.
         """
-        passed = partial(self._passed, task.class_)
-        return choose(self._endpoints, task.label, task.class_, passed).id
+        return choose(self._endpoints, label, class_, partial(self._passed, class_)).id
 
     def endpoint_allows(self, endpoint_id: str, task: Task) -> bool:
         """Whether the endpoint allows the task's label and class. It reads no database."""

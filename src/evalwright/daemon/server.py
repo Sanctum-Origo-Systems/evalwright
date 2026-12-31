@@ -35,6 +35,7 @@ from evalwright.daemon.identities import UNSIGNED_USER, resolve
 from evalwright.daemon.leases import MAX_PID, Leases
 from evalwright.daemon.listener import bind_listener
 from evalwright.daemon.log import log
+from evalwright.daemon.loop import EndpointChooser
 from evalwright.daemon.selftests import expected_settings
 from evalwright.daemon.task_views import list_tasks, show_task, shown_task_id
 from evalwright.daemon.tasks import add_task, cancel_task, pin_task
@@ -84,7 +85,8 @@ class Daemon:
     ``doctor`` is what the checks of ``doctor.daemon`` look at, by default this process.
 
     ``harness`` is what the tasks run in. With it, the answer to a ``daemon.ping`` that names an
-    ``endpoint`` also has what a self-test of that endpoint must have run with to count here.
+    ``endpoint`` also has what a self-test of that endpoint must have run with to count here. A
+    live eval run needs it, to look up the self-test of its endpoint.
 
     ``sweep`` is what ``clean.plan`` and ``clean.run`` use, by default one with this ``config`` and
     ``clock``. A home needs a single one: only then does a sweep wait for the one before it.
@@ -330,8 +332,17 @@ class Daemon:
 
     def _run_eval(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
-            home = self._config.home
-            return start_eval_run(conn, self._clock, home, params, owner=identity.owner)
+            # Not the scheduler's, whose connection works only in the scheduler's thread.
+            chooser = EndpointChooser(self._config, SqliteStore(conn, self._clock), self._harness)
+            return start_eval_run(
+                conn,
+                self._clock,
+                self._config.home,
+                params,
+                owner=identity.owner,
+                choose=chooser.choose,
+                harness_version=chooser.tested_version,
+            )
 
     def _report_eval(self, params: dict[str, object], identity: Identity) -> dict[str, object]:
         with contextlib.closing(db.connect(self._config.db_path())) as conn:
