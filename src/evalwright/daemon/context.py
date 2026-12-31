@@ -29,6 +29,7 @@ _PROMPT_PATHS = {
     "diff_path": "work/diff.patch",
     "files_path": "work/files",
     "about_path": "spec.md",
+    "earlier_path": "work/earlier_review.json",
     "review_json_path": "artifacts/review.json",
 }
 

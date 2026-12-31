@@ -229,15 +229,21 @@ def test_a_comment_on_a_context_or_an_added_line_stays(file, line):
         pytest.param("a.py", 3, id="before the hunk"),
         pytest.param("a.py", 7, id="after the hunk"),
         pytest.param("a.py", 10**30, id="a huge line"),
-        pytest.param("c.py", 1, id="a file that isn't in the diff"),
-        pytest.param("./a.py", 5, id="another spelling"),
         pytest.param("gone.py", 1, id="a deleted file"),
         pytest.param("fox.py", 1, id="a binary file"),
         pytest.param("from.bin", 1, id="an old name"),
     ],
 )
-def test_a_comment_that_is_not_on_the_diff_is_dropped_and_counted(file, line):
-    checked = _check(_comment(file=file, line=line), _comment(), patch=PATCH + BINARY)
+def test_a_comment_whose_line_is_not_in_the_diff_stays_as_it_is(file, line):
+    comments = [_comment(file=file, line=line), _comment()]
+    checked = _check(*comments, patch=PATCH + BINARY)
+    assert _kept(checked) == comments
+    assert checked.anchors_dropped == 0
+
+
+@pytest.mark.parametrize("file", ["c.py", "./a.py", "a/a.py"])
+def test_a_comment_on_a_file_that_is_not_in_the_diff_is_dropped_and_counted(file):
+    checked = _check(_comment(file=file), _comment(), patch=PATCH + BINARY)
     assert _kept(checked) == [_comment()]
     assert checked.anchors_dropped == 1
 
@@ -269,7 +275,7 @@ def test_the_markdown_of_a_fixed_input():
         _comment(line=6, severity="minor", comment="Füchse."),
         _comment(line=6, comment="The dog is lazy.", evidence="a.py:6"),
         _comment(file="b.py", line=2, severity="blocker", comment="Deletes everything."),
-        _comment(line=99, comment="Not on the diff."),
+        _comment(file="c.py", comment="Not in the diff."),
         patch=PATCH + BINARY,
     )
     expected = """\
@@ -293,7 +299,7 @@ Head:
 
 ## Comments
 
-1 comments were left out: their line isn't in the diff, or they are empty. The highest was: major.
+1 comments were left out: their file isn't in the diff, or they are empty. The highest was: major.
 
 ### Comment 1: blocker
 
@@ -478,7 +484,7 @@ Nit:
 
 def _left_out(number: int, highest: str) -> str:
     return (
-        f"{number} comments were left out: their line isn't in the diff, or they are empty. "
+        f"{number} comments were left out: their file isn't in the diff, or they are empty. "
         f"The highest was: {highest}."
     )
 
@@ -491,7 +497,7 @@ def test_without_comments_the_list_is_empty_and_the_markdown_says_so():
 
 
 def test_if_all_comments_were_dropped_the_markdown_says_that_instead():
-    checked = _check(_comment(line=99, severity="blocker"))
+    checked = _check(_comment(file="c.py", severity="blocker"))
     assert _kept(checked) == []
     assert checked.anchors_dropped == 1
     markdown = checked.review_md.decode()
@@ -502,7 +508,7 @@ def test_if_all_comments_were_dropped_the_markdown_says_that_instead():
 def test_the_dropped_comments_are_counted_before_the_first_one_that_stayed():
     kept = _comment(severity="blocker")
     checked = _check(
-        _comment(line=99, severity="nit", comment=MARKER, evidence=MARKER),
+        _comment(file="c.py", severity="nit", comment=MARKER, evidence=MARKER),
         kept,
         _comment(file=f"{MARKER}.py", severity="minor", comment=MARKER, evidence=MARKER),
     )
@@ -524,7 +530,7 @@ def test_the_dropped_comments_are_counted_before_the_first_one_that_stayed():
     ],
 )
 def test_the_highest_severity_of_the_dropped_comments_is_named(severities, highest):
-    checked = _check(*[_comment(line=99, severity=severity) for severity in severities])
+    checked = _check(*[_comment(file="c.py", severity=severity) for severity in severities])
     assert _left_out(len(severities), highest) in checked.review_md.decode()
 
 
@@ -571,6 +577,142 @@ def test_every_value_stands_only_in_code_blocks(value):
         assert sum(shown.startswith("    " + line) for shown in inside) == 6
 
 
+# Comments whose line isn't in the diff
+
+OFF_THE_DIFF = """## Comments whose line isn't in the diff
+
+The diff has no added or unchanged line with the number that the model gave. The number may
+be wrong and the comment still right: look for the place by its text."""
+
+
+def test_a_comment_whose_line_is_not_in_the_diff_is_shown_without_code():
+    checked = _check(
+        _comment(line=99, severity="blocker", comment="Never ends.", evidence="b.py:1-2"),
+        _comment(file="gone.py", line=1, comment="Still in use."),
+        _comment(severity="nit", comment="Typo."),
+        patch=PATCH + BINARY[:1],
+    )
+    assert _suggested(checked) == "request changes (1 blocker, 1 major: a.py, gone.py)"
+    # Numbered on, and after the comments whose line is in the diff, whatever the severity.
+    expected = f"""
+
+## Comments
+
+### Comment 1: nit
+
+File:
+
+    a.py
+
+Line: 5
+
+Code:
+
+      4  four
+    > 5  cinq
+      6  six
+
+Comment:
+
+    Typo.
+
+Evidence: none
+
+{OFF_THE_DIFF}
+
+### Comment 2: blocker
+
+File:
+
+    a.py
+
+Line: 99, which isn't in the diff
+
+Comment:
+
+    Never ends.
+
+Evidence:
+
+    b.py:1-2
+
+### Comment 3: major
+
+File:
+
+    gone.py
+
+Line: 1, which isn't in the diff
+
+Comment:
+
+    Still in use.
+
+Evidence: none
+
+{UNSEEN}
+
+"""
+    assert expected in checked.review_md.decode()
+    # The reply has neither that line nor code, and is in the order of the severities.
+    assert _reply(checked) == (
+        "Comments on this change: 1 blocker, 1 major, 1 nit.\n\n"
+        "Blocker:\n\n    a.py\n    Never ends.\n\n"
+        "Major:\n\n    gone.py\n    Still in use.\n\n"
+        "Nit:\n\n    a.py:5\n    > cinq\n    Typo."
+    )
+
+
+def test_if_no_line_is_in_the_diff_the_markdown_points_to_the_next_section():
+    start = f"## Comments\n\nThe comments are all in the next section.\n\n{OFF_THE_DIFF}\n\n"
+    assert f"\n\n{start}### Comment 1: major\n" in _check(_comment(line=99)).review_md.decode()
+
+
+@pytest.mark.parametrize(
+    ("severity", "suggestion"),
+    [
+        ("blocker", "request changes (1 blocker: a.py)"),
+        ("major", "request changes (1 major: a.py)"),
+        ("minor", "comment (1 minor: a.py)"),
+        ("nit", "approve with comments"),
+    ],
+)
+def test_the_suggestion_is_the_same_if_the_line_is_not_in_the_diff(severity, suggestion):
+    for line in (5, 99):
+        assert _suggested(_check(_comment(line=line, severity=severity))) == suggestion
+
+
+@pytest.mark.parametrize("value", [MARKDOWN, "\n" + MARKDOWN, MARKDOWN.replace("\n", "\u2028")])
+def test_a_comment_whose_line_is_not_in_the_diff_stands_only_in_code_blocks(value):
+    def check(text: str) -> CheckedReview:
+        comment = _comment(file=text, line=99, comment=text, evidence=text)
+        return _check(comment, patch=_files(text))
+
+    # The same lines as for a harmless value, so none of them comes from this one.
+    assert _outside(check(value)) == _outside(check("fox"))
+
+
+def test_200_comments_whose_line_is_not_in_the_diff_are_all_shown():
+    comments = [_comment(line=99 + n, comment=f"Fox {n}.") for n in range(200)]
+    checked = _check(*comments)
+    assert _kept(checked) == comments
+    assert checked.review_md.count(b"\n### Comment ") == 200
+
+
+def test_a_private_folder_in_a_comment_whose_line_is_not_in_the_diff_leaves_no_reply():
+    checked = _replied(_comment(line=99, comment="See /home/example/notes."))
+    assert _section(checked) == NO_REPLY
+
+
+def test_the_next_review_gets_the_comments_whose_line_is_not_in_the_diff():
+    comments = [_comment(line=99, comment="Never ends."), _comment()]
+    earlier = read_review(_check(*comments).review_json, SOURCE, 3)
+    assert earlier is not None
+    assert json.loads(earlier_review_json(earlier))["comments"] == comments
+    section = _shown_with(earlier).review_md.decode().split(EARLIER_HEADING)[1]
+    assert "\n\nLine: 99\n\nComment:\n\n    Never ends.\n" in section
+
+
 # The suggestion
 
 
@@ -605,7 +747,7 @@ WITHOUT_LINES = "comment (the diff shows a changed file without lines)"
 NOTHING = "none (there is no comment to go by)"
 
 
-# ``left_out`` has the severities of comments that aren't on the diff.
+# ``left_out`` has the severities of comments on a file that isn't in the diff.
 @pytest.mark.parametrize(
     ("kept", "left_out", "binary", "suggestion"),
     [
@@ -633,7 +775,7 @@ NOTHING = "none (there is no comment to go by)"
     ],
 )
 def test_the_first_row_that_fits_gives_the_suggestion(kept, left_out, binary, suggestion):
-    dropped = [_on("a.py", severity, 99) for severity in left_out]
+    dropped = [_on("c.py", severity) for severity in left_out]
     checked = _check(*dropped, *kept, patch=PATCH + binary)
     assert _suggested(checked) == suggestion
     assert checked.review_json == _json_of(*kept)
@@ -751,7 +893,7 @@ def test_the_markdown_ends_with_a_reply_to_copy():
             comment="The quick brown fox is not checked for None.",
             evidence="src/example.py:1-12",
         ),
-        _comment(file=path, line=99, comment=MARKER),
+        _comment(file="src/other.py", comment=MARKER),
         patch=(FilePatch(path, path, False, {12: b"", 20: b""}),),
     )
     assert checked.review_md.decode().endswith(
@@ -779,7 +921,7 @@ Nit:
     )
 
 
-@pytest.mark.parametrize("comments", [[], [_comment(line=99)]], ids=["none", "all left out"])
+@pytest.mark.parametrize("comments", [[], [_comment(file="c.py")]], ids=["none", "all left out"])
 def test_without_a_comment_that_stayed_there_is_no_reply(comments):
     markdown = _check(*comments, patch=PATCH + BINARY).review_md.decode()
     assert "Reply to copy" not in markdown
@@ -854,7 +996,7 @@ def test_a_private_folder_is_found_where_its_line_would_be_broken():
 def test_a_private_folder_that_is_not_in_the_reply_does_not_matter():
     checked = _replied(
         _comment(evidence="/home/example/notes"),
-        _comment(line=99, comment="/home/example/notes"),
+        _comment(file="c.py", comment="/home/example/notes"),
     )
     assert _reply(checked) == _one_major("Slow.")
 
@@ -1096,24 +1238,30 @@ def test_carriage_returns_become_newlines():
 
 
 def test_a_comment_that_is_empty_once_cleaned_is_dropped_and_counted():
-    checked = _check(_comment(comment="\u200b\x1b"), _comment(), _comment(comment="\0", line=99))
+    checked = _check(
+        _comment(comment="\u200b\x1b"),
+        _comment(),
+        _comment(comment="\0", line=99),
+        _comment(file="c.py"),
+    )
     assert _kept(checked) == [_comment()]
-    assert checked.anchors_dropped == 2
+    assert checked.anchors_dropped == 3
 
 
 def test_a_check_of_its_own_output_changes_nothing():
     patch = PATCH + BINARY
     first = _check(
         _comment(severity="nit", comment="one\r\n\u200btwo\r", evidence="\x1b[1mfox"),
-        _comment(line=99),
+        _comment(file="c.py"),
         _comment(file="b.py", line=1, comment="Füchse"),
+        _comment(line=99, comment="Late.\r"),
         patch=patch,
     )
-    assert (first.comments, first.anchors_dropped) == (2, 1)
+    assert (first.comments, first.anchors_dropped) == (3, 1)
     second = check_review(first.review_json, patch, META)
     # The dropped comment isn't in the JSON, so only the line about it is gone.
     markdown = first.review_md.decode().replace(f"{_left_out(1, 'major')}\n\n", "")
-    assert second == CheckedReview(first.review_json, markdown.encode(), 2, 0)
+    assert second == CheckedReview(first.review_json, markdown.encode(), 3, 0)
 
 
 # The earlier review

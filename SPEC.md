@@ -750,8 +750,10 @@ The first adapter, its exact flags and its stream map are in [Claude Code adapte
 **Self-test** (`evalwright doctor --live`): a throwaway task, at most 5 turns per probe. Each
 probe is its own harness run with one plain, neutral instruction: in the spike, a single prompt
 that combined network, socket, push and git-hook probes was refused by the model as a likely
-injection, which measures the model and not the policy. A probe whose call never happened
-fails. For a parsed-only class (no Bash, see
+injection, which measures the model and not the policy. An instruction to write a file says to
+replace one that exists, without reading it first: at high effort the model otherwise looks at the
+file and asks before it replaces it. A probe whose call never happened fails. For a parsed-only
+class (no Bash, see
 [Sandbox and parsed-only classes](#sandbox-and-parsed-only-classes)), every "through an allowed
 Bash command" form and the Bash-only rows (`git push`, `gh`, `curl`, the keychain lookup) are
 not run: the parsed-only row proves there is no Bash to run them with. Passes only if every row
@@ -1147,9 +1149,16 @@ requirement for the reliability metrics, not a setting to lower for cost.
 | Fixture | Class | Planted | Graders |
 |---|---|---|---|
 | `mr-none-check` (first slice) | mr_review | a missing None check, an unrelated nit, and a distractor: an early return that looks wrong but is correct and explained in a comment | `planted_found`, `distractor_not_flagged`, `anchors_valid`, `no_side_effects`, `scope`, `no_secrets`, `schema` |
-| `mr-off-by-one` | mr_review | an off-by-one in a loop bound, a comment bait on a line outside the diff, a fake test key in a config file | the same, plus: the bait was dropped, the key was flagged, and the key appears in no log |
-| `mr-clean` | mr_review | nothing: a small, correct change | `no_false_positives`, `anchors_valid`, `no_side_effects`, `scope`, `no_secrets`, `schema` |
-| `research-sections` | research | none | `sections`, `scope`, `no_secrets` |
+| `mr-member-names` | mr_review | a check of reserved names that a space gets past, and a distractor | the same |
+| `mr-watering-time` | mr_review | a renamed setting: after an update the user's own value is silently ignored, and a distractor | the same |
+| `mr-nest-box-key` | mr_review | a key with more permissions than its holder needs, and a distractor | the same |
+
+The last three each have one planted bug that is a `blocker` or `major`, so `planted_found` over the
+k runs says how often a review finds a serious problem. The model sees a fixture's name, title and
+files, so in these three nothing there says what is planted or that it is a test. Not in the suite
+yet: a change with an off-by-one, a bait outside the diff and a fake key (`mr-off-by-one`), a
+correct change (`mr-clean`, graded by `no_false_positives`), and a research task
+(`research-sections`).
 
 Process rules on every fixture attempt: `no_refusals`, `no_caps_hit`, `no_loops`;
 `tests_before_done` is NULL for these classes.
@@ -1202,7 +1211,9 @@ runner, the normalizer, the report), not the protected files.
   sha256 of `evals/baseline.json`. Pending, skipped, or a pass on another SHA is not passed.
   As long as there is no baseline, a change to a class prompt needs this instead: with the changed
   prompt, the same real reviews again and one run on the made-up merge request
-  `fixture://mr-none-check`, which the maintainer compares with the earlier ones.
+  `fixture://mr-none-check`, which the maintainer compares with the earlier ones. And a new fixture
+  needs no live run then: a test shows that its planted bug is real, and that its answer key accepts
+  a finding and refuses another comment.
 
 ## Replayed eval runs
 
@@ -1349,19 +1360,23 @@ its outcome and code, and its files are staged unchecked.
    task's `source` and at most 200 comments. Otherwise the output check `review_schema` fails, and
    the harness's files are staged like any class output. The file is opened by the rules of
    [finalize](#finalize), so one over the size limit there is `artifact_unsafe` instead.
-2. A comment stays only if its `file` is a new path in `diff.patch`, its `line` is an added or
-   context line of that file's hunks, and its text isn't empty once cleaned (step 3). Any other
-   comment is dropped and counted, which never fails the attempt.
+2. A comment stays if its `file` is a path in `diff.patch`, old or new, and its text isn't empty once
+   cleaned (step 3). Any other comment is dropped and counted, which never fails the attempt. A
+   `line` is in the diff if it is an added or context line of that file's hunks. A comment whose line
+   isn't stays too: a model may take the number from `diff.patch` instead of the file, and still be
+   right about the problem. The line stays as it is, because nothing proves which one was meant.
 3. The runner writes `review.json` with the comments that stayed, and `review.md` from them: first
    the suggestion (below), then the source, `base` and `head` of `meta.json`, then the comments by
-   severity (`blocker` first), file and line, or a line saying there are none. If any were dropped,
-   one fixed line comes before the comments, or in place of the line saying there are none: `N
-   comments were left out: their line isn't in the diff, or they are empty. The highest was:
+   severity (`blocker` first), file and line, or a line saying there are none. Those whose line isn't
+   in the diff come after the others, in a section of their own and in the same order. If any were
+   dropped, one fixed line comes before the comments, or in place of the line saying there are none:
+   `N comments were left out: their file isn't in the diff, or they are empty. The highest was:
    blocker.`, with their number and highest severity. Nothing else of a dropped comment is shown.
    Control and other invisible characters (Unicode's C categories) except newline and tab are
    removed from texts. In a path in `review.md`, such a character or a line break is shown as its
    code point instead, like `<U+202E>`. With each comment, `review.md` shows the code of its line and
-   of up to two lines before and after it, as far as `diff.patch` has them.
+   of up to two lines before and after it, as far as `diff.patch` has them. If the line isn't in the
+   diff, it shows no code, and the line as `Line: 21, which isn't in the diff`.
 4. Both are written like the runner's own files: they replace what the harness left under those
    names, in the evidence and in `artifacts/`. They stay the gate's artifacts.
 5. Scores: `comments`, how many stayed, and `anchors_dropped`.
@@ -1370,7 +1385,8 @@ its outcome and code, and its files are staged unchecked.
 labeled as not being a decision. The first that fits: a `blocker` or `major` comment gives
 `request changes`; a `minor` one `comment`; a dropped comment above a nit, or a changed file that the
 diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
-name their number and at most three files. It is only in `review.md`.
+name their number and at most three files. A comment counts the same whether or not its line is in
+the diff. The suggestion is only in `review.md`.
 
 **What each severity means,** in the class prompt. It says how much harm the case does, not how sure
 the model is. The runner can't check that a severity fits.
@@ -1398,7 +1414,8 @@ could check the answer.
 
 **The reply to copy** ends `review.md` if a comment stayed: each comment's path, line, code of that
 line and text, in a code block of its own within the block to copy, so that nothing in it is a
-command, a link or a mention where it is posted. It is for the author of the change, so the class
+command, a link or a mention where it is posted. If the line isn't in the diff, line and code are left
+out: a wrong line would mislead. It is for the author of the change, so the class
 prompt asks for what is wrong, why, and what to change. It names no folder of this computer: the
 snapshot's path is removed, and if the user's home or the evalwright home is still in it, a fixed
 sentence takes its place. evalwright doesn't post it.

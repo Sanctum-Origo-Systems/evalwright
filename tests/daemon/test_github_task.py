@@ -69,7 +69,7 @@ def test_a_pull_request_is_reviewed_up_to_its_gate(home, host, daemon, capsys):
     for label, value in [("Source", URL), ("Base", "main"), ("Head", head)]:
         assert f"\n{label}:\n\n    {value}\n" in review
     assert review.count(ON_THE_DIFF) == 2  # with the comments, and in the reply to copy
-    assert OFF_THE_DIFF not in review
+    assert review.count(OFF_THE_DIFF) == 2
     daemon.end()
 
     # The probe, the proof and the fetch.

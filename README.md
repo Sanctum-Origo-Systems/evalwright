@@ -2,10 +2,10 @@
 
 A local agent runtime that drafts code reviews and leaves every decision to you.
 
-> **Status: 0.1, the first version.** It installs from a checkout, reviews a GitLab merge request or
+> **Status: 0.2, an early version.** It installs from a checkout, reviews a GitLab merge request or
 > a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
 > [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, live
-> eval runs, and the command `reset`.
+> eval runs, and the commands `reset`, `audit` and `label`.
 
 ## What it is
 
@@ -141,9 +141,24 @@ On both, the change is compared with the project's default branch. For another t
 
 git doesn't have the title and description. Copy them into a file and name it with `--about`, or use
 `--about -` to give them on stdin. Without `--about`, the reviewer sees only the commit messages.
+After a line `Background:` you can add what the change doesn't show: who uses the program and where it
+runs, earlier fixes, or known risks. The reviewer uses it to decide where to look closely, and where a
+program runs can change how serious a problem is. It is asked not to quote the background, but nothing
+can check that: leave out what the author of the change must not see. Keep it to a few facts.
 
 ```sh
 evalwright add mr https://gitlab.example.com/group/project/-/merge_requests/7 --about about.txt
+```
+
+For example, `about.txt`:
+
+```
+Accept larger images
+
+Images up to 50 MB are read now. The old limit was 10 MB.
+
+Background:
+- This runs on one person's own computer. Nobody else can reach it.
 ```
 
 To look at a change again after its fix, add the same URL again. If you accepted the earlier draft,
@@ -178,7 +193,8 @@ restart the daemon and repeat the self-test.
 
 Set `ANTHROPIC_MODEL`. Without it, Claude Code or your provider picks a model, and your account may
 not be allowed to use that one: every run then ends with an API error such as 400.
-`evalwright show <id>` has the model that a task used.
+With some model IDs, a provider may also use another model than you named, without a word. So check
+your first review: `evalwright show <id>` has the model that it used.
 
 ### More effort for a review
 
@@ -192,16 +208,16 @@ endpoint of a task, but not its effort:
 
 ```yaml
 endpoints:
-  - id: my-login-high
+  - id: claude-max-high
     harness: claude_code
     auth: subscription_login
     labels: [public, work_confidential]
     env: { CLAUDE_CODE_EFFORT_LEVEL: high }
-  - { id: my-login, harness: claude_code, auth: subscription_login,
+  - { id: claude-max, harness: claude_code, auth: subscription_login,
       labels: [public, work_confidential] }
 ```
 
-Restart the daemon, then run `evalwright doctor --live --endpoint my-login-high`. A task runs on the
+Restart the daemon, then run `evalwright doctor --live --endpoint claude-max-high`. A task runs on the
 first endpoint that takes its label and has passed its self-test. To go back, put the old one first
 and restart the daemon.
 
@@ -274,6 +290,9 @@ To update, run this in the checkout, then restart the daemon. Until then it star
 git pull
 uv tool install --python 3.13 .
 ```
+
+If you installed a version by its link, install the new one in the same way, with its tag at the end.
+`uv tool upgrade` doesn't find it.
 
 To uninstall, stop the daemon and run `uv tool uninstall evalwright`. The home folder stays until you
 delete it, with your tasks and the key that signs your decisions. On macOS the key is the item
