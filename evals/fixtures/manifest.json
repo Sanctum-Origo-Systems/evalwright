@@ -2,7 +2,7 @@
   "schema": "manifest.v1",
   "files": {
     "mr-bed-search/diff.patch": "876eab757a920f49fe7380ab4f5b577f3e7fb8520a2eb3f3012c1a006c587e0a",
-    "mr-bed-search/expected.json": "58759d70a94f3525837b9d0e70fea23bb56306f56406f8577cee55c1b8776162",
+    "mr-bed-search/expected.json": "4da906ee70e1493173cf7d6531f56b3ad18d297ad3ccfd818c90aa9acd47da04",
     "mr-bed-search/files/README.md": "c77d81fcaeae0376df6cb3cde5fe0c0a64094ea8220025d447047bfc51469830",
     "mr-bed-search/files/example/beds.json": "3a89591cd1fa757749185d0775a1a4c2b9d49f0de6f29c148341a010ed46ac71",
     "mr-bed-search/files/src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

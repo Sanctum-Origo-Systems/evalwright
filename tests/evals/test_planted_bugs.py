@@ -141,6 +141,8 @@ UNRELATED = {
         "Two beds get one key. If one is fed, the nightly run skips the other in `fed.json`.",
         "Two labels that differ only in an accent share a stored key, so one of them is never fed.",
         "If Pak-choi is fed, History says that Pak choi had its last dose too.",
+        "Two beds share one key, so feeding one resets the interval of the other.",
+        "If Pak choi was fed yesterday, Pak-choi counts as fed too.",
     ],
     "mr-kiln-places": [
         "The same four lines are in `book`, `cancel` and `move`.",
