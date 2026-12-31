@@ -18,6 +18,7 @@ from evalwright.core.clock import Clock
 from evalwright.core.errors import ErrorCode, EvalwrightError
 from evalwright.core.types import Task, TaskLabel
 from evalwright.daemon.earlier import earlier_review
+from evalwright.daemon.evals import LIVE
 from evalwright.daemon.leases import Spawner
 from evalwright.daemon.listener import _lock
 from evalwright.daemon.log import log
@@ -126,8 +127,8 @@ class SchedulerLoop:
 class EndpointChooser:
     """Picks the endpoint of each task from those of ``config``, by the self-tests in ``store``.
 
-    Its public methods are the arguments of ``Scheduler`` with the same names, and ``choose``,
-    which ``eval.run`` asks before there is a task.
+    Its public methods are the arguments of ``Scheduler`` with the same names, and ``choose`` and
+    ``choose_named``, which ``eval.run`` asks before there is a task.
     """
 
     def __init__(self, config: Config, store: SqliteStore, harness: Harness) -> None:
@@ -138,7 +139,16 @@ class EndpointChooser:
         self._selftest_id: int | None = None
 
     def choose_endpoint(self, task: Task) -> str:
-        """The ID of the endpoint for the task. Raises what ``choose`` does."""
+        """The ID of the endpoint for the task. Raises what ``choose`` does.
+
+        A task of a live eval run gets the run's endpoint or none, whatever else would fit.
+        """
+        if task.eval_run_id is not None:
+            [mode, endpoint_id] = self._store.conn.execute(
+                "SELECT mode, endpoint FROM eval_runs WHERE id = ?", (task.eval_run_id,)
+            ).fetchone()
+            if mode == LIVE:
+                return self.choose_named(endpoint_id, task.label, task.class_)
         return self.choose(task.label, task.class_)
 
     def choose(self, label: TaskLabel, class_: str) -> str:
@@ -148,6 +158,25 @@ class EndpointChooser:
         can't be started.
         """
         return choose(self._endpoints, label, class_, partial(self._passed, class_)).id
+
+    def choose_named(self, endpoint_id: str, label: TaskLabel, class_: str) -> str:
+        """The same ID, if ``choose`` would return it with no other endpoint in the config.
+
+        Raises what ``choose`` does: ``LABEL_BLOCKED`` also if the config has no such endpoint.
+        """
+        named = [endpoint for endpoint in self._endpoints if endpoint.id == endpoint_id]
+        try:
+            return choose(named, label, class_, partial(self._passed, class_)).id
+        except EvalwrightError as error:
+            if error.code is not ErrorCode.LABEL_BLOCKED:
+                raise
+            # Its own hint speaks of every endpoint in the config, and another one may fit.
+            problem = f"doesn't allow {label} for {class_}" if named else "isn't in the config"
+            raise EvalwrightError(
+                error.code,
+                "the named endpoint can't run the task",
+                {**(error.data or {}), "hint": f"the endpoint {endpoint_id} {problem}"},
+            ) from None
 
     def endpoint_allows(self, endpoint_id: str, task: Task) -> bool:
         """Whether the endpoint allows the task's label and class. It reads no database."""

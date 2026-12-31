@@ -23,7 +23,7 @@ LIVE = "live"
 """The mode of an eval run in which the real harness reviews. Each attempt is paid for."""
 
 _REPLAY_PARAMS = frozenset({"mode", "auth"})
-_LIVE_PARAMS = frozenset({"mode", "paid_runs", "fixture", "auth"})
+_LIVE_PARAMS = frozenset({"mode", "paid_runs", "fixture", "endpoint", "auth"})
 _REPORT_PARAMS = frozenset({"eval_run_id", "auth"})
 _MAX_ID = 2**63 - 1  # SQLite's largest integer
 _EVAL_FILES = "eval_files"  # data.check if there are no fixtures in evals/
@@ -47,6 +47,10 @@ def _no_endpoint(label: TaskLabel, class_: str) -> str:
     return endpoints.choose((), label, class_, lambda endpoint: False).id
 
 
+def _no_named_endpoint(endpoint_id: str, label: TaskLabel, class_: str) -> str:
+    return _no_endpoint(label, class_)
+
+
 def start_eval_run(
     conn: sqlite3.Connection,
     clock: Clock,
@@ -56,28 +60,32 @@ def start_eval_run(
     owner: str,
     replay_dir: Path = REPLAY_DIR,
     evals_dir: Path = EVALS_DIR,
+    endpoint_ids: Sequence[str] = (),
     choose: Callable[[TaskLabel, str], str] = _no_endpoint,
+    choose_named: Callable[[str, TaskLabel, str], str] = _no_named_endpoint,
     harness_version: Callable[[], str | None] = lambda: None,
 ) -> dict[str, object]:
     """Add an eval run with its tasks, and return ``eval_run_id`` and ``task_ids``.
 
     For a live run, the answer has its ``endpoint`` too. ``choose(label, class)`` returns the ID of
-    that, or raises what ``security.endpoints.choose`` raises. By default there is none. After it,
-    ``harness_version()`` is the version whose self-test it went by. A replay calls neither.
+    that, or raises what ``security.endpoints.choose`` raises. If the param ``endpoint`` names one
+    of ``endpoint_ids``, the IDs in the config, ``choose_named(ID, label, class)`` does so instead.
+    By default there is none. After either, ``harness_version()`` is the version whose self-test it
+    went by. A replay calls none of them.
 
     All of it is one transaction. After an error no row is left, but the folder of a task may be,
     as after a ``task.add`` that failed.
 
     Raises, writing nothing, ``InvalidParamsError`` for params it can't use, a wrong number of paid
-    runs included, ``PREFLIGHT_FAILED`` if there is no recording or no fixture, and what ``choose``
-    raises.
+    runs and an unknown endpoint included, ``PREFLIGHT_FAILED`` if there is no recording or no
+    fixture, and what ``choose`` or ``choose_named`` raises.
     """
     mode = params.get("mode")
     if mode == REPLAY:
         _refuse_unknown(params, _REPLAY_PARAMS, "a param is not one of mode and auth")
         plan = _Plan(REPLAY, [_SOURCE], REPLAY, recorded_version(_SOURCE, replay_dir))
     elif mode == LIVE:
-        plan = _live_plan(params, evals_dir, choose, harness_version)
+        plan = _live_plan(params, evals_dir, endpoint_ids, choose, choose_named, harness_version)
     else:
         raise InvalidParamsError(f"mode is not {LIVE} or {REPLAY}")
     labelled = [
@@ -126,11 +134,13 @@ def _refuse_unknown(params: Mapping[str, object], known: frozenset[str], message
 def _live_plan(
     params: Mapping[str, object],
     evals_dir: Path,
+    endpoint_ids: Sequence[str],
     choose: Callable[[TaskLabel, str], str],
+    choose_named: Callable[[str, TaskLabel, str], str],
     harness_version: Callable[[], str | None],
 ) -> _Plan:
     """The checks of a live run. If more than one fails, the first one's error is raised."""
-    message = "a param is not one of mode, paid_runs, fixture and auth"
+    message = "a param is not one of mode, paid_runs, fixture, endpoint and auth"
     _refuse_unknown(params, _LIVE_PARAMS, message)
     paid_runs = params.get("paid_runs")
     if "paid_runs" in params and type(paid_runs) is not int:  # True is an instance of int too
@@ -141,7 +151,12 @@ def _live_plan(
         fixtures = [name for name in fixtures if name == params["fixture"]]
         if not fixtures:
             raise InvalidParamsError("fixture is not the name of a folder in evals/fixtures/")
-    endpoint = choose(TaskLabel.PUBLIC, _CLASS)
+    if "endpoint" in params:
+        if params["endpoint"] not in endpoint_ids:
+            raise InvalidParamsError("endpoint is not the ID of an endpoint in the config")
+        endpoint = choose_named(params["endpoint"], TaskLabel.PUBLIC, _CLASS)
+    else:
+        endpoint = choose(TaskLabel.PUBLIC, _CLASS)
     needed = _K * len(fixtures)
     if paid_runs != needed:
         raise InvalidParamsError(

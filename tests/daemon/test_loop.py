@@ -361,18 +361,23 @@ class Home:
         (self.config.home / "tasks" / str(task_id)).mkdir(parents=True)
         return task_id
 
-    def add_eval_task(self, mode, **options):
-        """A task of a new eval run with this mode."""
+    def add_eval_task(self, mode, endpoint="claude-max", **options):
+        """A task of a new eval run, whose ID is 3, with this mode and endpoint."""
         self.write(
             "INSERT INTO eval_runs (id, mode, suite, k, endpoint, harness_version, started_at) "
-            f"VALUES (3, '{mode}', 'mvp-v1', 1, 'claude-max', '1', 0)"
+            f"VALUES (3, '{mode}', 'mvp-v1', 1, '{endpoint}', '1', 0)"
         )
         return self.add_task(eval_run_id=3, **options)
 
-    def run(self, *steps, replay_dir=REPLAY_DIR, **options):
+    def run(self, *steps, replay_dir=REPLAY_DIR, lock=True, **options):
+        """Run a loop. A test that runs more than one needs ``lock=False``.
+
+        A loop keeps its lock until the process ends, so the next one would wait for ever.
+        """
         parts = (self.config, self.clock, self.harness, self.spawner)
         opener = partial(open_scheduler, *parts, drivers=(self.driver,), replay_dir=replay_dir)
-        return run_steps(opener, *steps, db_path=self.config.db_path(), **options)
+        db_path = self.config.db_path() if lock else None
+        return run_steps(opener, *steps, db_path=db_path, **options)
 
     def write(self, sql):
         with transaction(self.conn):
@@ -763,6 +768,92 @@ def test_no_other_task_replays(make_home, case):
         task_id = add_task(*parts, owner="user", rules=())["task_id"]
     home.run()
     assert_refused(home, task_id, "SELFTEST_REQUIRED")
+
+
+def test_only_a_task_of_a_live_run_is_on_the_endpoint_of_the_run(make_home):
+    home = make_home(BOTH_PUBLIC)  # both endpoints fit
+    for report in (PASSING, PASSING, FAILING, PASSING):  # rows 2 to 5
+        pass_self_test(home.store, home.config, index=1, report=report)
+    pass_self_test(home.store, home.config)  # another endpoint's is the newest
+    evaluated, own = home.add_eval_task("live", "two"), home.add_task()
+    home.run(lambda: home.write("DELETE FROM leases"))
+    attempts = home.rows("SELECT task_id, endpoint, selftest_id FROM attempts ORDER BY id")
+    assert attempts == [(evaluated, "two", 5), (own, "one", 6)]
+
+
+ONE = ("one", ["public"], "region-1")
+TWO = ("two", ["public"], "region-2")
+
+
+@pytest.mark.parametrize(
+    ("config", "code", "reason"),
+    [
+        (
+            endpoints_config(ONE),
+            "LABEL_BLOCKED",
+            "endpoint_label: the endpoint two isn't in the config",
+        ),
+        (
+            endpoints_config(ONE, ("two", ["work_confidential"], "region-2")),
+            "LABEL_BLOCKED",
+            "endpoint_label: the endpoint two doesn't allow public for mr_review",
+        ),
+        (
+            endpoints_config(ONE, ("two", ["public"], "region-3")),
+            "SELFTEST_REQUIRED",
+            "selftest_present: run: evalwright doctor --live --endpoint two",
+        ),
+        (
+            None,
+            "SELFTEST_REQUIRED",
+            "selftest_present: run: evalwright doctor --live --endpoint two",
+        ),
+    ],
+    ids=["removed", "label", "env", "newer-failure"],
+)
+def test_the_tasks_left_in_a_live_run_fail_if_its_endpoint_no_longer_fits(
+    make_home, config, code, reason
+):
+    before = endpoints_config(ONE, TWO)
+    home = make_home(before)
+    pass_self_test(home.store, home.config, index=1)
+    first = home.add_eval_task("live", "two")
+    left = [home.add_task(eval_run_id=3) for _ in range(2)]
+    home.run(lock=False)
+    assert home.rows("SELECT task_id, endpoint FROM attempts") == [(first, "two")]
+    home.write("DELETE FROM leases")
+
+    if config is None:
+        pass_self_test(home.store, home.config, index=1, report=FAILING)
+    home = make_home(config or before)  # the daemon starts again, and ``one`` still fits
+    home.run(nothing, nothing, lock=False)
+    for task_id in left:
+        task = home.store.get_task(task_id)
+        assert (task.state, task.fail_code, task.fail_reason) == ("failed", code, reason)
+    assert home.rows("SELECT task_id FROM attempts") == [(first,)]
+    assert home.driver.fetched == home.spawner.spawns == []
+
+    own = home.add_task()
+    home.run(lock=False)
+    assert home.rows("SELECT task_id, endpoint FROM attempts ORDER BY id")[1:] == [(own, "one")]
+
+
+def test_a_live_run_stays_on_its_endpoint_if_the_config_puts_another_one_first(make_home):
+    entries = json.loads(BOTH_PUBLIC)["endpoints"]
+    home = make_home(BOTH_PUBLIC)
+    pass_self_test(home.store, home.config, index=1)
+    first = home.add_eval_task("live", "one")
+    left, own = home.add_task(eval_run_id=3), home.add_task()
+
+    def free_the_slot():
+        home.write("DELETE FROM leases")
+
+    home.run(lock=False)
+    free_the_slot()
+    home = make_home(json.dumps({"endpoints": entries[::-1]}), passed=False)
+    home.run(free_the_slot, lock=False)
+    attempts = home.rows("SELECT task_id, endpoint FROM attempts ORDER BY id")
+    assert attempts == [(first, "one"), (left, "one"), (own, "two")]
 
 
 def test_an_endpoint_with_the_id_replay_runs_the_real_harness(make_home):

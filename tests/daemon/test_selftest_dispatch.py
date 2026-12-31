@@ -233,6 +233,38 @@ def test_the_error_says_what_to_do_and_a_pass_gives_the_endpoint_and_the_version
     assert world.chooser.tested_version() == VERSION
 
 
+def test_a_named_endpoint_is_chosen_by_its_own_self_test(world):
+    parts = (TaskLabel.PUBLIC, PARSED_ONLY)
+    with pytest.raises(EvalwrightError) as caught:
+        world.chooser.choose_named("claude-max", *parts)
+    assert caught.value.code is ErrorCode.SELFTEST_REQUIRED
+    hint = "run: evalwright doctor --live --endpoint claude-max"
+    assert caught.value.data == {"check": "selftest_present", "hint": hint}
+
+    world.passes(world.key(PARSED_ONLY, sandbox=False))
+    assert world.chooser.choose_named("claude-max", *parts) == "claude-max"
+    assert (world.chooser.tested_version(), world.chooser.selftest_id()) == (VERSION, 1)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "label", "problem"),
+    [
+        ("other", TaskLabel.PUBLIC, "isn't in the config"),
+        ("claude-max", TaskLabel.PRIVATE, "doesn't allow private for research"),
+    ],
+    ids=["gone", "label"],
+)
+def test_a_named_endpoint_that_may_not_run_the_task_is_blocked(world, endpoint, label, problem):
+    world.passes(world.key(PARSED_ONLY, sandbox=False))
+    world.harness.hashed.clear()
+    with pytest.raises(EvalwrightError) as caught:
+        world.chooser.choose_named(endpoint, label, PARSED_ONLY)
+    assert caught.value.code is ErrorCode.LABEL_BLOCKED
+    hint = f"the endpoint {endpoint} {problem}"
+    assert caught.value.data == {"check": "endpoint_label", "hint": hint}
+    assert world.harness.hashed == []  # no self-test is looked up
+
+
 class AskedDriver:
     """Handles every URL. ``asked`` is each URL it was asked about."""
 

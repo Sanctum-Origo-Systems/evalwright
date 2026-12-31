@@ -173,14 +173,18 @@ def test_with_json_stdout_is_the_report(short_tmp, run):
         (["--live", "--replay"], "name either --live or --replay: see evalwright eval --help"),
         (
             ["--replay", "--paid-runs", "0"],
-            "--paid-runs and --only don't work with --replay: leave them out",
+            "--paid-runs, --only and --endpoint don't work with --replay: leave them out",
         ),
         (
             ["--replay", "--only", ""],
-            "--paid-runs and --only don't work with --replay: leave them out",
+            "--paid-runs, --only and --endpoint don't work with --replay: leave them out",
+        ),
+        (
+            ["--replay", "--endpoint", ""],
+            "--paid-runs, --only and --endpoint don't work with --replay: leave them out",
         ),
     ],
-    ids=["neither", "only-a-number", "both", "paid-runs", "only"],
+    ids=["neither", "only-a-number", "both", "paid-runs", "only", "endpoint"],
 )
 def test_flags_that_do_not_go_together_are_a_usage_error_and_call_nothing(
     short_tmp, run, flags, message
@@ -248,7 +252,10 @@ def test_an_answer_of_the_wrong_shape_is_exit_1(short_tmp, run, results):
 
 @contextmanager
 def _live_daemon(home, worker):
-    """A daemon with a passing self-test, whose real workers are ``loop_processes.py <worker>``."""
+    """A daemon whose real workers are ``loop_processes.py <worker>``.
+
+    Each of its endpoints has a passing self-test, whose ID is the endpoint's place in the config.
+    """
     runners = []
 
     def launch(argv, **options):
@@ -259,7 +266,8 @@ def _live_daemon(home, worker):
     with serve(home, after_call=lambda method: loop.wake(), harness=harness) as daemon:
         (home / "evidence").mkdir()  # as ``evalwright init`` does
         config = daemon.config
-        pass_self_test(daemon.store, config)
+        for index in range(len(config.data["endpoints"])):
+            pass_self_test(daemon.store, config, index=index)
         build = partial(build_context, config=config, harness=harness)
         spawner = ProcessSpawner(build, config.socket_path(), popen=launch)
         parts = (config, daemon.clock, harness, spawner)
@@ -297,6 +305,56 @@ def test_a_live_run_counts_the_finds_and_leaves_no_draft(short_tmp, run, worker,
         assert rows == [(None, None, None)]
         rows = daemon.conn.execute("SELECT n, endpoint, state FROM attempts").fetchall()
         assert rows == [(1, "claude-max", "ok")] * 3
+
+
+def _write_two_endpoints(home):
+    """A config with ``one`` and ``two``, which both fit a live run."""
+    same = {"harness": "claude_code", "auth": "subscription_login", "labels": ["public"]}
+    endpoints = [{"id": id_} | same for id_ in ("one", "two")]
+    (home / "config.yaml").write_text(json.dumps({"endpoints": endpoints}))  # JSON is YAML too
+
+
+@pytest.mark.parametrize(
+    ("flags", "endpoint", "selftest_id"),
+    [([], "one", 1), (["--endpoint", "two"], "two", 2)],
+    ids=["first", "named"],
+)
+def test_a_live_run_has_all_its_attempts_on_one_endpoint(
+    short_tmp, run, flags, endpoint, selftest_id
+):
+    _write_two_endpoints(short_tmp)
+    with _live_daemon(short_tmp, "finding-worker") as daemon:
+        code, out, err = run(*LIVE, "--paid-runs", "3", *flags, wait=_wait_a_little())
+        rows = daemon.conn.execute("SELECT endpoint, selftest_id, state FROM attempts").fetchall()
+    assert err == f"eval run 1 started: 3 paid runs on the endpoint {endpoint}, tasks 1 to 3\n"
+    assert out.startswith(f"eval run 1 ended: live, k 3, endpoint {endpoint}\n")
+    assert code == 0
+    assert rows == [(endpoint, selftest_id, "ok")] * 3
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "message"),
+    [
+        ("three", "endpoint is not the ID of an endpoint in the config"),
+        ("", "endpoint is not the ID of an endpoint in the config"),
+        (
+            "two",
+            "no endpoint that allows the task has passed its self-test: "
+            "run: evalwright doctor --live --endpoint two",
+        ),
+    ],
+    ids=["unknown", "empty", "no-self-test"],
+)
+def test_an_endpoint_that_cannot_be_used_is_one_line_with_the_reason(
+    short_tmp, run, endpoint, message
+):
+    _write_two_endpoints(short_tmp)
+    with serve(short_tmp, harness=ReviewHarness()) as daemon:
+        pass_self_test(daemon.store, daemon.config)  # only that of ``one``
+        code, out, err = run(*LIVE, "--paid-runs", "3", "--endpoint", endpoint)
+        for table in ("eval_runs", "tasks", "audit"):
+            assert daemon.conn.execute(f"SELECT * FROM {table}").fetchall() == []
+    assert (code, out, err) == (1, "", f"evalwright: {message}\n")
 
 
 @pytest.mark.parametrize("number", [[], ["--paid-runs", "2"], ["--paid-runs", "0"]], ids=str)

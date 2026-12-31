@@ -331,8 +331,9 @@ uv run evalwright eval --replay
 
 `evalwright eval --live` has Claude Code review the made-up merge requests in `evals/fixtures/`, three
 times each, and counts how often each grader passed, such as `planted_found: 2 of 3`. **Each review is
-a paid run,** on the first endpoint that takes `public` and has passed its self-test. Like the
-recordings, the made-up merge requests are only in a checkout, so start the daemon there, as above.
+a paid run,** on the first endpoint that takes `public` and has passed its self-test, or on the one
+that `--endpoint` names. Like the recordings, the made-up merge requests are only in a checkout, so
+start the daemon there, as above.
 
 `--only` names one of them, and without it all are reviewed. Without `--paid-runs`, or with another
 number than it needs, nothing starts, and the error says how many runs there would be and on which
@@ -350,6 +351,19 @@ uv run evalwright eval --live --only mr-none-check --paid-runs 3
 - A review whose process is lost isn't retried, because that would be one more paid run.
 - It exits 0 if every review ran to its end, whatever it found, and 1 if one failed or was cancelled:
   `evalwright show <id>` says why. Whether the counts are good enough is for you to say.
+
+To compare two models or levels of effort, give each an endpoint of its own, as in
+[More effort for a review](#more-effort-for-a-review), and have each pass its self-test. Then start
+one run for each, whatever their order in the config:
+
+```sh
+uv run evalwright eval --live --only mr-none-check --paid-runs 3 --endpoint claude-max
+uv run evalwright eval --live --only mr-none-check --paid-runs 3 --endpoint claude-max-high
+```
+
+With or without `--endpoint`, all reviews of a run are on the endpoint that it started with. If you
+remove or change that endpoint meanwhile, or it fails a newer self-test, the remaining reviews fail
+without a paid run.
 
 ### If a task fails
 

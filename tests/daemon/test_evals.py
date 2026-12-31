@@ -112,10 +112,11 @@ def test_a_run_is_audited_before_its_tasks(daemon):
         {"mode": ["replay"]},
         {"mode": "replay", "fixture": "mr-none-check"},
         {"mode": "replay", "paid_runs": 3},
+        {"mode": "replay", "endpoint": "claude-max"},
         {"mode": "replay", "k": 1},
         {"mode": "replay", MARKER: 1},
     ],
-    ids=["other", "none", "null", "list", "fixture", "paid-runs", "k", "unknown"],
+    ids=["other", "none", "null", "list", "fixture", "paid-runs", "endpoint", "k", "unknown"],
 )
 def test_other_params_of_a_run_are_refused(daemon, params):
     error = daemon.call("eval.run", **params)["error"]
@@ -424,7 +425,7 @@ def test_only_the_name_of_a_fixture_folder_is_taken(live, fixture):
     _assert_nothing_added(live)
 
 
-@pytest.mark.parametrize("param", ["source", "text", "endpoint", "k", MARKER])
+@pytest.mark.parametrize("param", ["source", "text", "endpoints", "k", MARKER])
 def test_a_live_run_takes_no_other_param(live, param):
     error = live.call("eval.run", **LIVE, paid_runs=3, **{param: "work"})["error"]
     assert error["code"] == INVALID_PARAMS
@@ -448,6 +449,85 @@ def test_an_endpoint_that_may_not_run_it_is_refused(make_live, reports, labels, 
     error = daemon.call("eval.run", **LIVE, paid_runs=paid_runs)["error"]
     assert error["code"] == code
     _assert_nothing_added(daemon)
+
+
+@pytest.fixture
+def serve_two(short_tmp):
+    """Serve with ``one``, which fits a live run, and ``two``, which has these ``changes``.
+
+    Both have a passing self-test, ``two`` only if it ``passed``.
+    """
+    with contextlib.ExitStack() as stack:
+
+        def make(passed=True, **changes):
+            same = {"harness": "claude_code", "auth": "subscription_login", "labels": ["public"]}
+            endpoints = [{"id": "one"} | same, {"id": "two"} | same | changes]
+            (short_tmp / "config.yaml").write_text(json.dumps({"endpoints": endpoints}))
+            daemon = stack.enter_context(serve(short_tmp, harness=ReviewHarness()))
+            for index in range(2 if passed else 1):
+                pass_self_test(daemon.store, daemon.config, index=index)
+            return daemon
+
+        yield make
+
+
+@pytest.mark.parametrize(
+    ("params", "endpoint"),
+    [({}, "one"), ({"endpoint": "one"}, "one"), ({"endpoint": "two"}, "two")],
+    ids=["none", "first", "second"],
+)
+def test_a_live_run_is_on_the_endpoint_that_it_names(serve_two, params, endpoint):
+    daemon = serve_two()
+    error = daemon.call("eval.run", **LIVE, **params)["error"]
+    assert error["message"].startswith(f"3 paid runs on the endpoint {endpoint}: ")
+    _assert_nothing_added(daemon)
+    result = daemon.call("eval.run", **LIVE, **params, paid_runs=3)["result"]
+    assert result == {"eval_run_id": 1, "task_ids": [1, 2, 3], "endpoint": endpoint}
+    assert _rows(daemon, "SELECT endpoint, harness_version FROM eval_runs") == [(endpoint, "1.2.3")]
+    assert daemon.audit()[0][4]["endpoint"] == endpoint
+
+
+# Without the right number too: the endpoint is checked first.
+@pytest.mark.parametrize("paid_runs", [{"paid_runs": 3}, {"paid_runs": 4}, {}], ids=str)
+@pytest.mark.parametrize("endpoint", [MARKER, "", "TWO", None, 1, ["two"], {"id": "two"}], ids=repr)
+def test_an_endpoint_that_is_not_in_the_config_is_refused(serve_two, endpoint, paid_runs):
+    daemon = serve_two()
+    error = daemon.call("eval.run", **LIVE, **paid_runs, endpoint=endpoint)["error"]
+    message = "endpoint is not the ID of an endpoint in the config"
+    assert error == {"code": INVALID_PARAMS, "message": message}
+    _assert_nothing_added(daemon)
+
+
+@pytest.mark.parametrize("paid_runs", [3, 4])
+@pytest.mark.parametrize(
+    ("options", "code", "hint"),
+    [
+        (
+            {"labels": ["work_confidential"]},
+            ErrorCode.LABEL_BLOCKED,
+            "the endpoint two doesn't allow public for mr_review",
+        ),
+        (
+            {"classes": ["research"]},
+            ErrorCode.LABEL_BLOCKED,
+            "the endpoint two doesn't allow public for mr_review",
+        ),
+        (
+            {"passed": False},
+            ErrorCode.SELFTEST_REQUIRED,
+            "run: evalwright doctor --live --endpoint two",
+        ),
+    ],
+    ids=["label", "class", "no-self-test"],
+)
+def test_a_named_endpoint_that_may_not_run_it_is_refused_though_another_may(
+    serve_two, options, code, hint, paid_runs
+):
+    daemon = serve_two(**options)
+    error = daemon.call("eval.run", **LIVE, paid_runs=paid_runs, endpoint="two")["error"]
+    assert (error["code"], error["data"]["hint"]) == (code, hint)
+    _assert_nothing_added(daemon)
+    assert daemon.call("eval.run", **LIVE, paid_runs=3)["result"]["endpoint"] == "one"
 
 
 def _start_live(daemon, evals_dir, choose, **params):
