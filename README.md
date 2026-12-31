@@ -178,7 +178,8 @@ restart the daemon and repeat the self-test.
 
 Set `ANTHROPIC_MODEL`. Without it, Claude Code or your provider picks a model, and your account may
 not be allowed to use that one: every run then ends with an API error such as 400.
-`evalwright show <id>` has the model that a task used.
+With some model IDs, a provider may also use another model than you named, without a word. So check
+your first review: `evalwright show <id>` has the model that it used.
 
 ### More effort for a review
 
