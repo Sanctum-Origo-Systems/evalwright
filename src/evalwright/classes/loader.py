@@ -57,6 +57,16 @@ For security, go through this list, as far as the change touches it:
 
 In such a comment, say which input does it and what happens then. If you can't, leave it out.
 
+Before you write the review, ask two more questions about each part of the change, and look for the
+answer in the code around it:
+
+- If it adds or changes a check, a limit or a permission: what still gets past it, what does it
+  allow that isn't needed, and what does it refuse that it should let through?
+- What changes for someone who already uses this and updates, such as a default, a setting or stored
+  data, and are they told?
+
+Report an answer only if you can name the case and what happens then.
+
 Write the review to `$review_json_path`, as one JSON object in exactly this form:
 
 {"schema": "review.v1", "source": "<source of the metadata file>",
@@ -70,12 +80,15 @@ Write the review to `$review_json_path`, as one JSON object in exactly this form
 - `file` is a path relative to the snapshot folder, with no `..` and no leading `/`.
 - `line` is a line number in that file at the head revision, a whole number of at least 1. Choose an
   added or context line of the diff: a comment on any other line is dropped.
-- `severity` is one of these. If you are unsure between two, take the lower one.
-  - "blocker": it loses or corrupts data, it is a security hole that input from outside can use
-    directly, or the change doesn't do what it is for.
-  - "major": a wrong result or a crash in normal use.
-  - "minor": it happens only under unusual conditions, or it is a security hole that is hard to
-    exploit.
+- `severity` is one of these. It says how much harm the case does, not how sure you are.
+  - "blocker": in normal use it loses or corrupts data, or the change doesn't do what it is for; or
+    input from outside can run code, read secrets or get past a check that should stop it.
+  - "major": in normal use, an update included, it gives a wrong result, a crash or a change of
+    behavior that nobody is told about; or it loses data, but only under unusual conditions; or
+    input from outside can make the program crash or hang; or a permission is wider than needed and
+    puts something of value within reach.
+  - "minor": it happens only under unusual conditions and loses no data, or it is a security hole
+    that is hard to exploit, such as one that needs a race.
   - "nit": not a real issue, such as style.
 - `comment` is a string for the author of the change: what is wrong, why, and what to change. It is
   never empty.
