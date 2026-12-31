@@ -3,7 +3,8 @@
 Preflight calls ``empty_work_folder`` before it fetches the source. A driver that needs
 repositories for that calls ``remove_source_folders`` before and after. Before the harness starts,
 ``remove_run_files``, ``prepare_harness_folders`` and ``write_run_file`` make the task folder
-ready. ``read_work_file`` reads what preflight fetched, before the harness can change it.
+ready. ``read_work_file`` reads what preflight fetched, before the harness can change it, and
+``list_snapshot`` names the files of the snapshot.
 ``snapshot_scope`` records what is in the task folder.
 
 After it has exited come the runner's steps 1 and 3 of SPEC.md#finalize. ``stage_evidence`` and
@@ -159,6 +160,18 @@ def read_work_file(task_dir: Path, name: str) -> bytes:
         _open_regular_file(work, name) as file,
     ):
         return file.read()
+
+
+def list_snapshot(task_dir: Path) -> frozenset[str]:
+    """The path of every ordinary file in ``work/files/``, relative to that folder.
+
+    A link isn't one and is never followed. What is in a folder that can't be read is left out.
+    Raises ``OSError`` if the task folder or ``work/`` is not a real folder.
+    """
+    paths: list[str] = []
+    with _open_folder(task_dir) as task, _open_folder("work", task) as work:
+        _add_files("files", work, "", paths)
+    return frozenset(paths)
 
 
 def snapshot_scope(task_dir: Path) -> dict[str, str]:
@@ -373,6 +386,17 @@ def _remove_source_entries(task: int) -> None:
     for name in os.listdir(task):
         if fnmatchcase(name, "source*.git"):
             _remove(task, name)
+
+
+def _add_files(name: str, parent: int, prefix: str, paths: list[str]) -> None:
+    """Add the files in the folder ``name``, each with ``prefix`` before its path in there."""
+    # Only names and types: a snapshot may have 250,000 files.
+    with suppress(OSError), _open_folder(name, parent) as folder, os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                _add_files(entry.name, folder, f"{prefix}{entry.name}/", paths)
+            elif entry.is_file(follow_symlinks=False):
+                paths.append(prefix + entry.name)
 
 
 def _add_entries(folder: int, prefix: str, entries: dict[str, str]) -> None:

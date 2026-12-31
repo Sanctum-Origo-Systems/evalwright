@@ -106,8 +106,8 @@ def _review(*comments: object, **changes: object) -> bytes:
     return json.dumps(review | changes).encode()
 
 
-def _check(*comments: object, patch=PATCH, meta=META) -> CheckedReview:
-    return check_review(_review(*comments, source=meta["source"]), patch, meta)
+def _check(*comments: object, patch=PATCH, meta=META, files=frozenset()) -> CheckedReview:
+    return check_review(_review(*comments, source=meta["source"]), patch, meta, files=files)
 
 
 def _kept(checked: CheckedReview) -> list[dict[str, object]]:
@@ -299,7 +299,8 @@ Head:
 
 ## Comments
 
-1 comments were left out: their file isn't in the diff, or they are empty. The highest was: major.
+1 comments were left out: their file is in neither the diff nor the snapshot, or they are empty. \
+The highest was: major.
 
 ### Comment 1: blocker
 
@@ -484,8 +485,8 @@ Nit:
 
 def _left_out(number: int, highest: str) -> str:
     return (
-        f"{number} comments were left out: their file isn't in the diff, or they are empty. "
-        f"The highest was: {highest}."
+        f"{number} comments were left out: their file is in neither the diff nor the snapshot, or "
+        f"they are empty. The highest was: {highest}."
     )
 
 
@@ -711,6 +712,192 @@ def test_the_next_review_gets_the_comments_whose_line_is_not_in_the_diff():
     assert json.loads(earlier_review_json(earlier))["comments"] == comments
     section = _shown_with(earlier).review_md.decode().split(EARLIER_HEADING)[1]
     assert "\n\nLine: 99\n\nComment:\n\n    Never ends.\n" in section
+
+
+# Comments on files that aren't part of the change
+
+UNCHANGED = """## Comments on files that aren't part of the change
+
+The change doesn't touch these files. Look first whether it really causes the problem, which
+may be older than the change."""
+FILES = frozenset({"a.py", "c.py", "src/market.py", "src/two\nlines.py"})
+
+
+def test_a_comment_on_an_unchanged_file_of_the_snapshot_is_shown_as_such():
+    comments = [
+        _comment(file="src/market.py", line=7, severity="blocker", comment="Sells it twice."),
+        _comment(line=99, comment="Never ends."),
+        _comment(file="c.py", severity="minor", comment="Slow.", evidence="a.py:5"),
+        _comment(severity="nit", comment="Typo."),
+    ]
+    checked = _check(*comments, files=FILES)
+    assert _kept(checked) == comments  # nothing in there says which file is unchanged
+    assert checked.anchors_dropped == 0
+    assert _suggested(checked) == "request changes (1 blocker, 1 major: src/market.py, a.py)"
+    # Numbered on, after the other two groups, whatever the severity.
+    expected = f"""
+
+### Comment 2: major
+
+File:
+
+    a.py
+
+Line: 99, which isn't in the diff
+
+Comment:
+
+    Never ends.
+
+Evidence: none
+
+{UNCHANGED}
+
+### Comment 3: blocker
+
+File:
+
+    src/market.py
+
+Line: 7, in a file that isn't part of the change
+
+Comment:
+
+    Sells it twice.
+
+Evidence: none
+
+### Comment 4: minor
+
+File:
+
+    c.py
+
+Line: 5, in a file that isn't part of the change
+
+Comment:
+
+    Slow.
+
+Evidence:
+
+    a.py:5
+
+## Reply to copy
+
+"""
+    assert expected in checked.review_md.decode()
+    # As for a line that isn't in the diff, the reply has neither line nor code.
+    assert _reply(checked) == (
+        "Comments on this change: 1 blocker, 1 major, 1 minor, 1 nit.\n\n"
+        "Blocker:\n\n    src/market.py\n    Sells it twice.\n\n"
+        "Major:\n\n    a.py\n    Never ends.\n\n"
+        "Minor:\n\n    c.py\n    Slow.\n\n"
+        "Nit:\n\n    a.py:5\n    > cinq\n    Typo."
+    )
+
+
+@pytest.mark.parametrize(
+    ("comments", "pointer", "heading"),
+    [
+        ([_comment(file="c.py")], "section", UNCHANGED),
+        ([_comment(file="c.py"), _comment(line=99)], "two sections", OFF_THE_DIFF),
+    ],
+)
+def test_without_a_comment_on_the_diff_the_markdown_points_to_what_follows(
+    comments, pointer, heading
+):
+    start = f"## Comments\n\nThe comments are all in the next {pointer}.\n\n{heading}\n\n"
+    markdown = _check(*comments, files=FILES).review_md.decode()
+    assert f"\n\n{start}### Comment 1: major\n" in markdown
+
+
+@pytest.mark.parametrize("severity", ["blocker", "major", "minor", "nit"])
+def test_a_comment_on_an_unchanged_file_counts_for_the_suggestion_like_any_other(severity):
+    expected = _suggested(_check(_comment(severity=severity))).replace("a.py", "c.py")
+    checked = _check(_comment(file="c.py", severity=severity), files=FILES)
+    assert _suggested(checked) == expected
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "fox.py",
+        "C.py",
+        "c.PY",
+        "./c.py",
+        "c.py/",
+        "c.py\n",
+        "c.py\0",
+        "c.py\u200b",
+        "src",
+        "src/",
+        "src//market.py",
+        "src\\market.py",
+        "files/c.py",
+        "~/c.py",
+        "file:///c.py",
+    ],
+)
+def test_a_comment_on_anything_but_a_file_of_the_snapshot_is_dropped_and_counted(file):
+    checked = _check(_comment(file=file, comment=MARKER, severity="blocker"), files=FILES)
+    assert _kept(checked) == []
+    assert checked.anchors_dropped == 1
+    markdown = checked.review_md.decode()
+    assert _left_out(1, "blocker") in markdown
+    assert MARKER not in markdown
+    assert _suggested(checked) == "comment (a comment above a nit was left out)"
+
+
+@pytest.mark.parametrize("file", ["/c.py", "/etc/passwd", "../c.py", "src/../c.py", ".."])
+def test_a_path_that_leads_out_of_the_snapshot_still_fails_the_check(file):
+    with pytest.raises(OutputCheckError):
+        _check(_comment(file=file), files=FILES | {file})
+
+
+def test_an_unchanged_file_with_a_line_break_in_its_name_is_shown_on_one_line():
+    checked = _check(_comment(file="src/two\nlines.py"), files=FILES)
+    markdown = checked.review_md.decode()
+    assert "\n\nFile:\n\n    src/two<U+000A>lines.py\n\nLine: 5, in a file" in markdown
+
+
+@pytest.mark.parametrize("value", [MARKDOWN, "\n" + MARKDOWN, MARKDOWN.replace("\n", "\u2028")])
+def test_a_comment_on_an_unchanged_file_stands_only_in_code_blocks(value):
+    def check(text: str) -> CheckedReview:
+        return _check(_comment(file=text, comment=text, evidence=text), files={text})
+
+    # The same lines as for a harmless value, so none of them comes from this one.
+    assert _outside(check(value)) == _outside(check("fox"))
+
+
+def test_200_comments_on_unchanged_files_are_all_shown():
+    comments = [_comment(file=f"f{n:03}.py", comment=f"Fox {n}.") for n in range(200)]
+    checked = _check(*comments, files={comment["file"] for comment in comments})
+    assert _kept(checked) == comments
+    assert checked.review_md.count(b", in a file that isn't part of the change\n") == 200
+    with pytest.raises(OutputCheckError):  # one more is still too many
+        _check(*comments, _comment(), files=FILES)
+
+
+def test_an_empty_comment_on_an_unchanged_file_is_dropped():
+    checked = _check(_comment(file="c.py", comment="\u200b"), files=FILES)
+    assert (checked.comments, checked.anchors_dropped) == (0, 1)
+
+
+def test_a_private_folder_in_a_comment_on_an_unchanged_file_leaves_no_reply():
+    comment = _comment(file="c.py", comment="See /home/example/notes.")
+    checked = check_review(_review(comment), PATCH, META, files=FILES, private=PRIVATE)
+    assert _kept(checked) == [comment]
+    assert _section(checked) == NO_REPLY
+
+
+def test_the_next_review_gets_the_comments_on_unchanged_files():
+    comments = [_comment(file="c.py", comment="Sells it twice."), _comment()]
+    earlier = read_review(_check(*comments, files=FILES).review_json, SOURCE, 3)
+    assert earlier is not None
+    assert json.loads(earlier_review_json(earlier))["comments"] == comments
+    section = _shown_with(earlier).review_md.decode().split(EARLIER_HEADING)[1]
+    assert "\n\n    c.py\n\nLine: 5\n\nComment:\n\n    Sells it twice.\n" in section
 
 
 # The suggestion

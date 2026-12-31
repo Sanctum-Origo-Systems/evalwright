@@ -16,6 +16,7 @@ from evalwright.worker.folders import (
     add_runner_file,
     empty_work_folder,
     hash_artifacts,
+    list_snapshot,
     prepare_harness_folders,
     read_class_output,
     read_work_file,
@@ -583,6 +584,44 @@ def test_a_linked_run_folder_is_refused(used_task, outside):
     with pytest.raises(OSError):
         write_run_file(used_task, "run.json", b"new")
     assert snapshot(outside) == before
+
+
+def test_the_snapshot_has_every_ordinary_file_and_follows_no_link(used_task, outside, no_hang):
+    files = used_task / "work/files"
+    (files / "src/.hidden").mkdir(parents=True)
+    for name in ["src/market.py", "src/.hidden/Fox", "src/two\nlines", "src/fähre.py"]:
+        (files / name).write_bytes(b"")
+    (files / "empty").mkdir()
+    os.mkfifo(files / "pipe")
+    (files / "linked.md").symlink_to(outside / "review.md")
+    (files / "src/linked").symlink_to(outside)
+    (files / "src/inside.py").symlink_to(files / "app.py")
+    (files / "src/loop").symlink_to(files)
+    assert list_snapshot(used_task) == {
+        "app.py",
+        "src/market.py",
+        "src/.hidden/Fox",
+        "src/two\nlines",
+        "src/fähre.py",
+    }
+
+
+def test_a_snapshot_that_was_replaced_with_a_link_or_is_missing_has_no_files(used_task, outside):
+    (used_task / "work/files").rename(outside / "moved")
+    assert list_snapshot(used_task) == frozenset()
+    (used_task / "work/files").symlink_to(outside / "moved")
+    assert list_snapshot(used_task) == frozenset()
+
+
+def test_a_locked_folder_of_the_snapshot_hides_only_its_own_files(used_task):
+    locked = used_task / "work/files/locked"
+    locked.mkdir()
+    (locked / "fox.py").write_bytes(b"")
+    locked.chmod(0)
+    try:
+        assert list_snapshot(used_task) == {"app.py"}
+    finally:
+        locked.chmod(0o700)
 
 
 def file_entry(data: bytes) -> str:

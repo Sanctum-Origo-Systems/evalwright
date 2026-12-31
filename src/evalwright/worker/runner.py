@@ -49,6 +49,7 @@ from evalwright.mcp.worker_server import ATTEMPT_VARIABLE, TOKEN_VARIABLE
 from evalwright.worker.folders import (
     UnsafeOutputError,
     add_runner_file,
+    list_snapshot,
     prepare_harness_folders,
     read_class_output,
     read_work_file,
@@ -434,6 +435,7 @@ class _Source:
     patch: tuple[FilePatch, ...]
     meta: Mapping[str, object]
     earlier: EarlierReview
+    files: frozenset[str]  # the snapshot's
 
 
 def _prepare(ctx: AttemptContext) -> tuple[dict[str, str] | None, _Source | None]:
@@ -450,7 +452,7 @@ def _prepare(ctx: AttemptContext) -> tuple[dict[str, str] | None, _Source | None
 
 
 def _read_source(task_dir: Path) -> _Source:
-    """Read the diff, ``meta.json`` and ``earlier_review.json``.
+    """Read the diff, ``meta.json`` and ``earlier_review.json``, and list the snapshot's files.
 
     Raises ``OSError`` or ``_SourceError`` if it can't.
     """
@@ -468,7 +470,7 @@ def _read_source(task_dir: Path) -> _Source:
         raise _SourceError
     if earlier is None:
         raise _SourceError
-    return _Source(patch, meta, earlier)
+    return _Source(patch, meta, earlier, list_snapshot(task_dir))
 
 
 def _check_review(ctx: AttemptContext, source: _Source) -> CheckedReview:
@@ -484,6 +486,7 @@ def _check_review(ctx: AttemptContext, source: _Source) -> CheckedReview:
         raw,
         source.patch,
         source.meta,
+        files=source.files,
         # The harness sees the real path of its folder, which a symlink makes differ from ours.
         # Not that of work/files itself: the harness may have replaced it.
         snapshot=f"{os.path.realpath(task_dir)}/work/files/",
