@@ -1,0 +1,12 @@
+{
+  "schema": "meta.v1",
+  "source": "fixture://mr-nest-box-key",
+  "title": "Give each nest box camera a key of its own",
+  "body": "The cameras in the nest boxes send a picture every hour. Until now somebody carried the memory cards home. `camera_key` makes a key for one camera, which is copied to its memory card, and `send_picture` takes the picture.",
+  "base": "main",
+  "head": "camera-keys",
+  "changed": [
+    "src/cameras.py",
+    "tests/test_cameras.py"
+  ]
+}

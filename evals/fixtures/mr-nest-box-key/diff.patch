@@ -1,0 +1,53 @@
+diff --git a/src/cameras.py b/src/cameras.py
+new file mode 100644
+index 0000000..961433c
+--- /dev/null
++++ b/src/cameras.py
+@@ -0,0 +1,20 @@
++"""The cameras in the nest boxes."""
++
++from src.keys import Keys
++from src.roles import ROLES
++
++
++def key_hint(key: str) -> str:
++    """The start of a key, for the list of cameras."""
++    # Intended: 4 of the 32 characters tell the cameras apart. The other 28 can't be guessed.
++    return key[:4]
++
++
++def camera_key(keys: Keys, box: int) -> str:
++    """Make the key for the camera in nest box ``box``. It goes on the camera's memory card."""
++    return keys.issue(f"nest box {box}", ROLES["helper"])
++
++
++def send_picture(keys: Keys, key: str, picture: bytes, album: list[tuple[str, bytes]]) -> None:
++    """Add a camera's picture to the album, under the name of its nest box."""
++    album.append((keys.owner(key, "photos:add"), picture))
+diff --git a/tests/test_cameras.py b/tests/test_cameras.py
+new file mode 100644
+index 0000000..0b3e50b
+--- /dev/null
++++ b/tests/test_cameras.py
+@@ -0,0 +1,21 @@
++import pytest
++
++from src.cameras import camera_key, key_hint, send_picture
++from src.keys import Keys
++
++
++def test_a_camera_can_send_a_picture():
++    keys, album = Keys(), []
++    send_picture(keys, camera_key(keys, 7), b"a wren", album)
++    assert album == [("nest box 7", b"a wren")]
++
++
++def test_an_unknown_key_is_refused():
++    album = []
++    with pytest.raises(PermissionError):
++        send_picture(Keys(), "0" * 32, b"a wren", album)
++    assert album == []
++
++
++def test_the_hint_is_the_start_of_the_key():
++    assert key_hint("abcd" + "0" * 28) == "abcd"

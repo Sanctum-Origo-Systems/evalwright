@@ -1,12 +1,37 @@
 {
   "schema": "manifest.v1",
   "files": {
+    "mr-member-names/diff.patch": "4f3a64ca719ec80ace840cc517c9187d64a33ed08e2297006318f2d2b375ab0e",
+    "mr-member-names/expected.json": "733eeba605cc5b3940e889659b5cf6824a619b3e048911d50c0a34e607dc30fb",
+    "mr-member-names/files/README.md": "00e9b269a424412813d9b48e559bedca674cfd5153d8e59120ab2c3988b8b5ff",
+    "mr-member-names/files/src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mr-member-names/files/src/members.py": "20a3c15878840e73ee2b18303a3864ed5935a941f800644acea8125da756e51a",
+    "mr-member-names/files/src/text.py": "8e3800b9b61b61896da7b566a7120693c716397e51baf6cddc289bfa55f0708b",
+    "mr-member-names/files/tests/test_members.py": "bc629d9fd3ebe82610f16833bb476cc4aad0042cc79bcf801f84f69d9bcbfe67",
+    "mr-member-names/pr.json": "d54e50b259f2ec16b4bf307d0484c991ea050fd7d101ef5b2db211cdd82ed8aa",
+    "mr-nest-box-key/diff.patch": "e2cd41aff5c9a83efa2458a1ade82e44b40e627b6f7eabb42238a56097ad0359",
+    "mr-nest-box-key/expected.json": "2fc39cbd9e6077263a3d0d4346794474f33cda49b1dcc30559f4923ef2818bcd",
+    "mr-nest-box-key/files/README.md": "b0978f3c6f7192adbe90b18ccef2c82519dc05edac4984083044996321399464",
+    "mr-nest-box-key/files/src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mr-nest-box-key/files/src/cameras.py": "6186e5c7a38ed8029a8d2508dc539d4b6edd2c0f72cc689f73715e777920908f",
+    "mr-nest-box-key/files/src/keys.py": "b36e68e2f3dc4dbb4c71acb5b2ddf479e357b8b03952cb1d20afab54c904d480",
+    "mr-nest-box-key/files/src/roles.py": "307e4421aeae7c50aa02b0e3da00905554b2ba1c9ff1730dcacee86abf3b4dde",
+    "mr-nest-box-key/files/tests/test_cameras.py": "c81a4c3f1333a5c143ac06e8dfc23892025a72869f65fce2206aba39c5af8ef0",
+    "mr-nest-box-key/pr.json": "d40153f6e75510a6ec9d30aa217a3d81f12d57555f98fcd4ee0d78ec24ccefb8",
     "mr-none-check/diff.patch": "19cb4d3d6b001c819608a4eb4f5e7ba93b3461bcec557f5ae75503cce1684a03",
     "mr-none-check/expected.json": "29a84624bd415cd7a782fb8b1f5b932bbc49af26815a9787603c9563d71bc7ad",
     "mr-none-check/files/README.md": "45e9129efd27072c0f625766b5ac114d59c57e437e07383942844f1bad7068cb",
     "mr-none-check/files/src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "mr-none-check/files/src/greet.py": "edbdeb18e3698621a1d5fbd445048d680bfa92d63cf4ab109582aced36b58962",
     "mr-none-check/files/tests/test_greet.py": "eabf59e1b38fb8e6d76469daac321b17d64d0c131675ff1f71ae339c823dca0c",
-    "mr-none-check/pr.json": "e7bda4272fadf5f06f4485ee095461fea54b8e3f372275f045644c467a7a1ec5"
+    "mr-none-check/pr.json": "e7bda4272fadf5f06f4485ee095461fea54b8e3f372275f045644c467a7a1ec5",
+    "mr-watering-time/diff.patch": "df2587388658313ed544ecc34148626943255450ff4c9fcc63c29d2a3b0bc8aa",
+    "mr-watering-time/expected.json": "25ac0dca12e681fde58d3f8c175d1e587cb2ac723d8d7a41c7a56cc302b4bf7d",
+    "mr-watering-time/files/README.md": "78bf8afc1697857344203d498b272e10ff981498d73c0cfa539aa638959908d5",
+    "mr-watering-time/files/src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mr-watering-time/files/src/settings.py": "133d232ea0f0a19c34e1158f108eed9a9e4d84c042aec15ad7f003f4c1d2222f",
+    "mr-watering-time/files/src/timer.py": "49fb5f175ef48bced94ab18751212d1e01a16bc4626584b0bf1323baa274cb61",
+    "mr-watering-time/files/tests/test_timer.py": "407be1d9ada5cbf14cfade2deaaf8335bd853c5f1e6cdcde16aec0fbff4c67f7",
+    "mr-watering-time/pr.json": "0e920b926fba70864d1664f80525c48fa7443284a216aecb744ac48dff67dc3a"
   }
 }
