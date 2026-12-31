@@ -411,6 +411,119 @@ def test_the_status_is_the_responses_is_error(task, run, response, status):
     assert [line["status"] for line in log_lines(task)] == [status]
 
 
+# What the model is told after it wrote a review.json that isn't valid JSON
+
+# The quotation marks around "Quick Brown Fox" aren't escaped, and "é" is two bytes but one column.
+UNESCAPED = """\
+{"schema": "review.v1", "source": "fixture://mr-none-check",
+ "comments": [
+  {"file": "src/greet.py", "line": 12, "severity": "major",
+   "comment": "The café greeting for "Quick Brown Fox" fails if the name is None.",
+   "evidence": "src/greet.py:10-14"}
+ ]}
+"""
+ESCAPED = UNESCAPED.replace('"Quick Brown Fox"', r"\"Quick Brown Fox\"")
+# Where the first text that isn't escaped begins, counted in characters.
+PLACE = f"line 4, column {UNESCAPED.splitlines()[3].index('Quick') + 1}"
+TOLD = (
+    "artifacts/review.json is not valid JSON ({}), so the review would be lost. Correct the "
+    'file and change nothing else in the review. A quotation mark inside a text is written as \\".'
+)
+
+
+@pytest.fixture
+def wrote(task, run):
+    """Run the hook for a call that has left ``raw`` in the review. Gives what the model is told."""
+
+    def wrote(raw=None, *, path=None, event="PostToolUse", **changes):
+        review = task / "artifacts/review.json"
+        if raw is not None:
+            review.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+        tool_input = {"file_path": str(path or review), "content": MARKER}
+        data = payload(event, task, **{"tool_name": "Write", "tool_input": tool_input} | changes)
+        result = run(event, data)
+        assert (result.code, result.err) == (0, "")
+        assert len(log_lines(task)) == 1
+        if result.out == "":
+            return None
+        output = json.loads(result.out)
+        assert output.keys() == {"hookSpecificOutput"}
+        answer = output["hookSpecificOutput"]
+        assert answer.pop("hookEventName") == "PostToolUse"
+        [(key, text)] = answer.items()
+        assert key == "additionalContext"
+        return text
+
+    return wrote
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+def test_the_model_is_told_where_its_review_is_no_json(task, wrote, tool):
+    assert wrote(UNESCAPED, tool_name=tool) == TOLD.format(PLACE)
+    # It stays as it is: only the model corrects it.
+    assert (task / "artifacts/review.json").read_text() == UNESCAPED
+
+
+@pytest.mark.parametrize("text", [ESCAPED, "[]", "{}"], ids=["review", "list", "object"])
+def test_the_model_is_told_nothing_about_valid_json(wrote, text):
+    assert wrote(text) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b'{"a": "\xff"}', b'{"a": 1, "a": 2}', b'{"a": NaN}', b"[" * (1 << 20), b"1" * (1 << 20)],
+    ids=["bytes", "repeated-key", "constant", "deep", "long-number"],
+)
+def test_an_error_without_a_place_is_told_without_one(wrote, raw):
+    reason = "it isn't UTF-8, repeats a key, or has a value that can't be read"
+    assert wrote(raw) == TOLD.format(reason)
+
+
+def test_the_model_is_told_nothing_of_what_is_in_the_file(wrote):
+    text = wrote(f'{{"{MARKER}": "{MARKER}" {MARKER}\n}}')
+    assert text == TOLD.format("line 1, column 31")
+
+
+@pytest.mark.parametrize("path", ["work/review.json", "artifacts/notes.json", "artifacts", "\0"])
+def test_a_call_on_another_path_is_not_checked(task, wrote, path):
+    assert wrote(UNESCAPED, path=f"{task}/{path}") is None
+
+
+@pytest.mark.parametrize("tool", ["Read", "Glob", OWN_TOOL])
+def test_a_call_that_does_not_write_is_not_checked(wrote, tool):
+    assert wrote(UNESCAPED, tool_name=tool) is None
+
+
+def test_nothing_is_checked_before_the_call(wrote):
+    assert wrote(UNESCAPED, event="PreToolUse") is None
+
+
+@pytest.mark.parametrize("tool_input", [None, "x", {}, {"file_path": 7}])
+def test_a_call_without_a_path_is_not_checked(wrote, tool_input):
+    assert wrote(UNESCAPED, tool_input=tool_input) is None
+
+
+@pytest.mark.parametrize("path", ["../artifacts/review.json", "{link}/artifacts/review.json"])
+def test_another_spelling_of_the_path_is_the_same_file(task, wrote, tmp_path, path):
+    (tmp_path / "link").symlink_to(task)
+    assert wrote(UNESCAPED, path=path.format(link=tmp_path / "link")) == TOLD.format(PLACE)
+
+
+@pytest.mark.parametrize("kind", ["missing", "folder", "fifo", "link", "too-large"])
+def test_a_review_that_is_no_safe_file_is_left_to_the_runner(task, wrote, tmp_path, kind):
+    review = task / "artifacts/review.json"
+    if kind == "folder":
+        review.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(review)  # opening it the ordinary way would wait for a writer
+    elif kind == "link":
+        (tmp_path / "target").write_text(UNESCAPED)
+        review.symlink_to(tmp_path / "target")
+    elif kind == "too-large":
+        review.write_bytes(b"[" * ((1 << 20) + 1))
+    assert wrote(path=review) is None
+
+
 def test_a_reader_that_is_gone_does_not_unblock_a_call(task):
     # In its own process: Python's flush at exit could still turn exit code 2 into 120.
     read_end, write_end = os.pipe()
