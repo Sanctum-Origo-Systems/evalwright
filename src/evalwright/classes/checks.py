@@ -39,6 +39,10 @@ _EARLIER = (
     "earlier version. Whether they are fixed isn't worked out here: "
     "compare them with the comments above."
 )
+_OFF_THE_DIFF = (
+    "The diff has no added or unchanged line with the number that the model gave. The number may\n"
+    "be wrong and the comment still right: look for the place by its text."
+)
 _REPLY_WIDTH = 96  # characters of a line in the reply, without its indentation
 _CODE_CONTEXT = 2  # lines of code shown before and after that of a comment
 _CODE_WIDTH = 160  # characters of a line of code, with the "…" of one that was cut
@@ -105,11 +109,13 @@ def check_review(
         # Raised out here: an error of the JSON parser holds the whole review.
         raise OutputCheckError(_CHECK)
     lines = {file.new_path: file.new_lines for file in patch if file.new_path is not None}
+    changed = {path for file in patch for path in (file.old_path, file.new_path)}
     kept: list[_Comment] = []
     dropped: list[str] = []  # only the severities: nothing else of these comments is shown
     for comment in comments:
         text = _clean(comment.comment)
-        if text and comment.line in lines.get(comment.file, ()):
+        # Its line needn't be in the diff: models get it wrong in comments that are right.
+        if text and comment.file in changed:
             kept.append(comment._replace(comment=text, evidence=_clean(comment.evidence)))
         else:
             dropped.append(comment.severity)
@@ -295,6 +301,8 @@ def _review_md(
     of each file in ``patch``, by its new path.
     """
     ordered = _in_order(comments)
+    in_diff = [comment for comment in ordered if _is_in_diff(comment, lines)]
+    off_diff = [comment for comment in ordered if not _is_in_diff(comment, lines)]
     # A deleted file has only its old path.
     unseen = [file.new_path or file.old_path for file in patch if file.binary]
     suggestion = _suggestion(ordered, dropped, unseen=bool(unseen))
@@ -310,17 +318,29 @@ def _review_md(
     if dropped:
         highest = min(dropped, key=_SEVERITIES.index)
         parts.append(
-            f"{len(dropped)} comments were left out: their line isn't in the diff, or they are "
+            f"{len(dropped)} comments were left out: their file isn't in the diff, or they are "
             f"empty. The highest was: {highest}."
         )
     elif not comments:
         parts.append("There are no comments.")
-    for number, comment in enumerate(ordered, start=1):
+    if off_diff and not in_diff:
+        parts.append("The comments are all in the next section.")
+    for number, comment in enumerate(in_diff, start=1):
         parts += [
             f"### Comment {number}: {comment.severity}",
             _value("File", _visible_path(comment.file)),
             f"Line: {comment.line}",
             _value("Code", _code(lines[comment.file], comment.line)),
+            _value("Comment", comment.comment),
+            _value("Evidence", comment.evidence),
+        ]
+    if off_diff:
+        parts += ["## Comments whose line isn't in the diff", _OFF_THE_DIFF]
+    for number, comment in enumerate(off_diff, start=len(in_diff) + 1):
+        parts += [
+            f"### Comment {number}: {comment.severity}",
+            _value("File", _visible_path(comment.file)),
+            f"Line: {comment.line}, which isn't in the diff",
             _value("Comment", comment.comment),
             _value("Evidence", comment.evidence),
         ]
@@ -332,6 +352,11 @@ def _review_md(
     if ordered:
         parts += ["## Reply to copy", _reply(ordered, lines, snapshot, private)]
     return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+def _is_in_diff(comment: _Comment, lines: Mapping[str, Mapping[int, bytes]]) -> bool:
+    """Whether its line is an added or context line of its file."""
+    return comment.line in lines.get(comment.file, ())
 
 
 def _in_order(comments: Sequence[_Comment]) -> list[_Comment]:
@@ -435,15 +460,13 @@ def _reply(
     command there, and makes no link, image or mention. The indentation also keeps a line of
     ``~~~~`` from ending the reply.
     """
-    entries = [
-        (
-            comment.severity,
-            f"{_visible_path(comment.file)}:{comment.line}",
-            _code_line(lines[comment.file][comment.line]).replace(snapshot, "").lstrip(),
-            comment.comment.replace(snapshot, ""),
-        )
-        for comment in ordered
-    ]
+    entries = []
+    for comment in ordered:
+        place, code = _visible_path(comment.file), ""
+        if _is_in_diff(comment, lines):  # any other line would mislead the author of the change
+            place += f":{comment.line}"
+            code = _code_line(lines[comment.file][comment.line]).replace(snapshot, "").lstrip()
+        entries.append((comment.severity, place, code, comment.comment.replace(snapshot, "")))
     # Before code is cut, which could leave a part of a folder's name, and before lines are broken:
     # the name may hold a space. "/" would be in most paths.
     folders = [folder for folder in private if folder not in ("", "/")]

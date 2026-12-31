@@ -198,8 +198,8 @@ def test_a_merge_request_is_reviewed_up_to_its_gate(short_tmp, host, start, caps
     for label, value in [("Source", url), ("Base", MARKER), ("Head", head)]:
         assert f"\n{label}:\n\n    {value}\n" in review
     assert review.count(ON_THE_DIFF) == 2  # with the comments, and in the reply to copy
-    assert OFF_THE_DIFF not in review
-    assert "\n1 comments were left out" in review
+    assert review.count(OFF_THE_DIFF) == 2
+    assert "\nLine: 1000, which isn't in the diff\n" in review
     daemon.end()
 
 

@@ -2392,7 +2392,7 @@ HALF = '{"schema": "review.v1", "comm'
 
 
 def comment(line: int, text: str = "Slow.") -> dict:
-    """A comment on ``app.py``. Only line 1 is on the diff."""
+    """A comment on ``app.py``. Only line 1 is in the diff."""
     return {"file": "app.py", "line": line, "severity": "major", "comment": text, "evidence": ""}
 
 
@@ -2421,7 +2421,7 @@ def test_only_the_checked_review_is_staged_and_shown(attempt, capfd, caplog, fix
     attempt.change(fixture=fixture)
     attempt.harness.outputs = {
         "review.md": "# The harness's own\n",
-        "review.json": review_of(comment(1), comment(2, DROPPED)),
+        "review.json": review_of(comment(1), comment(1, DROPPED) | {"file": "other.py"}),
     }
     finish = attempt.run()
     assert (finish["outcome"], finish["error_code"]) == ("ok", None)
@@ -2508,16 +2508,11 @@ def test_what_the_harness_writes_to_work_does_not_change_the_check(attempt):
     attempt.harness.outputs = {"review.json": review_of(comment(2))}
     finish = attempt.run()
     assert finish["outcome"] == "ok"
-    assert finish["scores"] == scores(comments=0, anchors_dropped=1)
-    left_out = (
-        "1 comments were left out: their line isn't in the diff, or they are empty. "
-        "The highest was: major."
-    )
-    nothing = "none (there is no comment to go by)"
-    suggestion = "comment (a comment above a nit was left out)"
-    for name, text in REVIEW.items():  # with the head from before
-        expected = text.replace("There are no comments.", left_out).replace(nothing, suggestion)
-        assert in_both(attempt, name) == expected
+    assert finish["scores"] == scores(comments=1, anchors_dropped=0)
+    assert json.loads(in_both(attempt, "review.json")) == json.loads(review_of(comment(2)))
+    review_md = in_both(attempt, "review.md")
+    assert "\n\nLine: 2, which isn't in the diff\n\n" in review_md
+    assert "other-head" not in review_md
 
 
 def change_earlier(path: Path) -> None:
