@@ -725,6 +725,23 @@ def test_a_replay_asks_the_harness_nothing_and_has_no_endpoint_or_self_test(make
     assert ctx.recording is not None
 
 
+def test_a_replay_gets_the_empty_earlier_review_and_a_new_review_the_accepted_one(
+    make_home, tmp_path
+):
+    decided = DecidedHome(tmp_path, make_home().conn)
+    home = make_home(json.dumps({"signing": {"public_key": decided.signer.public_key}}))
+    accepted = decided.add(source=FIXTURE_URL, raw=review("x", source=FIXTURE_URL))
+    tasks = [home.add_eval_task("replay"), home.add_task()]
+    home.run(lambda: home.write("DELETE FROM leases"))  # which lock the source
+    assert len(home.spawner.spawns) == 2
+    replayed, added = (
+        json.loads((home.config.home / f"tasks/{id_}/work/earlier_review.json").read_bytes())
+        for id_ in tasks
+    )
+    assert replayed == {"schema": "earlier_review.v1", "task_id": None, "comments": []}
+    assert added["task_id"] == accepted
+
+
 def test_a_replay_without_a_recording_fails_for_good(make_home, tmp_path):
     home = make_home()
     task_id = home.add_eval_task("replay")
