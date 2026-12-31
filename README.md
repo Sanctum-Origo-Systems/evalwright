@@ -2,7 +2,7 @@
 
 A local agent runtime that drafts code reviews and leaves every decision to you.
 
-> **Status: 0.1, the first version.** It installs from a checkout, reviews a GitLab merge request or
+> **Status: 0.2, an early version.** It installs from a checkout, reviews a GitLab merge request or
 > a public GitHub pull request with Claude Code, and takes your signed decision on the draft: see
 > [First run](#first-run). Interfaces may still change. Not there yet: research and plan tasks, and
 > the commands `eval` and `reset`.
