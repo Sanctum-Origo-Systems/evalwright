@@ -1386,33 +1386,31 @@ and a `detail` saying why.
 
 FR-12. What the runner does with a review, in plain code, after the harness has exited and before the
 evidence is staged ([finalize](#finalize)). Real and fixture tasks go through the same steps. The
-harness can write `work/`, so the runner reads `diff.patch`, `meta.json`, `earlier_review.json` and
-the names in `files/` before it starts the harness and uses only those copies. A run that failed for
-another reason keeps its outcome and code, and its files are staged unchecked.
+harness can write `work/`, so the runner reads `diff.patch`, `meta.json` and `earlier_review.json`
+before it starts the harness and uses only those copies. A run that failed for another reason keeps
+its outcome and code, and its files are staged unchecked.
 
 1. `artifacts/review.json` must be valid `review.v1` ([format](#reviewv1-and-expectedjson)) with the
    task's `source` and at most 200 comments. Otherwise the output check `review_schema` fails, and
    the harness's files are staged like any class output. The file is opened by the rules of
    [finalize](#finalize), so one over the size limit there is `artifact_unsafe` instead.
-2. A comment stays if its `file` is a path in `diff.patch`, old or new, or a regular file in
-   `files/`, since a change can break others, and its text isn't empty once cleaned (step 3). Any
-   other comment is dropped and counted, which never fails the attempt. A `line` is in the diff if it
-   is an added or context line of that file's hunks. A comment whose line isn't stays too: a model
-   may take the number from `diff.patch` instead of the file, and still be right. The line stays as
-   it is, because nothing proves which one was meant.
+2. A comment stays if its `file` is a path in `diff.patch`, old or new, and its text isn't empty once
+   cleaned (step 3). Any other comment is dropped and counted, which never fails the attempt. A
+   `line` is in the diff if it is an added or context line of that file's hunks. A comment whose line
+   isn't stays too: a model may take the number from `diff.patch` instead of the file, and still be
+   right about the problem. The line stays as it is, because nothing proves which one was meant.
 3. The runner writes `review.json` with the comments that stayed, and `review.md` from them: first
    the suggestion (below), then the source, `base` and `head` of `meta.json`, then the comments by
    severity (`blocker` first), file and line, or a line saying there are none. Those whose line isn't
-   in the diff come after the others, then those whose file isn't, each in a section of their own and
-   in the same order. If any were dropped, one fixed line comes before the comments, or in place of
-   the line saying there are none: `N comments were left out: their file is in neither the diff nor
-   the snapshot, or they are empty. The highest was: blocker.` Nothing else of them is shown.
+   in the diff come after the others, in a section of their own and in the same order. If any were
+   dropped, one fixed line comes before the comments, or in place of the line saying there are none:
+   `N comments were left out: their file isn't in the diff, or they are empty. The highest was:
+   blocker.`, with their number and highest severity. Nothing else of a dropped comment is shown.
    Control and other invisible characters (Unicode's C categories) except newline and tab are
    removed from texts. In a path in `review.md`, such a character or a line break is shown as its
    code point instead, like `<U+202E>`. With each comment, `review.md` shows the code of its line and
    of up to two lines before and after it, as far as `diff.patch` has them. If the line isn't in the
-   diff, it shows no code, and `Line: 21, which isn't in the diff` or `Line: 21, in a file that isn't
-   part of the change`.
+   diff, it shows no code, and the line as `Line: 21, which isn't in the diff`.
 4. Both are written like the runner's own files: they replace what the harness left under those
    names, in the evidence and in `artifacts/`. They stay the gate's artifacts.
 5. Scores: `comments`, how many stayed, and `anchors_dropped`.
@@ -1421,8 +1419,8 @@ another reason keeps its outcome and code, and its files are staged unchecked.
 labeled as not being a decision. The first that fits: a `blocker` or `major` comment gives
 `request changes`; a `minor` one `comment`; a dropped comment above a nit, or a changed file that the
 diff shows without lines, `comment`; a `nit` `approve with comments`; no comment `none`. The first two
-name their number and at most three files. A comment counts the same whether or not its file or
-line is in the diff. The suggestion is only in `review.md`.
+name their number and at most three files. A comment counts the same whether or not its line is in
+the diff. The suggestion is only in `review.md`.
 
 **What each severity means,** in the class prompt. It says how much harm the case does, not how sure
 the model is. The runner can't check that a severity fits.
